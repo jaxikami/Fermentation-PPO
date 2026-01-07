@@ -2,19 +2,20 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
-# Setup Device
+# Setup Device: Detects GPU for faster training, otherwise defaults to CPU.
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 class PPOMemory:
     """
-    Stores transitions for PPO training batches.
+    On-policy memory buffer for storing transitions.
+    Clears after each PPO update cycle[cite: 144, 660].
     """
     def __init__(self):
-        self.states = []
-        self.actions = []
-        self.logprobs = []
-        self.rewards = []
-        self.is_terminals = []
+        self.states = []      
+        self.actions = []     
+        self.logprobs = []    
+        self.rewards = []     
+        self.is_terminals = [] 
 
     def clear(self):
         del self.states[:]
@@ -25,28 +26,30 @@ class PPOMemory:
 
 class ActorCritic(nn.Module):
     """
-    Actor-Critic network architecture for continuous action spaces.
+    Multi-Unit Actor-Critic Architecture.
+    Predicts scheduling and control actions for two parallel reactors[cite: 102, 170].
     """
     def __init__(self, state_dim, action_dim):
         super(ActorCritic, self).__init__()
         self.LOG_STD_MAX = 2
         self.LOG_STD_MIN = -20
 
-        # Shared/Actor Base
+        # Shared Actor Base: Extracts features from the combined state of both reactors[cite: 145].
         self.actor_base = nn.Sequential(
             nn.Linear(state_dim, 256), nn.ReLU(),
             nn.Linear(256, 256), nn.ReLU()
         )
         
-        # Mean of the action distribution
+        # Mean head: Predicts the center-point for 4 actions (2 flows per reactor).
+        # Tanh scales outputs to [-1, 1], which the environment maps to flow rates[cite: 146, 176].
         self.actor_mean = nn.Sequential(
             nn.Linear(256, action_dim), nn.Tanh()
         )
         
-        # Log standard deviation (learnable parameter)
+        # Log STD head: Predicts uncertainty for all 4 actions to drive exploration[cite: 363].
         self.actor_log_std = nn.Linear(256, action_dim)
 
-        # Critic network (Value function)
+        # Critic network: Independent path to estimate the value of the dual-reactor state[cite: 142].
         self.critic = nn.Sequential(
             nn.Linear(state_dim, 256), nn.ReLU(),
             nn.Linear(256, 256), nn.ReLU(),
@@ -54,6 +57,7 @@ class ActorCritic(nn.Module):
         )
 
     def act(self, state):
+        """Samples actions from a Normal distribution for training[cite: 42, 531]."""
         base_output = self.actor_base(state)
         action_mean = self.actor_mean(base_output)
         
@@ -68,6 +72,7 @@ class ActorCritic(nn.Module):
         return action.detach(), action_logprob.detach()
 
     def evaluate(self, state, action):
+        """Calculates loss metrics for the PPO update cycle[cite: 179, 186]."""
         base_output = self.actor_base(state)
         action_mean = self.actor_mean(base_output)
         
@@ -85,13 +90,13 @@ class ActorCritic(nn.Module):
 
 class PPO_Agent:
     """
-    PPO Agent handling the policy update and action selection.
+    Orchestrates policy updates for integrated plantwide control[cite: 10, 143].
     """
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff):
-        self.gamma = gamma
-        self.eps_clip = eps_clip
-        self.K_epochs = K_epochs
-        self.entropy_coeff = entropy_coeff # Controlled by main loop decay
+        self.gamma = gamma               
+        self.eps_clip = eps_clip         
+        self.K_epochs = K_epochs         
+        self.entropy_coeff = entropy_coeff 
 
         self.policy = ActorCritic(state_dim, action_dim).to(device)
         self.optimizer = torch.optim.Adam([
@@ -113,7 +118,7 @@ class PPO_Agent:
         return action.cpu().numpy().flatten(), action_logprob.cpu().numpy()
 
     def learn(self, memory):
-        # 1. Calculate discounted rewards (Monte Carlo estimate)
+        """Updates policy using Clipped Surrogate Objective[cite: 179, 186]."""
         rewards = []
         discounted_reward = 0
         for reward, is_terminal in zip(reversed(memory.rewards), reversed(memory.is_terminals)):
@@ -122,38 +127,28 @@ class PPO_Agent:
             discounted_reward = reward + (self.gamma * discounted_reward)
             rewards.insert(0, discounted_reward)
 
-        # Normalizing rewards
         rewards = torch.tensor(rewards, dtype=torch.float32).to(device)
         rewards = (rewards - rewards.mean()) / (rewards.std() + 1e-7)
 
-        # Convert list to tensors
         old_states = torch.squeeze(torch.stack(memory.states, dim=0)).detach().to(device)
         old_actions = torch.squeeze(torch.stack(memory.actions, dim=0)).detach().to(device)
         old_logprobs = torch.squeeze(torch.stack(memory.logprobs, dim=0)).detach().to(device)
 
-        # 2. Optimize policy for K epochs
         for _ in range(self.K_epochs):
-            # Evaluating old actions and values
             logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_actions)
-
-            # Finding the ratio (pi_theta / pi_theta__old)
             ratios = torch.exp(logprobs - old_logprobs.detach())
-
-            # Finding Surrogate Loss
             advantages = rewards - torch.squeeze(state_values).detach()
+
             surr1 = ratios * advantages
             surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
 
-            # Total loss: Policy Clipping + Value Loss + Entropy Bonus
             loss = -torch.min(surr1, surr2) + \
                    0.5 * self.valueLoss(torch.squeeze(state_values), rewards) - \
                    self.entropy_coeff * dist_entropy
 
-            # Take gradient step
             self.optimizer.zero_grad()
             loss.mean().backward()
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
             self.optimizer.step()
 
-        # Copy new weights into old policy
         self.policy_old.load_state_dict(self.policy.state_dict())

@@ -76,19 +76,21 @@ def ode_system(C, M, F_tot, Cin, params):
 
 # --- NEW: JIT-COMPILED INTEGRATION LOOP ---
 @njit
-def integrate_euler(c_init, m_init, F_tot, Cin, params, dt, n_steps):
-    """Performs Euler integration for n_steps."""
+def integrate_rk4(c_init, m_init, F_tot, Cin, params, dt, n_steps):
+    """Performs RK4 integration for n_steps."""
     c = c_init.copy()
     m = m_init
+    
     for _ in range(n_steps):
-        dCdt, dMdt = ode_system(c, m, F_tot, Cin, params)
-        c += dCdt * dt
-        m += dMdt * dt
-        
-        # Stability check
+        dc1, dm1 = ode_system(c, m, F_tot, Cin, params)
+        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m + 0.5 * dt * dm1, F_tot, Cin, params)
+        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m + 0.5 * dt * dm2, F_tot, Cin, params)
+        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3, F_tot, Cin, params)
+        c += (dt / 6.0) * (dc1 + 2.0*dc2 + 2.0*dc3 + dc4)
+        m += (dt / 6.0) * (dm1 + 2.0*dm2 + 2.0*dm3 + dm4)
         c = np.maximum(c, 0.0)
         if np.any(np.isnan(c)) or np.max(c) > 2000.0:
-            return c, m, True # Instability detected
+            return c, m, True 
             
     return c, m, False
 
@@ -174,8 +176,8 @@ class FermentationEnv:
             material_used_this_step += F_tot * self.time_step_duration
             Cin = (f_c5 * self.C_C5 + f_lf * self.C_LF) / (F_tot + 1e-8)
 
-            # --- CALL JITTED EULER LOOP ---
-            c, m, unstable = integrate_euler(c, m, F_tot, Cin, self.params, simulation_dt, current_n_steps)
+            # --- CALL JITTED RK4    LOOP ---
+            c, m, unstable = integrate_rk4(c, m, F_tot, Cin, self.params, simulation_dt, current_n_steps)
             
             if unstable:
                 instability_detected = True
@@ -189,28 +191,31 @@ class FermentationEnv:
                 if (sugar_conc / 120.0) > 1: conc_penalty += 50 * (sugar_conc/120.0 - 1)**2
 
             m_ratio = m / m_max
-            if m_ratio > 0.8: vol_penalty += (m_ratio - 0.8)**2
-            if m_ratio > 0.9: vol_penalty += 5 * (m_ratio - 0.9)**2
-            if m_ratio > 0.95: vol_penalty += 50 * (m_ratio - 0.95)**2
-            if m_ratio > 1.0: vol_penalty += 200 * (m_ratio - 1.0)**2
-            if m_ratio > 1.02: overflowed = True
-            
+            eps = 1e-8
+            if (m_ratio > 0.8 and m_ratio < 1): vol_penalty += (-np.log(np.maximum(eps, 1.5 - m_ratio))) 
+            if (m_ratio > 0.90 and m_ratio < 1): vol_penalty += 2 *(-np.log(np.maximum(eps, 1.3 - m_ratio)))
+            if (m_ratio > 0.95 and m_ratio < 1): vol_penalty += 4 * ((-np.log(np.maximum(eps, 1.1 - m_ratio))))
+            if m_ratio > 1.0:
+                overflowed = True
+                vol_penalty += 100 
+                safe_dist = np.maximum(eps, 1.0 - m_ratio)
+                vol_penalty += 6.0 * (-np.log(safe_dist) - np.log(0.05))
+                
             if i == 0: self.M1, self.C1 = m, c
             else: self.M2, self.C2 = m, c
 
-        if instability_detected or overflowed:
-            return self.get_state_norm(), -500 * (m_ratio - 1)**2, True, {"alive": 0, "prod": 0, "mat": 0, "vol": 500 * (m_ratio - 1)**2, "conc": 0}
-
-        # REWARD FUNCTION (unchanged)
         current_eth_mass = self._calculate_current_ethanol_mass()
         eth_delta = max(0, current_eth_mass - self.prev_total_ethanol)
         self.prev_total_ethanol = current_eth_mass
 
-        prod_reward = (eth_delta / 10000.0)
-        mat_penalty = 5 * (material_used_this_step / 1000.0) / 10000.0
+        prod_reward = 10 * (eth_delta / 10000.0)
+        mat_penalty = 3 * (material_used_this_step / 1000.0) / 10000.0
         alive_bonus = 0.01 if not overflowed else 0.0
         
         total_reward = alive_bonus + prod_reward - mat_penalty - vol_penalty - conc_penalty - smoothing_penalty
+        
+        if instability_detected or overflowed:
+            return self.get_state_norm(), total_reward, True, {"alive": alive_bonus, "prod": prod_reward, "mat": mat_penalty, "vol": vol_penalty, "conc": conc_penalty, "smooth": smoothing_penalty}
         
         self.time_step_count += 1
         done = self.time_step_count >= self.max_steps or overflowed

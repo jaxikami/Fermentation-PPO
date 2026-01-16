@@ -60,8 +60,8 @@ def plot_evaluation_results(time_hours, data_r1, data_r2, flows, m1_history, m2_
     plt.subplot(3, 2, 4)
     plt.plot(time_hours, m1_history, color='blue', label='R1 Mass')
     plt.plot(time_hours, m2_history, color='red', label='R2 Mass')
-    # Capacity Limits: R1=150k, R2=220k
-    plt.axhline(y=150000, color='blue', linestyle=':', alpha=0.3, label='R1 Max')
+    # Capacity Limits: R1=220k, R2=220k
+    plt.axhline(y=220000, color='blue', linestyle=':', alpha=0.3, label='R1 Max')
     plt.axhline(y=220000, color='red', linestyle=':', alpha=0.3, label='R2 Max')
     plt.title('Reactor Volume/Mass Tracking'); plt.ylabel('Mass (kg)'); plt.legend(); plt.grid(True)
 

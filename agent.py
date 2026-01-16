@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 from torch.distributions import Normal
-
+import numpy as np
 # Detect hardware acceleration (CUDA/GPU) or default to CPU
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -23,10 +23,10 @@ class PPOMemory:
 class ActorCritic(nn.Module):
     def __init__(self, state_dim, action_dim):
         super(ActorCritic, self).__init__()
-        # STABILITY FIX: Lowering MAX_LOG_STD prevents the policy from 
-        # becoming purely random (entropy collapse).
-        self.LOG_STD_MAX = -0.5   # Max standard deviation = 1.0
-        self.LOG_STD_MIN = -3.0  # Min standard deviation ~ 0.006
+        # STABILITY FIX: We now use a dynamic ceiling that starts at -0.5 (~0.6 std)
+        # and will be lowered by the agent as training progresses.
+        self.current_log_std_max = 0  
+        self.LOG_STD_MIN = -4.0  # Min standard deviation ~ 0.006
 
         # Shared Feature Extractor
         self.actor_base = nn.Sequential(
@@ -53,7 +53,8 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         action_mean = self.actor_mean(base_output)
         
-        action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.LOG_STD_MAX)
+        # Apply the current dynamic ceiling to the learned noise
+        action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max)
         action_std = torch.exp(action_log_std)
 
         dist = Normal(action_mean, action_std)
@@ -66,7 +67,8 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         action_mean = self.actor_mean(base_output)
         
-        action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.LOG_STD_MAX)
+        # Apply the current dynamic ceiling to the learned noise
+        action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max)
         action_std = torch.exp(action_log_std)
 
         dist = Normal(action_mean, action_std)
@@ -84,7 +86,6 @@ class PPO_Agent:
         self.entropy_coeff = entropy_coeff 
 
         self.policy = ActorCritic(state_dim, action_dim).to(device)
-        
         self.optimizer = torch.optim.Adam([
             {'params': self.policy.actor_base.parameters(), 'lr': lr_actor},
             {'params': self.policy.actor_mean.parameters(), 'lr': lr_actor},
@@ -94,7 +95,12 @@ class PPO_Agent:
 
         self.policy_old = ActorCritic(state_dim, action_dim).to(device)
         self.policy_old.load_state_dict(self.policy.state_dict())
-        self.valueLoss = nn.SmoothL1Loss() # Robust to outliers
+        self.valueLoss = nn.SmoothL1Loss() 
+
+        # --- REWARD NORMALIZATION PARAMETERS ---
+        self.return_rms = RunningMeanStd(shape=())
+        self.returns = 0
+        # ----------------------------------------
 
     def select_action(self, state):
         with torch.no_grad():
@@ -103,56 +109,77 @@ class PPO_Agent:
         return action.cpu().numpy().flatten(), action_logprob.cpu().numpy()
 
     def learn(self, memory):
-        # 1. Calculate Monte Carlo returns
+        # 1. Calculate and Normalize Returns
         rewards = []
         discounted_reward = 0
         for reward, is_terminal in zip(reversed(memory.rewards), reversed(memory.is_terminals)):
             if is_terminal: 
                 discounted_reward = 0
+            
+            # Internal return tracking for normalization
             discounted_reward = reward + (self.gamma * discounted_reward)
             rewards.insert(0, discounted_reward)
 
         # Convert to tensors
-        rewards = torch.tensor(rewards, dtype=torch.float32).to(device)
+        rewards_tensor = torch.tensor(rewards, dtype=torch.float32).to(device)
+        
+        # --- APPLY REWARD SCALING ---
+        # Update running stats and scale the returns
+        self.return_rms.update(rewards_tensor.cpu().numpy())
+        # Scale by standard deviation to keep values near [-1, 1] range
+        scaled_rewards = rewards_tensor / (np.sqrt(self.return_rms.var) + 1e-8)
+        # ----------------------------
+
         old_states = torch.squeeze(torch.stack(memory.states, dim=0)).detach().to(device)
         old_actions = torch.squeeze(torch.stack(memory.actions, dim=0)).detach().to(device)
         old_logprobs = torch.squeeze(torch.stack(memory.logprobs, dim=0)).detach().to(device)
 
-        # --- ADVANTAGE NORMALIZATION FIX ---
-        # We calculate the baseline values once to keep the Advantage steady 
-        # during the update.
         with torch.no_grad():
             state_values_old = self.policy.critic(old_states).squeeze()
-            advantages = rewards - state_values_old
-            # Normalize to reduce variance in the gradient estimate
+            # Advantage uses scaled rewards for numerical stability
+            advantages = scaled_rewards - state_values_old
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         # 2. Optimization loop
         for _ in range(self.K_epochs):
-            # Evaluate updated policy
             logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_actions)
-            
-            # PPO Ratio calculation
             ratios = torch.exp(logprobs - old_logprobs.detach())
-            
-            # PPO Clipped Objective
             surr1 = ratios * advantages
             surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
 
-            # Combine losses
-            # - Policy loss: clipped surrogate
-            # - Value loss: Critic learns to predict future returns
-            # - Entropy bonus: Encourages exploration
+            # Total loss combines scaled policy and value signals
             loss = -torch.min(surr1, surr2) + \
-                   0.5 * self.valueLoss(torch.squeeze(state_values), rewards) - \
+                   0.5 * self.valueLoss(torch.squeeze(state_values), scaled_rewards) - \
                    self.entropy_coeff * dist_entropy
 
             self.optimizer.zero_grad()
             loss.mean().backward()
-            
-            # STABILITY FIX: Tighter gradient clipping
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5) 
             self.optimizer.step()
 
-        # Update the old policy for the next batch
         self.policy_old.load_state_dict(self.policy.state_dict())
+
+# Helper class for online tracking of reward statistics
+class RunningMeanStd:
+    def __init__(self, epsilon=1e-4, shape=()):
+        self.mean = np.zeros(shape, 'float64')
+        self.var = np.ones(shape, 'float64')
+        self.count = epsilon
+
+    def update(self, x):
+        batch_mean = np.mean(x, axis=0)
+        batch_var = np.var(x, axis=0)
+        batch_count = x.shape[0]
+        self.update_from_moments(batch_mean, batch_var, batch_count)
+
+    def update_from_moments(self, batch_mean, batch_var, batch_count):
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        M2 = m_a + m_b + np.square(delta) * self.count * batch_count / tot_count
+        new_var = M2 / tot_count
+        self.mean = new_mean
+        self.var = new_var
+        self.count = tot_count

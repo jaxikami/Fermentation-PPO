@@ -17,9 +17,9 @@ from utils import (
 
 # --- CONFIGURATION ---
 EVAL_ONLY = False        
-TRAIN_EPISODES = 50000   
-MODEL_PATH = 'fermentation_multi_ppo_15sp.pth'               
-LOG_FILE = "training_log_15species.csv"    
+TRAIN_EPISODES = 300000   
+MODEL_PATH = 'fermentation_multi_ppo.pth'               
+LOG_FILE = "training_log.csv"    
 
 def plot_training_results(rewards, component_history, window=100):
     import matplotlib.pyplot as plt
@@ -81,7 +81,7 @@ def run_evaluation(env, agent):
             base_output = agent.policy.actor_base(state_tensor)
             action = agent.policy.actor_mean(base_output).cpu().numpy().flatten()
         
-        state, reward, done, _ = env.step(action)
+        state, reward, done, _ = env.step(action , )
         record_step(action)
     
     eth1 = (env.C1[env.idx['Eth']] * env.M1) / 1000.0
@@ -104,18 +104,27 @@ def train():
 
     update_timestep = env.max_steps * 100
     K_epochs = 10           
-    eps_clip = 0.2          
+    eps_clip = 0.1          
     gamma = 0.99            
     lr_actor_init = 3e-5        
+    lr_actor_min = 1e-7     
     lr_critic_init = 8e-5        
+    lr_critic_min = 3e-7    
     initial_entropy = 0.02 
+    min_entropy = 1e-5     
     
+    # --- EARLY STOPPING CONFIG ---
+    patience = 100           # Wait for 50 checks (5,000 episodes)
+    min_improvement = 1e-4  # 0.01% relative increase required
+    best_avg_reward = -100000
+    patience_counter = 0
+    # ------------------------------
+
     agent = PPO_Agent(env.stateDim, env.actionDim, lr_actor_init, lr_critic_init, gamma, K_epochs, eps_clip, initial_entropy)
     memory = PPOMemory()
     
     all_rewards = []
     rewards_window = deque(maxlen=100)
-    # Added "smooth" to tracking keys
     track_keys = ["alive", "prod", "mat", "vol", "conc", "smooth"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
@@ -124,15 +133,18 @@ def train():
     pbar = tqdm.trange(1, TRAIN_EPISODES + 1)
     for episode in pbar:
         frac = 1.0 - (episode - 1.0) / TRAIN_EPISODES
-        current_lr_a = lr_actor_init * frac
+        curr_lr_a = max(lr_actor_min, lr_actor_init * frac)
+        curr_lr_c = max(lr_critic_min, lr_critic_init * frac)
         
-        for param_group in agent.optimizer.param_groups:
-            param_group['lr'] = current_lr_a
+        agent.optimizer.param_groups[0]['lr'] = curr_lr_a
+        agent.optimizer.param_groups[1]['lr'] = curr_lr_a
+        agent.optimizer.param_groups[2]['lr'] = curr_lr_a
+        agent.optimizer.param_groups[3]['lr'] = curr_lr_c
             
-        agent.entropy_coeff = initial_entropy * frac
+        agent.entropy_coeff = max(min_entropy, initial_entropy * frac)
         state = env.reset()
         ep_reward = 0
-        ep_components = {k: 0.0 for k in full_comp_history.keys()}
+        ep_components = {k: 0.0 for k in track_keys}
         done = False 
         
         while not done:
@@ -160,7 +172,6 @@ def train():
             full_comp_history[k].append(ep_components[k])
             comp_window[k].append(ep_components[k])
         
-        # Display all components in progress bar, now including Smoothing Penalty (Smth)
         pbar.set_description(
             f"Rwd:{np.mean(rewards_window):.2f}|"
             f"Prd:{np.mean(comp_window['prod']):.3f}|"
@@ -168,19 +179,36 @@ def train():
             f"Vol:-{np.mean(comp_window['vol']):.3f}|"
             f"Cnc:-{np.mean(comp_window['conc']):.3f}|"
             f"Smth:-{np.mean(comp_window['smooth']):.3f}"
+            f"|Alv:{np.mean(comp_window['alive']):.3f}"
         )
 
-        if episode % 100 == 0:
+        if episode % 500 == 0:
             avg_reward = np.mean(rewards_window)
-            # You might want to update initialize_csv/log_to_csv if you want 'smooth' in the CSV as well
+            
+            # --- RELATIVE PERCENTAGE EARLY STOPPING LOGIC ---
+            # Using absolute value in denominator to handle negative reward ranges
+            improvement = (avg_reward - best_avg_reward) / (abs(best_avg_reward) + 1e-9)
+            
+            if improvement > min_improvement:
+                best_avg_reward = avg_reward
+                patience_counter = 0
+                torch.save(agent.policy.state_dict(), f"best_{MODEL_PATH}")
+            else:
+                patience_counter += 1
+            # ------------------------------------------------
+
             comp_data = [ep_components[k] for k in ["prod", "mat", "vol", "conc", "alive"]]
             log_data = [episode, ep_reward, avg_reward, agent.entropy_coeff] + comp_data + \
                        [env.M1] + list(env.C1) + [env.M2] + list(env.C2)
             log_to_csv(LOG_FILE, log_data)
+            
+            if patience_counter >= patience:
+                print(f"\n[Early Stopping] No relative improvement > 0.1% for {patience * 500} episodes. Plateau reached.")
+                break
         
     torch.save(agent.policy.state_dict(), MODEL_PATH)
     plot_training_results(all_rewards, full_comp_history)
     run_evaluation(env, agent)
-
+    
 if __name__ == "__main__":
     train()

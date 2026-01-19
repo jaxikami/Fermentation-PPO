@@ -23,42 +23,47 @@ class PPOMemory:
 class ActorCritic(nn.Module):
     def __init__(self, state_dim, action_dim):
         super(ActorCritic, self).__init__()
-        # STABILITY FIX: We now use a dynamic ceiling that starts at -0.5 (~0.6 std)
-        # and will be lowered by the agent as training progresses.
-        self.current_log_std_max = 0  
-        self.LOG_STD_MIN = -4.0  # Min standard deviation ~ 0.006
+        # Initial exploration ceiling: 0.0 results in std of 1.0
+        self.current_log_std_max = 0.0  
+        self.LOG_STD_MIN = -4.0  # Min standard deviation ~ 0.018
 
-        # Shared Feature Extractor
+        # Shared Feature Extractor - Reverted to 256 for performance
         self.actor_base = nn.Sequential(
             nn.Linear(state_dim, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU()
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, 128), nn.ReLU()
         )
         
-        # Mean head: Output mean of Gaussian distribution
+        # Mean head
         self.actor_mean = nn.Sequential(
-            nn.Linear(256, action_dim), nn.Tanh()
+            nn.Linear(128, action_dim), nn.Tanh()
         )
         
-        # State-independent learnable parameter for exploration noise
+        # Learnable exploration noise
         self.log_std = nn.Parameter(torch.zeros(action_dim))
 
-        # Critic Network: Estimates state value V(s)
+        # Separate Critic Network for value estimation - Reverted to 256
         self.critic = nn.Sequential(
             nn.Linear(state_dim, 256), nn.ReLU(),
             nn.Linear(256, 256), nn.ReLU(),
             nn.Linear(256, 1)
         )
 
+    def set_std_ceiling(self, new_max):
+        """Allows main.py to lower exploration noise as the policy matures."""
+        self.current_log_std_max = new_max
+
     def act(self, state):
         base_output = self.actor_base(state)
         action_mean = self.actor_mean(base_output)
         
-        # Apply the current dynamic ceiling to the learned noise
+        # Clamp learned noise between floor and dynamic ceiling
         action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max)
         action_std = torch.exp(action_log_std)
 
         dist = Normal(action_mean, action_std)
         action = dist.sample()
+        # Sum logprobs across all reactor action dimensions
         action_logprob = torch.sum(dist.log_prob(action), dim=-1)
 
         return action.detach(), action_logprob.detach()
@@ -67,7 +72,6 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         action_mean = self.actor_mean(base_output)
         
-        # Apply the current dynamic ceiling to the learned noise
         action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max)
         action_std = torch.exp(action_log_std)
 

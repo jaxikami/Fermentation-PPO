@@ -12,7 +12,8 @@ from agent import PPO_Agent, PPOMemory, device
 from utils import (
     initialize_csv, 
     log_to_csv, 
-    plot_evaluation_results
+    plot_evaluation_results,
+    plot_training_results
 )
 
 # --- CONFIGURATION ---
@@ -21,88 +22,91 @@ TRAIN_EPISODES = 300000
 MODEL_PATH = 'fermentation_multi_ppo.pth'               
 LOG_FILE = "training_log.csv"    
 
-def plot_training_results(rewards, component_history, window=100):
-    import matplotlib.pyplot as plt
-    plt.figure(figsize=(12, 10))
-    plt.subplot(3, 1, 1)
-    plt.plot(rewards, alpha=0.3, color='gray')
-    if len(rewards) >= window:
-        avg_rew = np.convolve(rewards, np.ones(window)/window, mode='valid')
-        plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
-    plt.title("Total Reward")
-    
-    plt.subplot(3, 1, 2)
-    for k in ["prod", "alive"]:
-        if len(component_history[k]) >= window:
-            plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
-    plt.legend(); plt.title("Positive Components")
-
-    plt.subplot(3, 1, 3)
-    for k in ["mat", "vol", "conc", "smooth"]: # Added smooth here for visualization
-        if len(component_history[k]) >= window:
-            plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
-    plt.legend(); plt.title("Penalty Components")
-    plt.tight_layout(); plt.show()
-
 def run_evaluation(env, agent):
-    """Deterministic evaluation run for visualization with 15-species tracking."""
-    print("--- Evaluating 15-Species Multi-Reactor Policy ---")
+    """Deterministic evaluation run for visualization with dynamic reactor tracking."""
+    print(f"--- Evaluating {env.n_reactors}-Reactor Policy ---")
     state = env.reset()
     done = False
     
-    history_r1 = {name: [] for name in env.species_names}
-    history_r2 = {name: [] for name in env.species_names}
-    m1_history = []
-    m2_history = []
-    flows = {'F1': [], 'C5_1': [], 'F2': [], 'C5_2': [], 'time': []}
+    # Dynamically create history for each reactor
+    reactor_histories = [{name: [] for name in env.species_names} for _ in range(env.n_reactors)]
+    mass_histories = [[] for _ in range(env.n_reactors)]
+    
+    # Track flows for each reactor: LF_i and C5_i
+    flow_keys = []
+    for i in range(env.n_reactors):
+        flow_keys.extend([f'LF_{i+1}', f'C5_{i+1}'])
+    
+    flows = {key: [] for key in flow_keys}
+    flows['time'] = []
 
     def record_step(action_applied=None):
         current_time = env.time_step_count * env.time_step_duration
         flows['time'].append(current_time)
-        m1_history.append(env.M1)
-        m2_history.append(env.M2)
-        for i, name in enumerate(env.species_names):
-            history_r1[name].append(env.C1[i])
-            history_r2[name].append(env.C2[i])
+        
+        for i in range(env.n_reactors):
+            mass_histories[i].append(env.M[i])
+            for j, name in enumerate(env.species_names):
+                reactor_histories[i][name].append(env.C[i, j])
 
         if action_applied is not None:
             a = (np.clip(action_applied, -1.0, 1.0) + 1.0) / 2.0
-            flows['F1'].append(a[0] * env.max_flow_LF_1)
-            flows['C5_1'].append(a[1] * env.max_flow_C5_1)
-            flows['F2'].append(a[2] * env.max_flow_LF_2)
-            flows['C5_2'].append(a[3] * env.max_flow_C5_2)
+            a_reshaped = a.reshape(env.n_reactors, 2)
+            for i in range(env.n_reactors):
+                flows[f'LF_{i+1}'].append(a_reshaped[i, 0] * env.max_flow_LF[i])
+                flows[f'C5_{i+1}'].append(a_reshaped[i, 1] * env.max_flow_C5[i])
         else:
-            for key in ['F1', 'C5_1', 'F2', 'C5_2']: flows[key].append(0)
+            for key in flow_keys:
+                flows[key].append(0)
 
     record_step() 
     while not done:
         with torch.no_grad():
             state_tensor = torch.FloatTensor(state).to(device)
-            base_output = agent.policy.actor_base(state_tensor)
-            action = agent.policy.actor_mean(base_output).cpu().numpy().flatten()
+            # Use the actual agent's policy methods
+            action, _ = agent.select_action(state)
         
-        state, reward, done, _ = env.step(action , )
+        state, reward, done, _ = env.step(action)
         record_step(action)
     
-    eth1 = (env.C1[env.idx['Eth']] * env.M1) / 1000.0
-    eth2 = (env.C2[env.idx['Eth']] * env.M2) / 1000.0
-    print(f"Eval Complete: Total Ethanol Produced: {eth1+eth2:.2f} kg")
+    total_eth = env._calculate_current_ethanol_mass()
+    print(f"Eval Complete: Total Ethanol Produced across {env.n_reactors} reactors: {total_eth:.2f} kg")
     
+    # Note: Ensure your plot_evaluation_results can handle list of histories
     plot_evaluation_results(
         np.array(flows['time']) / 3600.0, 
-        history_r1, 
-        history_r2, 
+        reactor_histories, 
         flows, 
-        m1_history, 
-        m2_history
+        mass_histories
     )
 
 def train():
     print(f"--- Training PPO (Device: {device}) ---")
-    env = FermentationEnv() 
+    
+    # --- SCALED CONFIGURATION ---
+    n_reactors = 3
+    Mmax = np.array([220000, 220000, 220000])
+    max_flow_LF = np.array([
+        (2487/3600), 
+        (2487/3600) * 4, 
+        (2487/3600) / 2
+    ])
+    
+    max_flow_C5 = np.array([
+        (628/3600), 
+        (628/3600) * 4, 
+        (628/3600) / 2
+    ])
+    env = FermentationEnv(
+        n_reactors=n_reactors, 
+        Mmax=Mmax, 
+        max_flow_LF=max_flow_LF, 
+        max_flow_C5=max_flow_C5
+    ) 
+    
     initialize_csv(LOG_FILE, env.species_names)
 
-    update_timestep = env.max_steps * 100
+    update_timestep = env.max_steps * 10
     K_epochs = 10           
     eps_clip = 0.1          
     gamma = 0.99            
@@ -113,13 +117,12 @@ def train():
     initial_entropy = 0.02 
     min_entropy = 1e-5     
     
-    # --- EARLY STOPPING CONFIG ---
-    patience = 100           # Wait for 50 checks (5,000 episodes)
-    min_improvement = 1e-4  # 0.01% relative increase required
+    patience = 100           
+    min_improvement = 1e-4  
     best_avg_reward = -100000
     patience_counter = 0
-    # ------------------------------
 
+    # Agent initialization uses dynamic env.stateDim and env.actionDim
     agent = PPO_Agent(env.stateDim, env.actionDim, lr_actor_init, lr_critic_init, gamma, K_epochs, eps_clip, initial_entropy)
     memory = PPOMemory()
     
@@ -136,10 +139,10 @@ def train():
         curr_lr_a = max(lr_actor_min, lr_actor_init * frac)
         curr_lr_c = max(lr_critic_min, lr_critic_init * frac)
         
-        agent.optimizer.param_groups[0]['lr'] = curr_lr_a
-        agent.optimizer.param_groups[1]['lr'] = curr_lr_a
-        agent.optimizer.param_groups[2]['lr'] = curr_lr_a
-        agent.optimizer.param_groups[3]['lr'] = curr_lr_c
+        # Adjust learning rates for actor (3 param groups usually) and critic (1 group)
+        for i in range(len(agent.optimizer.param_groups) - 1):
+            agent.optimizer.param_groups[i]['lr'] = curr_lr_a
+        agent.optimizer.param_groups[-1]['lr'] = curr_lr_c
             
         agent.entropy_coeff = max(min_entropy, initial_entropy * frac)
         state = env.reset()
@@ -175,18 +178,11 @@ def train():
         pbar.set_description(
             f"Rwd:{np.mean(rewards_window):.2f}|"
             f"Prd:{np.mean(comp_window['prod']):.3f}|"
-            f"Mat:-{np.mean(comp_window['mat']):.3f}|"
-            f"Vol:-{np.mean(comp_window['vol']):.3f}|"
-            f"Cnc:-{np.mean(comp_window['conc']):.3f}|"
-            f"Smth:-{np.mean(comp_window['smooth']):.3f}"
-            f"|Alv:{np.mean(comp_window['alive']):.3f}"
+            f"Alv:{np.mean(comp_window['alive']):.3f}"
         )
 
         if episode % 500 == 0:
             avg_reward = np.mean(rewards_window)
-            
-            # --- RELATIVE PERCENTAGE EARLY STOPPING LOGIC ---
-            # Using absolute value in denominator to handle negative reward ranges
             improvement = (avg_reward - best_avg_reward) / (abs(best_avg_reward) + 1e-9)
             
             if improvement > min_improvement:
@@ -195,15 +191,15 @@ def train():
                 torch.save(agent.policy.state_dict(), f"best_{MODEL_PATH}")
             else:
                 patience_counter += 1
-            # ------------------------------------------------
 
+            # Log data for the first two reactors as a representative sample in CSV
             comp_data = [ep_components[k] for k in ["prod", "mat", "vol", "conc", "alive"]]
             log_data = [episode, ep_reward, avg_reward, agent.entropy_coeff] + comp_data + \
-                       [env.M1] + list(env.C1) + [env.M2] + list(env.C2)
+                       [env.M[0]] + list(env.C[0])
             log_to_csv(LOG_FILE, log_data)
             
             if patience_counter >= patience:
-                print(f"\n[Early Stopping] No relative improvement > 0.1% for {patience * 500} episodes. Plateau reached.")
+                print(f"\n[Early Stopping] Plateau reached at episode {episode}.")
                 break
         
     torch.save(agent.policy.state_dict(), MODEL_PATH)

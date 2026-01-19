@@ -95,18 +95,34 @@ def integrate_rk4(c_init, m_init, F_tot, Cin, params, dt, n_steps):
     return c, m, False
 
 class FermentationEnv:
-    def __init__(self):
-        # (Same constants as before)
-        self.Mmax_1 = 220000.0
-        self.Mmax_2 = 220000.0
-        self.max_flow_LF_1 = (2487/3600) * 4
-        self.max_flow_C5_1 = (628/3600) * 4
-        self.max_flow_LF_2 = self.max_flow_LF_1 / 6
-        self.max_flow_C5_2 = self.max_flow_C5_1 / 6
+    def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None):
+        self.n_reactors = n_reactors
+        
+        def array_expand(arr, default_value, size):
+            """Ensures input is a numpy array and matches the required size."""
+            if arr is None:
+                return np.full(size, default_value, dtype=np.float64)
+            
+            # Convert list or other sequences to numpy array
+            arr = np.array(arr, dtype=np.float64)
+            
+            if arr.size > size:
+                raise ValueError(f"Array length {arr.size} exceeds number of reactors {size}.")
+            elif arr.size < size:
+                # Pad with the default value if the array is too short
+                padding = np.full(size - arr.size, default_value, dtype=np.float64)
+                arr = np.concatenate([arr, padding])
+            return arr
 
-        self.species_names = ['CS', 'XS', 'LS','C','G', 'X', 'F', 'E','AC','Cell','Eth','CO2','ACT','HMF','Base']
+        # Initialize configuration as NumPy arrays
+        self.Mmax = array_expand(Mmax, 220000.0, self.n_reactors)
+        self.max_flow_LF = array_expand(max_flow_LF, (2487/3600), self.n_reactors)
+        self.max_flow_C5 = array_expand(max_flow_C5, (628/3600), self.n_reactors)
+        
+        self.species_names = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F', 'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
         self.idx = {name: i for i, name in enumerate(self.species_names)}
         
+        # Pre-allocate feed concentrations as NumPy arrays
         self.C_C5 = np.zeros(15)
         _C5_vals = {'CS':1.2, 'XS':0.5, 'LS':0.7, 'G':10.0, 'X':29.7, 'F':0.5, 'AC':4.1, 'ACT':0.1, 'HMF':0.3}
         for k, v in _C5_vals.items(): self.C_C5[self.idx[k]] = v
@@ -115,11 +131,10 @@ class FermentationEnv:
         _LF_vals = {'CS':50.0, 'XS':1.0, 'LS':78.0, 'G':98.0, 'X':59.0, 'F':0.2, 'E':4.9, 'AC':16.0, 'ACT':0.1, 'HMF':0.1, 'Base':8.6}
         for k, v in _LF_vals.items(): self.C_LF[self.idx[k]] = v
 
-        self.stateDim = (15 + 1) * 2
-        self.actionDim = 4
+        self.stateDim = (15 + 1) * self.n_reactors
+        self.actionDim = 2 * self.n_reactors
         self.time_step_duration = 3600.0
-        
-        # --- TUNED EULER STEPS ---
+
         self.n_inner_steps_unstable = 20 
         self.n_inner_steps_stable = 10    
         
@@ -129,32 +144,36 @@ class FermentationEnv:
 
     def reset(self):
         self.time_step_count = 0
-        self.M1, self.M2 = 2547.0, 2547.0 
-        self.C1 = np.zeros(len(self.species_names))
-        self.C1[self.idx['Cell']] = (1000 * 147.0) / self.M1 
-        self.C2 = self.C1.copy()
+        # Initialize masses and concentrations as arrays/matrices
+        self.M = np.full(self.n_reactors, 2547.0)
+        self.C = np.zeros((self.n_reactors, len(self.species_names)))
+        
+        # Initial Cell concentration for all reactors
+        init_cell_conc = (1000 * 147.0) / 2547.0
+        self.C[:, self.idx['Cell']] = init_cell_conc
+        
         self.prev_total_ethanol = self._calculate_current_ethanol_mass()
         self.prev_action = np.zeros(self.actionDim)
         return self.get_state_norm()
 
     def _calculate_current_ethanol_mass(self):
-        eth1 = (self.C1[self.idx['Eth']] * self.M1) / 1000.0
-        eth2 = (self.C2[self.idx['Eth']] * self.M2) / 1000.0
-        return eth1 + eth2
+        # Sum of (Eth concentration * Mass) across all reactors
+        eth_masses = (self.C[:, self.idx['Eth']] * self.M) / 1000.0
+        return np.sum(eth_masses)
 
     def get_state_norm(self):
-        s1 = np.append(self.C1 / 200.0, self.M1 / self.Mmax_1)
-        s2 = np.append(self.C2 / 200.0, self.M2 / self.Mmax_2)
-        return np.concatenate([s1, s2]).astype(np.float32)
+        # Normalize concentrations and masses for all reactors
+        norm_C = self.C / 200.0
+        norm_M = (self.M.reshape(-1, 1) / self.Mmax.reshape(-1, 1))
+        state = np.hstack([norm_C, norm_M]).flatten()
+        return state.astype(np.float32)
 
     def step(self, action):
         a_clipped = np.clip(action, -1.0, 1.0)
         a = (a_clipped + 1.0) / 2.0
         
-        flows = [
-            (a[0] * self.max_flow_LF_1, a[1] * self.max_flow_C5_1),
-            (a[2] * self.max_flow_LF_2, a[3] * self.max_flow_C5_2)
-        ]
+        # Reshape actions to (n_reactors, 2) -> [ [LF_1, C5_1], [LF_2, C5_2], ... ]
+        a_reshaped = a.reshape(self.n_reactors, 2)
         
         current_n_steps = self.n_inner_steps_unstable if self.time_step_count < 20 else self.n_inner_steps_stable
         simulation_dt = self.time_step_duration / current_n_steps
@@ -168,41 +187,44 @@ class FermentationEnv:
         overflowed = False
         instability_detected = False
 
-        for i in range(2):
-            m, c = (self.M1, self.C1) if i == 0 else (self.M2, self.C2)
-            m_max = self.Mmax_1 if i == 0 else self.Mmax_2
-            f_lf, f_c5 = flows[i]
+        # Loop through reactors
+        for i in range(self.n_reactors):
+            f_lf = a_reshaped[i, 0] * self.max_flow_LF[i]
+            f_c5 = a_reshaped[i, 1] * self.max_flow_C5[i]
             F_tot = f_lf + f_c5
             material_used_this_step += F_tot * self.time_step_duration
+            
             Cin = (f_c5 * self.C_C5 + f_lf * self.C_LF) / (F_tot + 1e-8)
 
-            # --- CALL JITTED RK4    LOOP ---
-            c, m, unstable = integrate_rk4(c, m, F_tot, Cin, self.params, simulation_dt, current_n_steps)
+            c_new, m_new, unstable = integrate_rk4(
+                self.C[i], self.M[i], F_tot, Cin, self.params, simulation_dt, current_n_steps
+            )
             
-            if unstable:
-                instability_detected = True
-                
+            if unstable: instability_detected = True
 
-            # Toxin and sugar penalties (unchanged)
-            one_third_mark = self.max_steps // 3
-            if self.time_step_count > one_third_mark:
-                if (c[self.idx['F']] / 3.5) > 1: conc_penalty += 50 * (c[self.idx['F']]/3.5 - 1)**2
-                sugar_conc = c[self.idx['G']] + c[self.idx['X']]
-                if (sugar_conc / 120.0) > 1: conc_penalty += 50 * (sugar_conc/120.0 - 1)**2
+            # Concentration penalties
+            if self.time_step_count > (self.max_steps // 3):
+                if (c_new[self.idx['F']] / 3.5) > 1: 
+                    conc_penalty += 50 * (c_new[self.idx['F']]/3.5 - 1)**2
+                sugar_conc = c_new[self.idx['G']] + c_new[self.idx['X']]
+                if (sugar_conc / 120.0) > 1: 
+                    conc_penalty += 50 * (sugar_conc/120.0 - 1)**2
 
-            m_ratio = m / m_max
+            # Volume penalties
+            m_ratio = m_new / self.Mmax[i]
             eps = 1e-8
-            if (m_ratio > 0.8 and m_ratio < 1): vol_penalty += (-np.log(np.maximum(eps, 1.5 - m_ratio))) 
-            if (m_ratio > 0.90 and m_ratio < 1): vol_penalty += 2 *(-np.log(np.maximum(eps, 1.3 - m_ratio)))
-            if (m_ratio > 0.95 and m_ratio < 1): vol_penalty += 4 * ((-np.log(np.maximum(eps, 1.1 - m_ratio))))
+            if 0.8 < m_ratio < 1: 
+                vol_penalty += (-np.log(np.maximum(eps, 1.5 - m_ratio))) 
+            if 0.9 < m_ratio < 1: 
+                vol_penalty += 2 * (-np.log(np.maximum(eps, 1.3 - m_ratio)))
+            if 0.95 < m_ratio < 1: 
+                vol_penalty += 4 * (-np.log(np.maximum(eps, 1.1 - m_ratio)))
+            
             if m_ratio > 1.0:
                 overflowed = True
-                vol_penalty += 100 
-                safe_dist = np.maximum(eps, 1.0 - m_ratio)
-                vol_penalty += 6.0 * (-np.log(safe_dist) - np.log(0.05))
-                
-            if i == 0: self.M1, self.C1 = m, c
-            else: self.M2, self.C2 = m, c
+                vol_penalty += 100 + 6.0 * (-np.log(np.maximum(eps, 1.0 - m_ratio)) - np.log(0.05))
+            
+            self.C[i], self.M[i] = c_new, m_new
 
         current_eth_mass = self._calculate_current_ethanol_mass()
         eth_delta = max(0, current_eth_mass - self.prev_total_ethanol)
@@ -214,9 +236,12 @@ class FermentationEnv:
         
         total_reward = alive_bonus + prod_reward - mat_penalty - vol_penalty - conc_penalty - smoothing_penalty
         
-        if instability_detected or overflowed:
-            return self.get_state_norm(), total_reward, True, {"alive": alive_bonus, "prod": prod_reward, "mat": mat_penalty, "vol": vol_penalty, "conc": conc_penalty, "smooth": smoothing_penalty}
-        
         self.time_step_count += 1
-        done = self.time_step_count >= self.max_steps or overflowed
-        return self.get_state_norm(), total_reward, done, {"alive": alive_bonus, "prod": prod_reward, "mat": mat_penalty, "vol": vol_penalty, "conc": conc_penalty, "smooth": smoothing_penalty}
+        done = self.time_step_count >= self.max_steps or overflowed or instability_detected
+        
+        info = {
+            "alive": alive_bonus, "prod": prod_reward, "mat": mat_penalty, 
+            "vol": vol_penalty, "conc": conc_penalty, "smooth": smoothing_penalty
+        }
+        
+        return self.get_state_norm(), total_reward, done, info

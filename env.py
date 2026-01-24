@@ -68,28 +68,33 @@ def calculate_rates_numba(C, params):
     return R
 
 @njit
-def ode_system(C, M, F_tot, Cin, params):
+def ode_system(C, M, F_in, F_out, Cin, params):
     R = calculate_rates_numba(C, params)
-    dCdt = (F_tot * (Cin - C)) / (M + 1e-8) + R
-    dMdt = F_tot 
+    # Concentration changes due to inflow dilution + biological reactions
+    # Outflow does NOT change concentration (it removes mass and species equally)
+    dCdt = (F_in * (Cin - C)) / (M + 1e-8) + R
+    # Mass change is the difference between all streams
+    dMdt = F_in - F_out 
     return dCdt, dMdt
 
-# --- NEW: JIT-COMPILED INTEGRATION LOOP ---
+
 @njit
-def integrate_rk4(c_init, m_init, F_tot, Cin, params, dt, n_steps):
-    """Performs RK4 integration for n_steps."""
+def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
     c = c_init.copy()
     m = m_init
-    
     for _ in range(n_steps):
-        dc1, dm1 = ode_system(c, m, F_tot, Cin, params)
-        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m + 0.5 * dt * dm1, F_tot, Cin, params)
-        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m + 0.5 * dt * dm2, F_tot, Cin, params)
-        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3, F_tot, Cin, params)
+        dc1, dm1 = ode_system(c, m, F_in, F_out, Cin, params)
+        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m + 0.5 * dt * dm1, F_in, F_out, Cin, params)
+        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m + 0.5 * dt * dm2, F_in, F_out, Cin, params)
+        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3, F_in, F_out, Cin, params)
+        
         c += (dt / 6.0) * (dc1 + 2.0*dc2 + 2.0*dc3 + dc4)
         m += (dt / 6.0) * (dm1 + 2.0*dm2 + 2.0*dm3 + dm4)
-        c = np.maximum(c, 0.0)
-        if np.any(np.isnan(c)) or np.max(c) > 2000.0:
+        
+        c = np.maximum(c, 1e-8) # Ensure concentrations don't become negative
+        m = np.maximum(m, 1) # Ensure mass doesn't become negative
+        
+        if np.any(np.isnan(c)) or np.max(c) > 3000.0:
             return c, m, True 
             
     return c, m, False
@@ -97,19 +102,35 @@ def integrate_rk4(c_init, m_init, F_tot, Cin, params, dt, n_steps):
 class FermentationEnv:
     def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None):
         self.n_reactors = n_reactors
+        self.max_stage_time = 150.0
+        self.n_stage = 5
+        
+        # Updated State Dimension: 
+        # [15 concentrations + 1 mass + 1 stage + 1 timer] * n_reactors 
+        # + 1 (Storage Unit Mass) 
+        # + 2 (Remaining LF and C5 stocks)
+        self.stateDim = (18) * self.n_reactors + 3 
+        
+        self.actionDim = 4 * self.n_reactors # [stage_trigger, flow_lf, flow_c5, flow_reactor_out]
+        self.max_flow_out_reac = 5000.0 / 3600.0  # Max outflow per reactor in kg/s
+        
+        # Resource Capacities
+        self.initial_lf = 300000.0  # Total available LF in kg
+        self.initial_c5 = 300000.0  # Total available C5 in kg
+        
+        # Central Storage Unit Config
+        self.S_max = 400000.0        # Maximum capacity [kg]
+        self.S_min = 5000.0          # Minimum threshold [kg]
+        self.S_out_rate = 4000.0     # Constant output rate [kg/hr]
+        self.S_initial = 100000.0    # Starting mass [kg]
         
         def array_expand(arr, default_value, size):
-            """Ensures input is a numpy array and matches the required size."""
             if arr is None:
                 return np.full(size, default_value, dtype=np.float64)
-            
-            # Convert list or other sequences to numpy array
             arr = np.array(arr, dtype=np.float64)
-            
             if arr.size > size:
                 raise ValueError(f"Array length {arr.size} exceeds number of reactors {size}.")
             elif arr.size < size:
-                # Pad with the default value if the array is too short
                 padding = np.full(size - arr.size, default_value, dtype=np.float64)
                 arr = np.concatenate([arr, padding])
             return arr
@@ -122,7 +143,7 @@ class FermentationEnv:
         self.species_names = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F', 'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
         self.idx = {name: i for i, name in enumerate(self.species_names)}
         
-        # Pre-allocate feed concentrations as NumPy arrays
+        # Feed concentrations
         self.C_C5 = np.zeros(15)
         _C5_vals = {'CS':1.2, 'XS':0.5, 'LS':0.7, 'G':10.0, 'X':29.7, 'F':0.5, 'AC':4.1, 'ACT':0.1, 'HMF':0.3}
         for k, v in _C5_vals.items(): self.C_C5[self.idx[k]] = v
@@ -131,117 +152,263 @@ class FermentationEnv:
         _LF_vals = {'CS':50.0, 'XS':1.0, 'LS':78.0, 'G':98.0, 'X':59.0, 'F':0.2, 'E':4.9, 'AC':16.0, 'ACT':0.1, 'HMF':0.1, 'Base':8.6}
         for k, v in _LF_vals.items(): self.C_LF[self.idx[k]] = v
 
-        self.stateDim = (15 + 1) * self.n_reactors
-        self.actionDim = 2 * self.n_reactors
         self.time_step_duration = 3600.0
-
         self.n_inner_steps_unstable = 20 
         self.n_inner_steps_stable = 10    
-        
-        self.max_steps = 200
+        self.max_steps = 600
         self.params = np.zeros(1)
         self.reset()
-
+        
+        
     def reset(self):
+        """
+        Resets the environment to the initial starting state for a new episode.
+        """
         self.time_step_count = 0
-        # Initialize masses and concentrations as arrays/matrices
-        self.M = np.full(self.n_reactors, 2547.0)
+        
+        # 1. Global Resource Initialization
+        # Reset feedstock stocks to their initial maximum values
+        self.total_lf = self.initial_lf 
+        self.total_c5 = self.initial_c5 
+        
+        # 2. Central Storage Unit Initialization
+        # Reset the storage mass to the starting baseline
+        self.S_mass = self.S_initial
+        
+        # 3. Reactor State Initialization
+        # Initialize masses and concentrations as arrays for vectorized operations
+        self.M = np.full(self.n_reactors, 10000.0)
         self.C = np.zeros((self.n_reactors, len(self.species_names)))
         
-        # Initial Cell concentration for all reactors
-        init_cell_conc = (1000 * 147.0) / 2547.0
+        # Reset stages and timers for all reactors
+        self.current_stage = np.zeros(self.n_reactors, dtype=np.int32)
+        self.stage_time_remaining = np.zeros(self.n_reactors, dtype=np.float64)
+        
+        # 4. Inoculum Setup (Initial Yeast Loading)
+        # Apply initial cell concentration to all reactors
+        # (1000 * 147.0 kg biomass) / 10000.0 kg total mass
+        init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[:, self.idx['Cell']] = init_cell_conc
         
-        self.prev_total_ethanol = self._calculate_current_ethanol_mass()
+        # 5. Tracking and Housekeeping
+        # Initialize previous action for the smoothing penalty calculation
         self.prev_action = np.zeros(self.actionDim)
+        
         return self.get_state_norm()
-
-    def _calculate_current_ethanol_mass(self):
-        # Sum of (Eth concentration * Mass) across all reactors
-        eth_masses = (self.C[:, self.idx['Eth']] * self.M) / 1000.0
-        return np.sum(eth_masses)
-
+    
     def get_state_norm(self):
-        # Normalize concentrations and masses for all reactors
-        norm_C = self.C / 200.0
+        """
+        Normalizes and flattens the environment state for the RL agent.
+        Includes reactor stats, storage mass, and remaining feedstock stocks.
+        """
+        # 1. Normalize Chemical Concentrations (C)
+        # Scaled by 200.0 based on typical operating ranges
+        norm_C = self.C / 200.0 
+        
+        # 2. Normalize Reactor Masses (M)
+        # Scaled by individual Mmax for each reactor
         norm_M = (self.M.reshape(-1, 1) / self.Mmax.reshape(-1, 1))
-        state = np.hstack([norm_C, norm_M]).flatten()
+        
+        # 3. Normalize Reactor Stages
+        # Scaled by 4.0 (for stages 0 to 4)
+        norm_stage = (self.current_stage.reshape(-1, 1) / 4.0)
+        
+        # 4. Normalize Stage Timers
+        # Scaled by 150.0 (maximum expected stage duration)
+        norm_time_rem = (self.stage_time_remaining.reshape(-1, 1) / 150.0)
+        
+        # 5. Normalize Central Storage Mass (S)
+        # Scaled by the storage capacity of 400,000 kg
+        norm_S = np.array([self.S_mass / self.S_max])
+        
+        # 6. Normalize Remaining Feedstock Stocks
+        # Scaled by their respective initial total amounts
+        norm_LF_stock = np.array([self.total_lf / self.initial_lf])
+        norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
+        
+        # --- Grouping Per Reactor ---
+        # Each reactor block: [C(15), M(1), Stage(1), Timer(1)] = 18 elements
+        reactor_states = np.hstack([norm_C, norm_M, norm_stage, norm_time_rem])
+        
+        # Flatten reactor states and append global storage + resource states
+        # Total Dim: (18 * n_reactors) + 1 (S) + 1 (LF) + 1 (C5)
+        state = np.concatenate([
+            reactor_states.flatten(), 
+            norm_S.flatten(),
+            norm_LF_stock.flatten(),
+            norm_C5_stock.flatten()
+        ])
+        
         return state.astype(np.float32)
+    
+    def _reset_single_reactor(self, i):
+        """
+        Re-seeds a single reactor for a new batch cycle after Cleanup (Stage 4).
+        This resets mass and concentrations to the initial Inoculum state.
+        """
+        # 1. Reset Mass to the initial loading baseline (10,000 kg)
+        self.M[i] = 10000.0
+        
+        # 2. Clear all chemical and metabolic concentrations
+        # Resets CS, XS, LS, sugars, ethanol, etc., to zero
+        self.C[i, :] = 0.0
+        
+        # 3. Re-seed the initial Yeast (Cell) concentration
+        # Uses the standard loading of 147 kg per 10,000 kg of mass
+        # Multiplied by 1000 to convert from kg/kg to the model's g/kg unit
+        init_cell_conc = (1000 * 147.0) / 10000.0
+        self.C[i, self.idx['Cell']] = init_cell_conc
 
     def step(self, action):
+        # 1. Action Processing (UNCHANGED)
         a_clipped = np.clip(action, -1.0, 1.0)
         a = (a_clipped + 1.0) / 2.0
+        a_reshaped = a.reshape(self.n_reactors, 4)
         
-        # Reshape actions to (n_reactors, 2) -> [ [LF_1, C5_1], [LF_2, C5_2], ... ]
-        a_reshaped = a.reshape(self.n_reactors, 2)
-        
+        step_consumed_lf, step_consumed_c5 = 0.0, 0.0
+        total_reactor_outflow, total_harvested_eth = 0.0, 0.0
+
+        # 2. Stage Transition Logic
+        for i in range(self.n_reactors):
+            if self.current_stage[i] == 3:
+                # UPDATED: Transition threshold matches the 10kg stability buffer
+                if self.M[i] <= 50.0:
+                    self.current_stage[i] = 4
+                    self.stage_time_remaining[i] = 20.0
+            elif self.stage_time_remaining[i] <= 0:
+                # ... (Reset/Progress logic unchanged) ...
+                if self.current_stage[i] == 4:
+                    self.current_stage[i] = 0
+                    self._reset_single_reactor(i)
+                else:
+                    self.current_stage[i] += 1
+                self.stage_time_remaining[i] = 10 + a_reshaped[i, 0] * (150 - 10)
+
+        # 3. Physics Execution
         current_n_steps = self.n_inner_steps_unstable if self.time_step_count < 20 else self.n_inner_steps_stable
         simulation_dt = self.time_step_duration / current_n_steps
+        overflowed, instability_detected = False, False
 
-        smoothing_penalty = 0.005 * np.mean(np.square(a_clipped - self.prev_action))
-        self.prev_action = a_clipped.copy()
+        for i in range(self.n_reactors):
+            stg = self.current_stage[i]
+            raw_lf, raw_c5, raw_out = a_reshaped[i, 1], a_reshaped[i, 2], a_reshaped[i, 3]
+            f_in_lf, f_in_c5, f_out_reac = 0.0, 0.0, 0.0
 
+            if stg == 0: f_in_lf = raw_lf * self.max_flow_LF[i]
+            elif stg == 1:
+                f_in_lf = raw_lf * self.max_flow_LF[i]
+                f_in_c5 = raw_c5 * self.max_flow_C5[i]
+            elif stg == 3:
+                # STABILITY FIX: Limit outflow to available mass
+                max_possible_f = max(0.0, (self.M[i] - 10.0) / self.time_step_duration)
+                f_out_reac = min(raw_out * self.max_flow_out_reac, max_possible_f)
+                
+                total_harvested_eth += (f_out_reac * self.C[i, self.idx['Eth']]) * self.time_step_duration
+                total_reactor_outflow += f_out_reac
+            
+            if stg != 4:
+                # RESOURCE DEPLETION logic
+                act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
+                act_c5_mass = min(f_in_c5 * self.time_step_duration, self.total_c5)
+                
+                self.total_lf -= act_lf_mass
+                self.total_c5 -= act_c5_mass
+                step_consumed_lf += act_lf_mass
+                step_consumed_c5 += act_c5_mass
+                
+                f_lf_act = act_lf_mass / self.time_step_duration
+                f_c5_act = act_c5_mass / self.time_step_duration
+                if (f_lf_act + f_c5_act) > 0:
+                    Cin = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / (f_lf_act + f_c5_act)
+                else:
+                    Cin = np.zeros(15) # Default for batch/unload stages
+
+                c_new, m_new, unstable = integrate_rk4(
+                    self.C[i], self.M[i], (f_lf_act + f_c5_act), f_out_reac, Cin, self.params, simulation_dt, current_n_steps
+                )
+                self.C[i], self.M[i] = c_new, m_new
+                if unstable: instability_detected = True
+                if m_new > self.Mmax[i]: overflowed = True
+            
+            self.stage_time_remaining[i] -= 1.0
+
+        # 4. Storage Update (OUTSIDE the loop)
+        self.S_mass += (total_reactor_outflow * self.time_step_duration - self.S_out_rate)
+        self.S_mass = np.maximum(0.0, self.S_mass)
+
+        # 5. REWARD AND PENALTY CALCULATIONS
+    
+        # A. Production Rewards
+        # Incentive for physical ethanol harvested
+        prod_reward = 20 * (total_harvested_eth / 1e6) 
+        # Incentive to keep the simulation stable
+        alive_bonus = 0.1 if not (overflowed or instability_detected) else 0.0
+
+        # B. Constraint Penalties (Log-scale Staircase)
         vol_penalty = 0.0
         conc_penalty = 0.0
-        material_used_this_step = 0.0
-        overflowed = False
-        instability_detected = False
+        storage_penalty = 0.0
+        starvation_penalty = 0.0
 
-        # Loop through reactors
         for i in range(self.n_reactors):
-            f_lf = a_reshaped[i, 0] * self.max_flow_LF[i]
-            f_c5 = a_reshaped[i, 1] * self.max_flow_C5[i]
-            F_tot = f_lf + f_c5
-            material_used_this_step += F_tot * self.time_step_duration
-            
-            Cin = (f_c5 * self.C_C5 + f_lf * self.C_LF) / (F_tot + 1e-8)
+            # 1. Reactor Volume Constraint
+            if self.M[i] > self.Mmax[i]:
+                vol_error = (self.M[i] - self.Mmax[i]) / self.Mmax[i]
+                staircase_vol = np.floor(vol_error * 10) / 10 
+                vol_penalty += 10 * np.log1p(staircase_vol * 100)
 
-            c_new, m_new, unstable = integrate_rk4(
-                self.C[i], self.M[i], F_tot, Cin, self.params, simulation_dt, current_n_steps
-            )
-            
-            if unstable: instability_detected = True
-
-            # Concentration penalties
+            # 2. Biological Concentration Constraint
             if self.time_step_count > (self.max_steps // 3):
-                if (c_new[self.idx['F']] / 3.5) > 1: 
-                    conc_penalty += 50 * (c_new[self.idx['F']]/3.5 - 1)**2
-                sugar_conc = c_new[self.idx['G']] + c_new[self.idx['X']]
-                if (sugar_conc / 120.0) > 1: 
-                    conc_penalty += 50 * (sugar_conc/120.0 - 1)**2
-
-            # Volume penalties
-            m_ratio = m_new / self.Mmax[i]
-            eps = 1e-8
-            if 0.8 < m_ratio < 1: 
-                vol_penalty += (-np.log(np.maximum(eps, 1.5 - m_ratio))) 
-            if 0.9 < m_ratio < 1: 
-                vol_penalty += 2 * (-np.log(np.maximum(eps, 1.3 - m_ratio)))
-            if 0.95 < m_ratio < 1: 
-                vol_penalty += 4 * (-np.log(np.maximum(eps, 1.1 - m_ratio)))
+                f_ratio = self.C[i, self.idx['F']] / 3.5
+                s_ratio = (self.C[i, self.idx['G']] + self.C[i, self.idx['X']]) / 120.0
+                max_ratio = max(f_ratio, s_ratio)
+                if max_ratio > 1.0:
+                    conc_error = max_ratio - 1.0
+                    staircase_conc = np.floor(conc_error * 5) / 5
+                    conc_penalty += 5 * np.log1p(staircase_conc * 50)
             
-            if m_ratio > 1.0:
-                overflowed = True
-                vol_penalty += 100 + 6.0 * (-np.log(np.maximum(eps, 1.0 - m_ratio)) - np.log(0.05))
-            
-            self.C[i], self.M[i] = c_new, m_new
+            # 3. Feedstock Starvation Penalty
+            if self.total_lf <= 0 and a_reshaped[i, 1] > 0.01:
+                starvation_penalty += 2.0 * a_reshaped[i, 1]
+            if self.total_c5 <= 0 and a_reshaped[i, 2] > 0.01:
+                starvation_penalty += 2.0 * a_reshaped[i, 2]
 
-        current_eth_mass = self._calculate_current_ethanol_mass()
-        eth_delta = max(0, current_eth_mass - self.prev_total_ethanol)
-        self.prev_total_ethanol = current_eth_mass
+        # 4. Storage Tank Constraints
+        if self.S_mass > self.S_max:
+            s_over_error = (self.S_mass - self.S_max) / self.S_max
+            storage_penalty += 15 * np.log1p(np.floor(s_over_error * 10))
+        elif self.S_mass < self.S_min:
+            s_under_error = (self.S_min - self.S_mass) / self.S_min
+            storage_penalty += 15 * np.log1p(np.floor(s_under_error * 10))
 
-        prod_reward = 10 * (eth_delta / 10000.0)
-        mat_penalty = 3 * (material_used_this_step / 1000.0) / 10000.0
-        alive_bonus = 0.01 if not overflowed else 0.0
-        
-        total_reward = alive_bonus + prod_reward - mat_penalty - vol_penalty - conc_penalty - smoothing_penalty
-        
+        # C. Efficiency and Smoothing Penalties
+        smoothing_penalty = 0.01 * np.mean(np.square(a_clipped - self.prev_action))
+        self.prev_action = a_clipped.copy()
+
+        eff_penalty = 0.0
+        for i in range(self.n_reactors):
+            if self.current_stage[i] == 3: # Discourage stalling in Unload
+                eff_penalty += 0.05 
+
+        # 6. FINAL CALCULATION AND HOUSEKEEPING
+        total_reward = (prod_reward + alive_bonus) - (
+            vol_penalty + conc_penalty + smoothing_penalty + 
+            eff_penalty + storage_penalty + starvation_penalty
+        )
+
         self.time_step_count += 1
+        # Episode ends if max steps reached, a reactor overflows, or physics crash
         done = self.time_step_count >= self.max_steps or overflowed or instability_detected
-        
+
         info = {
-            "alive": alive_bonus, "prod": prod_reward, "mat": mat_penalty, 
-            "vol": vol_penalty, "conc": conc_penalty, "smooth": smoothing_penalty
+            "prod": prod_reward,
+            "vol": vol_penalty,
+            "conc": conc_penalty,
+            "storage": storage_penalty,
+            "starvation": starvation_penalty,
+            "eth_harvested": total_harvested_eth,
+            "lf_remaining": self.total_lf,
+            "c5_remaining": self.total_c5
         }
-        
+
         return self.get_state_norm(), total_reward, done, info

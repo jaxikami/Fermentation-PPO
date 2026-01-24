@@ -4,20 +4,22 @@ import csv
 
 # --- LOGGING UTILS ---
 
-def initialize_csv(file_name, species_names, n_reactors=1):
+def initialize_csv(base_name, n_reactors, species_names):
     """
-    Initializes log for multi-reactor tracking. 
-    By default, logs the state of the first reactor to keep CSV size manageable.
+    Initializes multiple CSV log files, one for each reactor.
     """
-    with open(file_name, mode='w', newline='') as file:
-        writer = csv.writer(file)
-        # Headers for reward components
-        comp_headers = ['Prod_Rew', 'Mat_Pen', 'Vol_Pen', 'Conc_Pen', 'Alive_Bon']
-        
-        # Headers for the first reactor (as configured in the current main.py)
-        state_headers = ['R1_Mass'] + [f'R1_{name}' for name in species_names]
-        
-        writer.writerow(['Episode', 'Reward', 'AvgReward', 'Entropy'] + comp_headers + state_headers)
+    file_names = [f"reactor_{i+1}_{base_name}" for i in range(n_reactors)]
+    
+    comp_headers = ['Prod_Rew', 'Vol_Pen', 'Conc_Pen', 'Storage_Pen', 'Starve_Pen', 'Alive_Bon']
+    state_headers = ['Mass'] + [f'{name}' for name in species_names]
+    header = ['Episode', 'Total_Reward', 'Avg_Reward', 'Entropy'] + comp_headers + state_headers
+
+    for f_name in file_names:
+        with open(f_name, mode='w', newline='') as file:
+            writer = csv.writer(file)
+            writer.writerow(header)
+    
+    return file_names
 
 def log_to_csv(file_name, data_row):
     with open(file_name, mode='a', newline='') as file:
@@ -26,14 +28,11 @@ def log_to_csv(file_name, data_row):
 
 # --- PLOTTING UTILS ---
 
-def plot_evaluation_results(time_hours, reactor_histories, flows, mass_histories):
+def plot_evaluation_results(time_hours, reactor_histories, flows, mass_histories, storage_history):
     """
-    Plots dynamics for an arbitrary number of reactors.
-    reactor_histories: list of dicts (one per reactor)
-    mass_histories: list of lists (one per reactor)
+    Plots dynamics for an arbitrary number of reactors, including storage tank and outflows.
     """
     n_reactors = len(reactor_histories)
-    # Using a colormap to handle multiple reactors
     colors = plt.cm.jet(np.linspace(0, 1, n_reactors))
     
     plt.figure(figsize=(18, 14))
@@ -47,21 +46,25 @@ def plot_evaluation_results(time_hours, reactor_histories, flows, mass_histories
     plt.legend(fontsize='x-small')
     plt.grid(True)
 
-    # 2. Control Actions
+    # 2. Control Actions (LF, C5, and OUTFLOW)
     ax1 = plt.subplot(3, 2, 2)
     for i in range(n_reactors):
         ax1.plot(time_hours, flows[f'LF_{i+1}'], color=colors[i], label=f'R{i+1} Fiber (LF)')
-    ax1.set_ylabel('Fiber Flow (kg/s)')
+        # Include Outflow from the reactor
+        ax1.plot(time_hours, flows[f'Out_{i+1}'], color=colors[i], linestyle='-.', alpha=0.5, label=f'R{i+1} Outflow')
+    ax1.set_ylabel('LF & Outflow (kg/s)')
     ax1.set_ylim(bottom=0)
     
     ax2 = ax1.twinx()
     for i in range(n_reactors):
-        ax2.plot(time_hours, flows[f'C5_{i+1}'], color=colors[i], linestyle='--', label=f'R{i+1} C5')
+        ax2.plot(time_hours, flows[f'C5_{i+1}'], color=colors[i], linestyle='--', label=f'R{i+1} Sugar (C5)')
     ax2.set_ylabel('C5 Flow (kg/s)')
     ax2.set_ylim(bottom=0)
     
-    ax1.legend(loc='upper right', fontsize='xx-small', ncol=2)
-    plt.title('Control Flow Rates')
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper right', fontsize='xx-small', ncol=2)
+    plt.title('Control Flow Rates (Inflow & Outflow)')
     plt.grid(True)
 
     # 3. Biomass (Yeast)
@@ -73,18 +76,20 @@ def plot_evaluation_results(time_hours, reactor_histories, flows, mass_histories
     plt.legend(fontsize='x-small')
     plt.grid(True)
 
-    # 4. Total Reactor Mass Tracking
+    # 4. Total Mass Tracking (REACTORS + STORAGE)
     plt.subplot(3, 2, 4)
     for i in range(n_reactors):
         plt.plot(time_hours, mass_histories[i], color=colors[i], label=f'R{i+1} Mass')
-    plt.title('Reactor Volume/Mass Tracking')
+    # Include the mass in the storage unit
+    plt.plot(time_hours, storage_history, color='black', linestyle='--', linewidth=2, label='Storage Tank Mass')
+    plt.title('Mass Tracking (Reactors & Storage Unit)')
     plt.ylabel('Mass (kg)')
     plt.legend(fontsize='x-small')
     plt.grid(True)
 
-    # 5. Primary Substrates (Sugars) - Focus on Reactor 1 and 2 if many exist to avoid clutter
+    # 5. Primary Substrates (Sugars)
     plt.subplot(3, 2, 5)
-    for i in range(min(n_reactors, 3)): # Plotting up to 3 reactors for clarity
+    for i in range(min(n_reactors, 3)):
         plt.plot(time_hours, reactor_histories[i]['G'], color=colors[i], alpha=0.6, label=f'R{i+1} Glu')
         plt.plot(time_hours, reactor_histories[i]['X'], color=colors[i], linestyle=':', label=f'R{i+1} Xyl')
     plt.title('Sugar Depletion (Selected Reactors)')
@@ -107,11 +112,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows, mass_histories
     plt.tight_layout()
     plt.savefig('evaluation_results.png')
     plt.close()
-    
+
 def plot_training_results(rewards, component_history, window=100):
     plt.figure(figsize=(12, 10))
-    
-    # Total Reward
     plt.subplot(3, 1, 1)
     plt.plot(rewards, alpha=0.3, color='gray')
     if len(rewards) >= window:
@@ -119,7 +122,6 @@ def plot_training_results(rewards, component_history, window=100):
         plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
     plt.title("Total Reward")
     
-    # Positive Reward Components
     plt.subplot(3, 1, 2)
     for k in ["prod", "alive"]:
         if k in component_history and len(component_history[k]) >= window:
@@ -127,14 +129,12 @@ def plot_training_results(rewards, component_history, window=100):
     plt.legend()
     plt.title("Positive Reward Components")
 
-    # Negative Penalty Components
     plt.subplot(3, 1, 3)
-    for k in ["mat", "vol", "conc", "smooth"]:
+    for k in ["vol", "conc", "storage", "starvation"]:
         if k in component_history and len(component_history[k]) >= window:
             plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
     plt.legend()
     plt.title("Penalty Components")
-    
     plt.tight_layout()
     plt.savefig('training_results.png')
     plt.close()

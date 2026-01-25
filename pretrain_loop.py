@@ -1,0 +1,141 @@
+import torch
+import torch.nn as nn
+import numpy as np
+import tqdm
+import os
+from env import FermentationEnv
+
+# --- HARDWARE-AGNOSTIC CONFIG ---
+# This will detect ROCm/AMD or CUDA automatically
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {DEVICE}")
+
+STATE_DIM = 57       
+ACTION_DIM = 12      
+LATENT_DIM = 24      
+FEASIBILITY_STEPS = 100000 
+
+# Hyperparameters optimized for speed
+BATCH_K = 64               
+SAMPLES_N = 128            
+KDE_SUPPORT = 64           
+SIGMA_START = 0.5    
+SIGMA_END = 0.05           
+BOUNDARY_COEFF = 0.15
+
+LEARNING_RATE_START = 3e-4 
+LEARNING_RATE_END = 1e-5
+TOLERANCE_START = 1.2
+TOLERANCE_END = 1.0
+
+class FeasibilityPolicy(nn.Module):
+    """Residual Architecture for stable gradient flow."""
+    def __init__(self, state_dim, action_dim, latent_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(state_dim + latent_dim, 512)
+        self.fc2 = nn.Linear(512, 512)
+        self.fc3 = nn.Linear(512, action_dim)
+        self.relu = nn.ReLU()
+        self.tanh = nn.Tanh()
+
+    def forward(self, state, z):
+        x = torch.cat([state, z], dim=-1)
+        x1 = self.relu(self.fc1(x))
+        x2 = self.relu(self.fc2(x1)) + x1 
+        return self.tanh(self.fc3(x2))
+
+def compute_kde_vectorized(samples, support_size=64, sigma=0.1):
+    """Vectorized KDE for fast density estimation."""
+    K, N, Dim = samples.shape
+    indices = torch.randperm(N)[:support_size]
+    support_points = samples[:, indices, :] 
+    
+    samples_sq = samples.pow(2).sum(-1, keepdim=True)
+    support_sq = support_points.pow(2).sum(-1, keepdim=True).transpose(1, 2)
+    cross_term = torch.bmm(samples, support_points.transpose(1, 2))
+    
+    dist_sq = torch.clamp(samples_sq + support_sq - 2 * cross_term, min=0.0)
+    kernel_val = torch.exp(-0.5 * dist_sq / (sigma**2))
+    return torch.mean(kernel_val, dim=-1) 
+
+def train_feasibility():
+    env = FermentationEnv(n_reactors=3)
+    policy = FeasibilityPolicy(STATE_DIM, ACTION_DIM, LATENT_DIM).to(DEVICE)
+    optimizer = torch.optim.Adam(policy.parameters(), lr=LEARNING_RATE_START)
+    
+    # Gradient Scaler for Mixed Precision on AMD
+    scaler = torch.amp.GradScaler('cuda') 
+    
+    # --- PRE-GENERATE STATE BANK (Fixed diversity bottleneck) ---
+    print("Pre-generating 20,000 states...")
+    state_bank_np = env.generate_partial_states(20000)
+    state_bank_t = torch.FloatTensor(state_bank_np).to(DEVICE)
+    
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=FEASIBILITY_STEPS, eta_min=LEARNING_RATE_END
+    )
+    
+    pbar = tqdm.trange(1, FEASIBILITY_STEPS + 1)
+    for step in pbar:
+        # Refresh 5% of the bank every 5000 steps to prevent overfitting
+        if step % 2000 == 0 and step > 0:
+            refresh_size = 3000 # Increased from 1000
+            new_states = env.generate_partial_states(refresh_size)
+            replace_idx = np.random.choice(20000, refresh_size, replace=False)
+            state_bank_np[replace_idx] = new_states
+            state_bank_t = torch.FloatTensor(state_bank_np).to(DEVICE)
+
+        # Fast Sampling
+        idx = torch.randint(0, 20000, (BATCH_K,))
+        states = state_bank_t[idx]
+        states_np = state_bank_np[idx.cpu().numpy()]
+        
+        # Schedule logic
+        half_steps = FEASIBILITY_STEPS // 2
+        tolerance = (TOLERANCE_START - (step / half_steps) * (TOLERANCE_START - TOLERANCE_END)) if step <= half_steps else TOLERANCE_END
+        curr_sigma = max(0.02, SIGMA_START * (0.9999 ** step))
+
+        # --- MIXED PRECISION TRAINING BLOCK ---
+        # Uses FP16 for math and FP32 for weight updates
+        with torch.amp.autocast('cuda'):
+            z = (torch.rand((BATCH_K, SAMPLES_N, LATENT_DIM)).to(DEVICE) * 2) - 1
+            states_rep = states.unsqueeze(1).repeat(1, SAMPLES_N, 1).view(-1, STATE_DIM)
+            actions = policy(states_rep, z.view(-1, LATENT_DIM)).view(BATCH_K, SAMPLES_N, ACTION_DIM)
+
+            # Move to CPU for the environment physics check
+            actions_np = actions.detach().cpu().numpy()
+            g_val_np = env.check_feasibility(states_np, actions_np, tolerance=tolerance)
+            g_val = torch.FloatTensor(g_val_np).to(DEVICE)
+
+            # JS Divergence Loss
+            q_hat = compute_kde_vectorized(actions, support_size=KDE_SUPPORT, sigma=curr_sigma)
+            q_hat = q_hat / (q_hat.sum(dim=1, keepdim=True) + 1e-8)
+            p_hat = g_val / (g_val.sum(dim=1, keepdim=True) + 1e-8)
+            
+            m_hat = 0.5 * (q_hat + p_hat)
+            js_div = 0.5 * (torch.sum(q_hat * torch.log((q_hat + 1e-8) / (m_hat + 1e-8)), dim=1) + 
+                             torch.sum(p_hat * torch.log((p_hat + 1e-8) / (m_hat + 1e-8)), dim=1)).mean()
+
+            boundary_penalty = torch.mean(q_hat * (1.0 - g_val)) 
+            loss = js_div + BOUNDARY_COEFF * boundary_penalty
+
+        # Scaled Optimization Step
+        optimizer.zero_grad()
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()
+
+        if step % 100 == 0:
+            success_rate = (g_val > 0.95).float().mean().item()
+            curr_lr = optimizer.param_groups[0]['lr']
+            pbar.set_description(f"Safe:{success_rate:.1%}|Tol:{tolerance:.2f}|LR:{curr_lr:.2e}")
+            
+            if tolerance <= 1.0 and success_rate > 0.99 and step > 15000:
+                print(f"\nTarget achieved at step {step}.")
+                break
+
+    torch.save(policy.state_dict(), "feasibility_policy.pth")
+
+if __name__ == "__main__":
+    train_feasibility()

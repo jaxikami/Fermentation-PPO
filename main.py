@@ -82,10 +82,9 @@ def run_evaluation(env, agent):
     )
 
 def train():
-    print(f"--- Training PPO (Device: {device}) ---")
+    print(f"--- Training AM-PPO (Device: {device}) ---")
     
     # --- SCALED CONFIGURATION ---
-    # Alignment with env.py: 3 reactors with unique flow constraints
     n_reactors = 3
     Mmax = np.array([220000.0, 220000.0, 220000.0])
     max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
@@ -97,10 +96,8 @@ def train():
         max_flow_LF=max_flow_LF, 
         max_flow_C5=max_flow_C5
     ) 
-    
-    
 
-    # Hyperparameters (Preserved as requested)
+    # Hyperparameters
     update_timestep = env.max_steps * 10
     K_epochs = 10           
     eps_clip = 0.1          
@@ -114,25 +111,36 @@ def train():
     
     # Early Leaving / Plateau Logic
     patience = 100           
-    min_improvement = 1e-5
+    min_improvement = 1e-5  
     best_avg_reward = -100000
     patience_counter = 0
 
-    # Agent initialization uses dynamic env.stateDim and env.actionDim (4 * n_reactors)
-    agent = PPO_Agent(env.stateDim, env.actionDim, lr_actor_init, lr_critic_init, gamma, K_epochs, eps_clip, initial_entropy)
+    # Agent initialization: Uses actionDim for latent_dim
+    agent = PPO_Agent(
+        env.stateDim, 
+        env.actionDim, 
+        lr_actor_init, 
+        lr_critic_init, 
+        gamma, 
+        K_epochs, 
+        eps_clip, 
+        initial_entropy,
+        latent_dim=env.actionDim
+    )
     memory = PPOMemory()
     
     all_rewards = []
     rewards_window = deque(maxlen=100)
     
-    # TRACKING ALL REWARDS AND PENALTIES FROM ENV.PY
-    track_keys = ["prod", "vol", "conc", "storage", "starvation", "alive"]
+    # TRACKING ALL REWARDS AND PENALTIES
+    track_keys = ["prod", "starvation", "eth_harvested", "is_feasible"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
                  
     log_files = initialize_csv(LOG_FILE, env.n_reactors, env.species_names)
     pbar = tqdm.trange(1, TRAIN_EPISODES + 1)
+
     for episode in pbar:
         # Learning rate and Entropy decay
         frac = 1.0 - (episode - 1.0) / TRAIN_EPISODES
@@ -150,12 +158,15 @@ def train():
         done = False 
         
         while not done:
-            action, log_prob = agent.select_action(state)
+            # 1. ACTION MAPPING: Agent returns (physical_action, latent_z, log_prob) [cite: 191, 192]
+            action, latent_z, log_prob = agent.select_action(state)
+            
+            # 2. STORE EXPERIENCE: We store the latent 'z' in memory [cite: 196]
             memory.states.append(torch.FloatTensor(state).to(device))
-            memory.actions.append(torch.FloatTensor(action).to(device))
+            memory.actions.append(torch.FloatTensor(latent_z).to(device))
             memory.logprobs.append(torch.tensor(log_prob).to(device))
             
-            # Action logic in env.py: [stage_trigger, flow_lf, flow_c5, flow_reactor_out]
+            # 3. ENVIRONMENT STEP: Use the mapped physical action [cite: 194]
             state, reward, done, info = env.step(action)
             
             # Accumulate all sub-rewards/penalties from the info dict
@@ -177,13 +188,11 @@ def train():
             full_comp_history[k].append(ep_components[k])
             comp_window[k].append(ep_components[k])
         
-        # FULL PROGRESS BAR: Displays all Reward and Penalty components
+        # UPDATED PROGRESS BAR: Removed Vol/Conc (handled by feasibility)
         pbar.set_description(
             f"Rwd:{np.mean(rewards_window):.1f}|"
             f"Eth:{np.mean(comp_window['prod']):.2f}|"
-            f"Vol:{np.mean(comp_window['vol']):.1f}|"
-            f"Tox:{np.mean(comp_window['conc']):.1f}|"
-            f"Stg:{np.mean(comp_window['storage']):.1f}|"
+            f"Safe:{np.mean(comp_window['is_feasible']):.2%}|"
             f"Strv:{np.mean(comp_window['starvation']):.1f}"
         )
 
@@ -199,10 +208,9 @@ def train():
             else:
                 patience_counter += 1
             
-            # Log representative data (Reactor 1 mass/conc) and all rewards to CSV
-            comp_data = [ep_components[k] for k in track_keys]
+            # Logging mechanism
+            comp_data = [ep_components.get(k, 0.0) for k in ["prod", "vol", "conc", "storage", "starvation", "alive"]]
             for i in range(env.n_reactors):
-                # Construct data row: Common metrics + Reactor-specific Mass + Reactor-specific Concentrations
                 log_data = (
                     [episode, ep_reward, avg_reward, agent.entropy_coeff] + 
                     comp_data + 

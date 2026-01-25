@@ -122,7 +122,7 @@ class FermentationEnv:
         self.S_max = 400000.0        # Maximum capacity [kg]
         self.S_min = 5000.0          # Minimum threshold [kg]
         self.S_out_rate = 4000.0     # Constant output rate [kg/hr]
-        self.S_initial = 100000.0    # Starting mass [kg]
+        self.S_initial = 350000.0    # Starting mass [kg]
         
         def array_expand(arr, default_value, size):
             if arr is None:
@@ -258,6 +258,102 @@ class FermentationEnv:
         # Multiplied by 1000 to convert from kg/kg to the model's g/kg unit
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[i, self.idx['Cell']] = init_cell_conc
+    
+    def check_feasibility(self, states_norm, actions_batch, tolerance=1.0):
+        """
+        Vectorized feasibility engine. Handles both 3D pretraining batches 
+        and 1D/2D inference steps.
+        """
+        # 1. Shape Normalization: Ensure inputs are treated as [K, N, Dim]
+        # K = Batch size (states), N = Sample size (actions)
+        if states_norm.ndim == 1:
+            states_norm = states_norm[np.newaxis, :] # [1, 57]
+        
+        if actions_batch.ndim == 1:
+            # Standard PPO step: single action for a single state
+            actions_batch = actions_batch[np.newaxis, np.newaxis, :] # [1, 1, 12]
+        elif actions_batch.ndim == 2:
+            # Batch of single actions per state
+            actions_batch = actions_batch[:, np.newaxis, :] # [K, 1, 12]
+
+        batch_k = actions_batch.shape[0]
+        samples_n = actions_batch.shape[1]
+
+        # 2. Action Reshaping and Scaling
+        a = (np.clip(actions_batch, -1.0, 1.0) + 1.0) / 2.0
+        a_reshaped = a.reshape(batch_k, samples_n, self.n_reactors, 4)
+        
+        # 3. State Extraction
+        # Masses: indices 15, 33, 51 | Furfural: 6, 24, 42 | Sugars: (4+5), (22+23), (40+41)
+        m_indices = np.array([15, 33, 51])
+        f_indices = np.array([6, 24, 42])
+        g_indices = np.array([4, 22, 40])
+        x_indices = np.array([5, 23, 41])
+        
+        current_m = (states_norm[:, m_indices] * self.Mmax)[:, np.newaxis, :]
+        f_concs = (states_norm[:, f_indices] * 200.0)[:, np.newaxis, :]
+        sugar_concs = ((states_norm[:, g_indices] + states_norm[:, x_indices]) * 200.0)[:, np.newaxis, :]
+        
+        # 4. Mass Balance Calculation
+        f_in_lf = a_reshaped[:, :, :, 1] * self.max_flow_LF
+        f_in_c5 = a_reshaped[:, :, :, 2] * self.max_flow_C5
+        f_out_reac = a_reshaped[:, :, :, 3] * self.max_flow_out_reac
+        
+        m_next = current_m + (f_in_lf + f_in_c5 - f_out_reac) * self.time_step_duration
+        
+        # 5. Hinge Error Magnitudes
+        # We normalize each error by its limit so the optimizer treats them with equal priority.
+        m_err = np.maximum(0, m_next - (self.Mmax * tolerance)) / self.Mmax
+        tox_err = np.maximum(0, f_concs - (3.5 * tolerance)) / 3.5
+        sugar_err = np.maximum(0, sugar_concs - (120.0 * tolerance)) / 120.0
+        
+        # Combined total violation across all 3 reactors
+        total_err = np.sum(m_err + tox_err + sugar_err, axis=-1)
+        
+        # 6. Scoring Output
+        # Smooth exponential for pretraining gradients; binary-like for PPO step termination.
+        g_score = np.exp(-10.0 * total_err).astype(np.float32)
+
+        # If this is a single action check (Inference in main.py), return a hard binary flag.
+        if batch_k == 1 and samples_n == 1:
+            return 1.0 if g_score[0, 0] > 0.98 else 0.0
+
+        return g_score # [K, N] array for Pretraining
+
+    def generate_partial_states(self, batch_size):
+        """
+        High-speed vectorized state generation with independent reactor randomization.
+        """
+        # 1. Pre-allocate the matrix [batch_size, 57]
+        states = np.zeros((batch_size, self.stateDim))
+        
+        # 2. Vectorized Reactor randomization for ALL reactors at once
+        # We generate [batch_size, 3] arrays to ensure each reactor is unique
+        mass_ratios = np.random.uniform(0.1, 1.1, (batch_size, self.n_reactors)) 
+        furfural = np.random.uniform(0.0, 4.5, (batch_size, self.n_reactors))
+        glucose = np.random.uniform(0.0, 140.0, (batch_size, self.n_reactors))
+        xylose = np.random.uniform(0.0, 140.0, (batch_size, self.n_reactors))
+        
+        # 3. Fill reactor blocks using slice assignment
+        for i in range(self.n_reactors):
+            base = i * 18
+            # Independent values for reactor i across all batch samples
+            states[:, base + 4] = glucose[:, i] / 200.0    # Normalized Glucose
+            states[:, base + 5] = xylose[:, i] / 200.0     # Normalized Xylose
+            states[:, base + 6] = furfural[:, i] / 200.0   # Normalized Furfural
+            states[:, base + 15] = mass_ratios[:, i]       # Normalized Mass
+            states[:, base + 9] = 1.47 / 100.0             # Fixed Biomass baseline
+            
+            # Randomize the stage and timer to cover mid-cycle scenarios
+            states[:, base + 16] = np.random.randint(0, 5, batch_size) / 4.0
+            states[:, base + 17] = np.random.uniform(0, 150.0, batch_size) / 150.0
+
+        # 4. Fill Global Stocks (Randomized to ensure stock-out awareness)
+        states[:, -3] = np.random.uniform(0.1, 1.0, batch_size) # Storage mass
+        states[:, -2:] = np.random.uniform(0.1, 1.0, (batch_size, 2)) # LF and C5 stocks
+                
+        return states.astype(np.float32)
+        
 
     def step(self, action):
         # 1. Action Processing (UNCHANGED)
@@ -332,83 +428,65 @@ class FermentationEnv:
             
             self.stage_time_remaining[i] -= 1.0
 
-        # 4. Storage Update (OUTSIDE the loop)
+        # 4. Storage Update
         self.S_mass += (total_reactor_outflow * self.time_step_duration - self.S_out_rate)
         self.S_mass = np.maximum(0.0, self.S_mass)
 
         # 5. REWARD AND PENALTY CALCULATIONS
-    
-        # A. Production Rewards
+        
+        # A. Feasibility Check (Step 1)
+        # We verify if the current state + action is physically/biologically allowed
+        is_feasible = self.check_feasibility(self.get_state_norm(), action)
+
+        # B. Production Rewards (Primary Objective)
         # Incentive for physical ethanol harvested
         prod_reward = 20 * (total_harvested_eth / 1e6) 
         # Incentive to keep the simulation stable
-        alive_bonus = 0.1 if not (overflowed or instability_detected) else 0.0
+        alive_bonus = 0.1 if (is_feasible == 1.0 and not instability_detected) else 0.0
 
-        # B. Constraint Penalties (Log-scale Staircase)
-        vol_penalty = 0.0
-        conc_penalty = 0.0
-        storage_penalty = 0.0
+        # C. Resource and Operational Penalties (Non-Feasibility Constraints)
+        # We keep these because they guide behavior without being 'hard' physical walls
         starvation_penalty = 0.0
-
+        eff_penalty = 0.0
+        
         for i in range(self.n_reactors):
-            # 1. Reactor Volume Constraint
-            if self.M[i] > self.Mmax[i]:
-                vol_error = (self.M[i] - self.Mmax[i]) / self.Mmax[i]
-                staircase_vol = np.floor(vol_error * 10) / 10 
-                vol_penalty += 10 * np.log1p(staircase_vol * 100)
-
-            # 2. Biological Concentration Constraint
-            if self.time_step_count > (self.max_steps // 3):
-                f_ratio = self.C[i, self.idx['F']] / 3.5
-                s_ratio = (self.C[i, self.idx['G']] + self.C[i, self.idx['X']]) / 120.0
-                max_ratio = max(f_ratio, s_ratio)
-                if max_ratio > 1.0:
-                    conc_error = max_ratio - 1.0
-                    staircase_conc = np.floor(conc_error * 5) / 5
-                    conc_penalty += 5 * np.log1p(staircase_conc * 50)
-            
-            # 3. Feedstock Starvation Penalty
+            # Feedstock Starvation
             if self.total_lf <= 0 and a_reshaped[i, 1] > 0.01:
                 starvation_penalty += 2.0 * a_reshaped[i, 1]
             if self.total_c5 <= 0 and a_reshaped[i, 2] > 0.01:
                 starvation_penalty += 2.0 * a_reshaped[i, 2]
+                
+            # Operational efficiency
+            if self.current_stage[i] == 3: 
+                eff_penalty += 0.05 
 
-        # 4. Storage Tank Constraints
-        if self.S_mass > self.S_max:
-            s_over_error = (self.S_mass - self.S_max) / self.S_max
-            storage_penalty += 15 * np.log1p(np.floor(s_over_error * 10))
-        elif self.S_mass < self.S_min:
-            s_under_error = (self.S_min - self.S_mass) / self.S_min
-            storage_penalty += 15 * np.log1p(np.floor(s_under_error * 10))
-
-        # C. Efficiency and Smoothing Penalties
+        # D. Efficiency and Smoothing
         smoothing_penalty = 0.01 * np.mean(np.square(a_clipped - self.prev_action))
         self.prev_action = a_clipped.copy()
 
-        eff_penalty = 0.0
-        for i in range(self.n_reactors):
-            if self.current_stage[i] == 3: # Discourage stalling in Unload
-                eff_penalty += 0.05 
-
         # 6. FINAL CALCULATION AND HOUSEKEEPING
+        # Notice: vol_penalty and conc_penalty are REMOVED
+        # These are now handled by the Feasibility Policy mapping [cite: 132]
         total_reward = (prod_reward + alive_bonus) - (
-            vol_penalty + conc_penalty + smoothing_penalty + 
-            eff_penalty + storage_penalty + starvation_penalty
+            smoothing_penalty + eff_penalty + starvation_penalty
         )
 
         self.time_step_count += 1
-        # Episode ends if max steps reached, a reactor overflows, or physics crash
-        done = self.time_step_count >= self.max_steps or overflowed or instability_detected
+        
+        # TERMINATION LOGIC:
+        # We terminate if the agent violates a 'hard' constraint (Feasibility) 
+        # or if the simulation reaches max time or crashes.
+        done = (self.time_step_count >= self.max_steps or 
+                is_feasible == 0.0 or 
+                instability_detected)
 
         info = {
             "prod": prod_reward,
-            "vol": vol_penalty,
-            "conc": conc_penalty,
-            "storage": storage_penalty,
             "starvation": starvation_penalty,
             "eth_harvested": total_harvested_eth,
             "lf_remaining": self.total_lf,
-            "c5_remaining": self.total_c5
+            "c5_remaining": self.total_c5,
+            "is_feasible": is_feasible
         }
 
         return self.get_state_norm(), total_reward, done, info

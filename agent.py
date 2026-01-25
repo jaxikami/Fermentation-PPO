@@ -2,24 +2,38 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 import numpy as np
+import os
 
-# Detect hardware acceleration (CUDA/GPU) or default to CPU
+# Detect hardware acceleration
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+# --- FEASIBILITY POLICY ARCHITECTURE (MUST MATCH PRETRAIN_LOOP.PY) ---
+class FeasibilityPolicy(nn.Module):
+    """Residual Architecture for stable gradient flow. 
+    Must match pretrain_loop.py exactly to load pth file."""
+    def __init__(self, state_dim, action_dim, latent_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(state_dim + latent_dim, 512)
+        self.fc2 = nn.Linear(512, 512)
+        self.fc3 = nn.Linear(512, action_dim)
+        self.relu = nn.ReLU()
+        self.tanh = nn.Tanh()
+
+    def forward(self, state, z):
+        x = torch.cat([state, z], dim=-1)
+        x1 = self.relu(self.fc1(x))
+        x2 = self.relu(self.fc2(x1)) + x1 # Residual Connection
+        return self.tanh(self.fc3(x2))
+
 class PPOMemory:
-    """
-    Buffer to store trajectories (experience) collected during an episode.
-    These are cleared after every PPO update (learning step).
-    """
     def __init__(self):
-        self.states = []      # Observations from the environment
-        self.actions = []     # Actions taken by the policy
-        self.logprobs = []    # Log probability of those actions (required for the ratio)
-        self.rewards = []     # Scaled rewards received from the environment
-        self.is_terminals = [] # Flags indicating if the episode ended
+        self.states = []      
+        self.actions = []     # Now stores Latent 'z' instead of physical 'a' 
+        self.logprobs = []    
+        self.rewards = []     
+        self.is_terminals = [] 
 
     def clear(self):
-        """Resets the memory buffer for the next collection phase."""
         del self.states[:]
         del self.actions[:]
         del self.logprobs[:]
@@ -27,194 +41,159 @@ class PPOMemory:
         del self.is_terminals[:]
 
 class ActorCritic(nn.Module):
-    """
-    Combined Neural Network class containing both the Policy (Actor) 
-    and the Value Function (Critic).
-    """
-    def __init__(self, state_dim, action_dim):
+    def __init__(self, state_dim, action_dim, latent_dim):
         super(ActorCritic, self).__init__()
         
-        # current_log_std_max allows external control over exploration noise.
-        # A value of 0.0 results in a standard deviation of 1.0.
         self.current_log_std_max = 0.0  
-        self.LOG_STD_MIN = -4.0  # Prevents noise from becoming zero (numerical stability)
+        self.LOG_STD_MIN = -4.0  
+        self.latent_dim = latent_dim
 
-        # Actor: Shared layers to extract features from the state
+        # Actor: Shared layers
         self.actor_base = nn.Sequential(
             nn.Linear(state_dim, 256), nn.ReLU(),
             nn.Linear(256, 256), nn.ReLU(),
             nn.Linear(256, 128), nn.ReLU()
         )
         
-        # Actor: Output layer for action means. Tanh scales output to [-1, 1].
-        self.actor_mean = nn.Sequential(
-            nn.Linear(128, action_dim), nn.Tanh()
-        )
-        
-        # Actor: Learnable parameter for the standard deviation (exploration noise).
-        # It is initialized to 0 (which means std=1.0 after exp()).
-        self.log_std = nn.Parameter(torch.zeros(action_dim))
+        # FIX: Removed Tanh() here to allow the distribution mean to exist 
+        # outside [-1, 1] before squashing the sample.
+        self.actor_latent_mean = nn.Linear(128, latent_dim) 
+        self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
-        # Critic: Estimates the 'Value' (expected return) of a given state.
-        # This is used to calculate the 'Advantage' during training.
+        # Critic: Estimating Value
         self.critic = nn.Sequential(
             nn.Linear(state_dim, 256), nn.ReLU(),
             nn.Linear(256, 256), nn.ReLU(),
             nn.Linear(256, 1)
         )
 
-    def set_std_ceiling(self, new_max):
-        """Dynamically lowers the exploration ceiling as training progresses."""
-        self.current_log_std_max = new_max
-
     def act(self, state):
-        """
-        Samples an action from the policy distribution for interaction with the env.
-        """
         base_output = self.actor_base(state)
-        action_mean = self.actor_mean(base_output)
+        mean = self.actor_latent_mean(base_output)
         
-        # Calculate standard deviation while respecting the dynamic ceiling
-        action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max)
-        action_std = torch.exp(action_log_std)
-
-        # Create a Normal (Gaussian) distribution
-        dist = Normal(action_mean, action_std)
-        action = dist.sample()
+        std = torch.exp(torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
+        dist = Normal(mean, std)
         
-        # Calculate log probability for the PPO objective (summed across action dims)
-        action_logprob = torch.sum(dist.log_prob(action), dim=-1)
+        raw_z = dist.sample() #
+        z = torch.tanh(raw_z) # Squash intent into [-1, 1] for the Feasibility Map
+        
+        # Log-prob correction for Tanh squashing
+        log_prob = dist.log_prob(raw_z).sum(dim=-1)
+        log_prob -= torch.log(1 - z.pow(2) + 1e-6).sum(dim=-1)
 
-        return action.detach(), action_logprob.detach()
+        return z.detach(), log_prob.detach()
 
-    def evaluate(self, state, action):
-        """
-        Used during the learning phase to evaluate stored actions against the current policy.
-        """
+    def evaluate(self, state, z_sampled):
+        """Evaluates latents using the change-of-variables formula."""
         base_output = self.actor_base(state)
-        action_mean = self.actor_mean(base_output)
+        mean = self.actor_latent_mean(base_output)
         
-        action_log_std = torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max)
-        action_std = torch.exp(action_log_std)
-
-        dist = Normal(action_mean, action_std)
+        std = torch.exp(torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
+        dist = Normal(mean, std)
         
-        # Calculate log_probs of the actions that WERE taken
-        action_logprobs = torch.sum(dist.log_prob(action), dim=-1)
+        # Invert Tanh to get the raw normal sample
+        # raw_z = arctanh(z)
+        raw_z = 0.5 * torch.log((1 + z_sampled) / (1 - z_sampled + 1e-6) + 1e-6)
         
-        # Entropy encourages exploration by penalizing overly 'certain' distributions
-        dist_entropy = torch.sum(dist.entropy(), dim=-1)
+        log_probs = dist.log_prob(raw_z).sum(dim=-1)
+        log_probs -= torch.log(1 - z_sampled.pow(2) + 1e-6).sum(dim=-1)
         
-        # Critic's current estimate of the state values
+        dist_entropy = dist.entropy().sum(dim=-1)
         state_values = self.critic(state)
 
-        return action_logprobs, state_values, dist_entropy
+        return log_probs, state_values, dist_entropy
 
 class PPO_Agent:
-    """
-    The PPO Agent manages the training loop, reward scaling, and optimization.
-    """
-    def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff):
-        self.gamma = gamma               # Discount factor for future rewards
-        self.eps_clip = eps_clip         # PPO clipping range (e.g., 0.1 or 0.2)
-        self.K_epochs = K_epochs         # How many times to reuse the memory for updates
-        self.entropy_coeff = entropy_coeff # Weight of the entropy bonus in the loss
+    def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff, latent_dim=12):
+        self.gamma = gamma               
+        self.eps_clip = eps_clip         
+        self.K_epochs = K_epochs         
+        self.entropy_coeff = entropy_coeff 
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.latent_dim = latent_dim
 
-        # Initialize primary policy and the 'old' policy used for the probability ratio
-        self.policy = ActorCritic(state_dim, action_dim).to(device)
+        # 1. Initialize Primary Policy (Predicts Z)
+        self.policy = ActorCritic(state_dim, action_dim, latent_dim).to(device)
         self.optimizer = torch.optim.Adam([
             {'params': self.policy.actor_base.parameters(), 'lr': lr_actor},
-            {'params': self.policy.actor_mean.parameters(), 'lr': lr_actor},
+            {'params': self.policy.actor_latent.parameters(), 'lr': lr_actor},
             {'params': [self.policy.log_std], 'lr': lr_actor},
             {'params': self.policy.critic.parameters(), 'lr': lr_critic}
         ])
 
-        self.policy_old = ActorCritic(state_dim, action_dim).to(device)
+        self.policy_old = ActorCritic(state_dim, action_dim, latent_dim).to(device)
         self.policy_old.load_state_dict(self.policy.state_dict())
         
-        # SmoothL1Loss is more robust to outliers than MSE
-        self.valueLoss = nn.SmoothL1Loss() 
+        # 2. Load the Pretrained 'Smart Steering Wheel' (Maps Z -> Safe Action) [cite: 195]
+        self.feasibility_net = FeasibilityPolicy(state_dim, action_dim, latent_dim).to(device)
+        if os.path.exists("feasibility_policy.pth"):
+            self.feasibility_net.load_state_dict(torch.load("feasibility_policy.pth", map_location=device))
+            self.feasibility_net.eval()
+            print("Successfully loaded Feasibility Policy.")
+        else:
+            print("WARNING: feasibility_policy.pth not found. Actions will be unmapped.")
 
-        # Online tracking of rewards to stabilize training (Normalization)
+        self.valueLoss = nn.SmoothL1Loss() 
         self.return_rms = RunningMeanStd(shape=())
-        self.returns = 0
 
     def select_action(self, state):
-        """Selects an action using the older (stable) policy."""
+        """Selects a latent z, then maps it to a physical action a."""
         with torch.no_grad():
-            state = torch.FloatTensor(state).to(device)
-            action, action_logprob = self.policy_old.act(state)
-        return action.cpu().numpy().flatten(), action_logprob.cpu().numpy()
+            state_t = torch.FloatTensor(state).to(device)
+            # A. Agent picks 'intent' (latent z)
+            z, log_prob = self.policy_old.act(state_t)
+            
+            # B. Feasibility Policy maps intent to physical safety 
+            # action = pi_f(state, z)
+            action = self.feasibility_net(state_t.unsqueeze(0), z.unsqueeze(0))
+            
+        return action.cpu().numpy().flatten(), z.cpu().numpy(), log_prob.cpu().numpy()
 
     def learn(self, memory):
-        """
-        Main PPO optimization loop.
-        Processes collected experience and updates the network weights.
-        """
-        # 1. Calculate and Normalize Returns (Monte Carlo estimate)
+        """Standard PPO learning, but optimized over the Latent Space[cite: 199, 213]."""
+        # ... [Reward Calculation & Normalization same as original agent.py] ...
         rewards = []
         discounted_reward = 0
         for reward, is_terminal in zip(reversed(memory.rewards), reversed(memory.is_terminals)):
-            if is_terminal: 
-                discounted_reward = 0
-            
+            if is_terminal: discounted_reward = 0
             discounted_reward = reward + (self.gamma * discounted_reward)
             rewards.insert(0, discounted_reward)
 
-        # Convert list to PyTorch tensor
         rewards_tensor = torch.tensor(rewards, dtype=torch.float32).to(device)
-        
-        # Reward Scaling: Scale returns by their standard deviation 
-        # to keep updates stable regardless of reward magnitude.
         self.return_rms.update(rewards_tensor.cpu().numpy())
         scaled_rewards = rewards_tensor / (np.sqrt(self.return_rms.var) + 1e-8)
 
-        # Prepare tensors for optimization
         old_states = torch.squeeze(torch.stack(memory.states, dim=0)).detach().to(device)
-        old_actions = torch.squeeze(torch.stack(memory.actions, dim=0)).detach().to(device)
+        old_latents = torch.squeeze(torch.stack(memory.actions, dim=0)).detach().to(device)
         old_logprobs = torch.squeeze(torch.stack(memory.logprobs, dim=0)).detach().to(device)
 
-        # Calculate Advantages: A(s,a) = Return - Value(s)
         with torch.no_grad():
             state_values_old = self.policy.critic(old_states).squeeze()
             advantages = scaled_rewards - state_values_old
-            # Standardizing advantages helps stabilize the gradients
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
-        # 2. Optimization loop for K epochs
         for _ in range(self.K_epochs):
-            # Evaluate the stored actions using the CURRENT policy
-            logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_actions)
+            # Evaluate the stored LATENTS 
+            logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_latents)
             
-            # PPO Core: Calculate probability ratio r_t(theta)
             ratios = torch.exp(logprobs - old_logprobs.detach())
-            
-            # PPO Surrogate Objective: Clipped vs Unclipped advantage
             surr1 = ratios * advantages
             surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
 
-            # Total Loss: Policy Loss + Value Loss - Entropy Bonus
-            # We minimize negative loss to maximize reward
             loss = -torch.min(surr1, surr2) + \
                    0.5 * self.valueLoss(torch.squeeze(state_values), scaled_rewards) - \
                    self.entropy_coeff * dist_entropy
 
-            # Perform Backpropagation
             self.optimizer.zero_grad()
             loss.mean().backward()
-            
-            # Gradient clipping to prevent exploding gradients
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5) 
             self.optimizer.step()
 
-        # Update the 'old' policy with the weights from the newly optimized policy
         self.policy_old.load_state_dict(self.policy.state_dict())
 
+# --- RunningMeanStd class remains exactly the same ---
 class RunningMeanStd:
-    """
-    Tracks the mean and variance of a data stream online.
-    Used here to normalize rewards without having to store all historical data.
-    """
     def __init__(self, epsilon=1e-4, shape=()):
         self.mean = np.zeros(shape, 'float64')
         self.var = np.ones(shape, 'float64')
@@ -237,4 +216,3 @@ class RunningMeanStd:
         self.mean = new_mean
         self.var = new_var
         self.count = tot_count
-        

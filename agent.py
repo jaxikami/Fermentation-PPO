@@ -115,9 +115,11 @@ class PPO_Agent:
 
         # 1. Initialize Primary Policy (Predicts Z)
         self.policy = ActorCritic(state_dim, action_dim, latent_dim).to(device)
+        
+
         self.optimizer = torch.optim.Adam([
             {'params': self.policy.actor_base.parameters(), 'lr': lr_actor},
-            {'params': self.policy.actor_latent.parameters(), 'lr': lr_actor},
+            {'params': self.policy.actor_latent_mean.parameters(), 'lr': lr_actor},
             {'params': [self.policy.log_std], 'lr': lr_actor},
             {'params': self.policy.critic.parameters(), 'lr': lr_critic}
         ])
@@ -127,13 +129,15 @@ class PPO_Agent:
         
         # 2. Load the Pretrained 'Smart Steering Wheel' (Maps Z -> Safe Action) [cite: 195]
         self.feasibility_net = FeasibilityPolicy(state_dim, action_dim, latent_dim).to(device)
+
+            
         if os.path.exists("feasibility_policy.pth"):
             self.feasibility_net.load_state_dict(torch.load("feasibility_policy.pth", map_location=device))
             self.feasibility_net.eval()
             print("Successfully loaded Feasibility Policy.")
         else:
             print("WARNING: feasibility_policy.pth not found. Actions will be unmapped.")
-
+            
         self.valueLoss = nn.SmoothL1Loss() 
         self.return_rms = RunningMeanStd(shape=())
 

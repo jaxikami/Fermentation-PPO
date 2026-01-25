@@ -286,13 +286,14 @@ class FermentationEnv:
         # 3. State Extraction
         # Masses: indices 15, 33, 51 | Furfural: 6, 24, 42 | Sugars: (4+5), (22+23), (40+41)
         m_indices = np.array([15, 33, 51])
-        f_indices = np.array([6, 24, 42])
-        g_indices = np.array([4, 22, 40])
-        x_indices = np.array([5, 23, 41])
+        # f_indices = np.array([6, 24, 42])
+        # g_indices = np.array([4, 22, 40])
+        # x_indices = np.array([5, 23, 41])
         
         current_m = (states_norm[:, m_indices] * self.Mmax)[:, np.newaxis, :]
-        f_concs = (states_norm[:, f_indices] * 200.0)[:, np.newaxis, :]
-        sugar_concs = ((states_norm[:, g_indices] + states_norm[:, x_indices]) * 200.0)[:, np.newaxis, :]
+        # focus on the mass part for now
+        # f_concs = (states_norm[:, f_indices] * 200.0)[:, np.newaxis, :]
+        # sugar_concs = ((states_norm[:, g_indices] + states_norm[:, x_indices]) * 200.0)[:, np.newaxis, :]
         
         # 4. Mass Balance Calculation
         f_in_lf = a_reshaped[:, :, :, 1] * self.max_flow_LF
@@ -304,11 +305,12 @@ class FermentationEnv:
         # 5. Hinge Error Magnitudes
         # We normalize each error by its limit so the optimizer treats them with equal priority.
         m_err = np.maximum(0, m_next - (self.Mmax * tolerance)) / self.Mmax
-        tox_err = np.maximum(0, f_concs - (3.5 * tolerance)) / 3.5
-        sugar_err = np.maximum(0, sugar_concs - (120.0 * tolerance)) / 120.0
+        # tox_err = np.maximum(0, f_concs - (3.5 * tolerance)) / 3.5
+        # sugar_err = np.maximum(0, sugar_concs - (120.0 * tolerance)) / 120.0
         
         # Combined total violation across all 3 reactors
-        total_err = np.sum(m_err + tox_err + sugar_err, axis=-1)
+        total_err = np.sum(m_err, axis=-1) # + tox_err + sugar_err
+        # total_err = np.sum(m_err + tox_err + sugar_err, axis=-1)
         
         # 6. Scoring Output
         # Smooth exponential for pretraining gradients; binary-like for PPO step termination.

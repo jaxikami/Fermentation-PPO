@@ -67,8 +67,9 @@ def train_feasibility():
     scaler = torch.amp.GradScaler('cuda') 
     
     # --- PRE-GENERATE STATE BANK (Fixed diversity bottleneck) ---
-    print("Pre-generating 20,000 states...")
-    state_bank_np = env.generate_partial_states(20000)
+    n_prestate = 20000
+    print(f"Pre-generating {n_prestate} states...")
+    state_bank_np = env.generate_partial_states(n_prestate)
     state_bank_t = torch.FloatTensor(state_bank_np).to(DEVICE)
     
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -81,12 +82,12 @@ def train_feasibility():
         if step % 2000 == 0 and step > 0:
             refresh_size = 3000 # Increased from 1000
             new_states = env.generate_partial_states(refresh_size)
-            replace_idx = np.random.choice(20000, refresh_size, replace=False)
+            replace_idx = np.random.choice(n_prestate, refresh_size, replace=False)
             state_bank_np[replace_idx] = new_states
             state_bank_t = torch.FloatTensor(state_bank_np).to(DEVICE)
 
         # Fast Sampling
-        idx = torch.randint(0, 20000, (BATCH_K,))
+        idx = torch.randint(0, n_prestate, (BATCH_K,))
         states = state_bank_t[idx]
         states_np = state_bank_np[idx.cpu().numpy()]
         

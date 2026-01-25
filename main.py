@@ -21,7 +21,7 @@ from utils import (
 
 # --- CONFIGURATION ---
 EVAL_ONLY = False        
-TRAIN_EPISODES = 300000   
+TRAIN_EPISODES = 50000   
 MODEL_PATH = 'fermentation_multi_ppo.pth'               
 LOG_FILE = "training_log.csv"    
 
@@ -125,7 +125,7 @@ def train():
         K_epochs, 
         eps_clip, 
         initial_entropy,
-        latent_dim=env.actionDim
+        latent_dim=24
     )
     memory = PPOMemory()
     
@@ -158,18 +158,18 @@ def train():
         done = False 
         
         while not done:
-            # 1. ACTION MAPPING: Agent returns (physical_action, latent_z, log_prob) [cite: 191, 192]
+            # 1. ACTION MAPPING: Agent returns (physical_action, latent_z, log_prob)
             action, latent_z, log_prob = agent.select_action(state)
             
-            # 2. STORE EXPERIENCE: We store the latent 'z' in memory [cite: 196]
+            # 2. STORE EXPERIENCE: Store the latent 'z' in memory
             memory.states.append(torch.FloatTensor(state).to(device))
             memory.actions.append(torch.FloatTensor(latent_z).to(device))
             memory.logprobs.append(torch.tensor(log_prob).to(device))
             
-            # 3. ENVIRONMENT STEP: Use the mapped physical action [cite: 194]
+            # 3. ENVIRONMENT STEP: Use the mapped physical action
             state, reward, done, info = env.step(action)
             
-            # Accumulate all sub-rewards/penalties from the info dict
+            # Accumulate components (Production, Starvation, etc.)
             for k in track_keys: 
                 if k in info: ep_components[k] += info[k]
             
@@ -181,18 +181,29 @@ def train():
             if global_step % update_timestep == 0:
                 agent.learn(memory)
                 memory.clear() 
+
+        # --- NEW LOGIC: CALCULATE PERFECT RUN SUCCESS ---
+        # Safe is now 1.0 ONLY if the agent survived the entire duration
+        is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
         
         all_rewards.append(ep_reward)
         rewards_window.append(ep_reward)
+
         for k in ep_components:
-            full_comp_history[k].append(ep_components[k])
-            comp_window[k].append(ep_components[k])
+            val = ep_components[k]
+            
+            # Replace step-average with the binary Perfect Run flag
+            if k == 'is_feasible':
+                val = is_perfect_run 
+            
+            full_comp_history[k].append(val)
+            comp_window[k].append(val)
         
-        # UPDATED PROGRESS BAR: Removed Vol/Conc (handled by feasibility)
+        # UPDATED PROGRESS BAR: 'Safe' now shows % of completed episodes
         pbar.set_description(
             f"Rwd:{np.mean(rewards_window):.1f}|"
             f"Eth:{np.mean(comp_window['prod']):.2f}|"
-            f"Safe:{np.mean(comp_window['is_feasible']):.2%}|"
+            f"Safe:{np.mean(comp_window['is_feasible']):.1%}|"
             f"Strv:{np.mean(comp_window['starvation']):.1f}"
         )
 
@@ -208,8 +219,14 @@ def train():
             else:
                 patience_counter += 1
             
-            # Logging mechanism
-            comp_data = [ep_components.get(k, 0.0) for k in ["prod", "vol", "conc", "storage", "starvation", "alive"]]
+            # Logging mechanism (Ensure 'is_feasible' in CSV reflects the perfect run)
+            comp_data = [
+                ep_components.get("prod", 0.0), 
+                0.0, 0.0, 0.0, # Placeholders for old metrics
+                ep_components.get("starvation", 0.0), 
+                is_perfect_run # Logging the perfect run status
+            ]
+            
             for i in range(env.n_reactors):
                 log_data = (
                     [episode, ep_reward, avg_reward, agent.entropy_coeff] + 

@@ -390,7 +390,7 @@ class FermentationEnv:
 
         # 4. Fill Global Stocks (Randomized to ensure stock-out awareness)
         states[:, -3] = np.random.uniform(0.1, 1.0, batch_size) # Storage mass
-        states[:, -2:] = np.random.uniform(0.1, 1.0, (batch_size, 2)) # LF and C5 stocks
+        states[:, -2:] = np.random.beta(0.5, 0.5, (batch_size, 2)) # LF and C5 stocks
                 
         return states.astype(np.float32)
         

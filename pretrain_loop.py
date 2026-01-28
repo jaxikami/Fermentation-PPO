@@ -22,7 +22,7 @@ SAMPLES_N = 128
 KDE_SUPPORT = 64           
 SIGMA_START = 0.5    
 SIGMA_END = 0.05           
-BOUNDARY_COEFF = 0.15
+BOUNDARY_COEFF = 0.5
 
 LEARNING_RATE_START = 3e-4 
 LEARNING_RATE_END = 1e-5
@@ -79,9 +79,9 @@ def train_feasibility():
     
     pbar = tqdm.trange(1, FEASIBILITY_STEPS + 1)
     for step in pbar:
-        # Refresh 5% of the bank every 5000 steps to prevent overfitting
-        if step % 2000 == 0 and step > 0:
-            refresh_size = 3000 # Increased from 1000
+        # Refresh 20% of the bank every 1000 steps to prevent overfitting
+        if step % 1000 == 0 and step > 0:
+            refresh_size = int(0.2 * n_prestate)
             new_states = env.generate_partial_states(refresh_size)
             replace_idx = np.random.choice(n_prestate, refresh_size, replace=False)
             state_bank_np[replace_idx] = new_states
@@ -130,7 +130,7 @@ def train_feasibility():
         scheduler.step()
 
         if step % 100 == 0:
-            success_rate = (g_val > 0.95).float().mean().item()
+            success_rate = (g_val > 0.98).float().mean().item()
             curr_lr = optimizer.param_groups[0]['lr']
             pbar.set_description(f"Safe:{success_rate:.1%}|Tol:{tolerance:.2f}|LR:{curr_lr:.2e}")
             

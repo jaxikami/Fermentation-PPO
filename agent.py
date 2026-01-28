@@ -55,8 +55,7 @@ class ActorCritic(nn.Module):
             nn.Linear(256, 128), nn.ReLU()
         )
         
-        # FIX: Removed Tanh() here to allow the distribution mean to exist 
-        # outside [-1, 1] before squashing the sample.
+        # Mean of the latent intent (z)
         self.actor_latent_mean = nn.Linear(128, latent_dim) 
         self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
@@ -68,36 +67,32 @@ class ActorCritic(nn.Module):
         )
 
     def act(self, state):
+        """Generates raw latent intent without Tanh squashing."""
         base_output = self.actor_base(state)
         mean = self.actor_latent_mean(base_output)
         
+        # Standard deviation with clamping for stability
         std = torch.exp(torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
         dist = Normal(mean, std)
         
-        raw_z = dist.sample() #
-        z = torch.tanh(raw_z) # Squash intent into [-1, 1] for the Feasibility Map
+        # Sample raw intent (z). 8 and 10 are now distinct.
+        z = dist.sample() 
         
-        # Log-prob correction for Tanh squashing
-        log_prob = dist.log_prob(raw_z).sum(dim=-1)
-        log_prob -= torch.log(1 - z.pow(2) + 1e-6).sum(dim=-1)
+        # Log-probability for a standard Normal distribution
+        log_prob = dist.log_prob(z).sum(dim=-1)
 
         return z.detach(), log_prob.detach()
 
     def evaluate(self, state, z_sampled):
-        """Evaluates latents using the change-of-variables formula."""
+        """Evaluates raw latents directly."""
         base_output = self.actor_base(state)
         mean = self.actor_latent_mean(base_output)
         
         std = torch.exp(torch.clamp(self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
         dist = Normal(mean, std)
         
-        # Invert Tanh to get the raw normal sample
-        # raw_z = arctanh(z)
-        raw_z = 0.5 * torch.log((1 + z_sampled) / (1 - z_sampled + 1e-6) + 1e-6)
-        
-        log_probs = dist.log_prob(raw_z).sum(dim=-1)
-        log_probs -= torch.log(1 - z_sampled.pow(2) + 1e-6).sum(dim=-1)
-        
+        # Log-probability and entropy of the Gaussian
+        log_probs = dist.log_prob(z_sampled).sum(dim=-1)
         dist_entropy = dist.entropy().sum(dim=-1)
         state_values = self.critic(state)
 
@@ -178,16 +173,33 @@ class PPO_Agent:
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         for _ in range(self.K_epochs):
-            # Evaluate the stored LATENTS 
+            # 1. Evaluate the stored LATENTS 
             logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_latents)
             
+            # 2. Standard PPO Loss Components
             ratios = torch.exp(logprobs - old_logprobs.detach())
             surr1 = ratios * advantages
             surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
 
+            # --- 3. THE MAPPING PENALTY (LATENT REGULARIZATION) ---
+            # We calculate what the Feasibility Map would do to these intents right now.
+            # This identifies the "Dead Zones" where z is pushed too far.
+            with torch.no_grad():
+                # Map the agent's intent to the physical safe action
+                # Note: feasibility_net outputs are in range [-1, 1]
+                safe_physical_actions = self.feasibility_net(old_states, old_latents)
+            
+            # The penalty is the MSE between 'Intent' and 'Physical Reality'
+            # This makes z=10 much more "expensive" than z=8 if the safe action is a=0.
+            mapping_penalty = torch.mean((old_latents - safe_physical_actions)**2)
+
+            # 4. Total Loss Calculation
+            # We add mapping_penalty with a coefficient (typically 0.1 to 1.0)
+            # This acts as the "rubber band" pulling the agent back to safety.
             loss = -torch.min(surr1, surr2) + \
                    0.5 * self.valueLoss(torch.squeeze(state_values), scaled_rewards) - \
-                   self.entropy_coeff * dist_entropy
+                   self.entropy_coeff * dist_entropy + \
+                   0.5 * mapping_penalty  # <--- Added Regularization
 
             self.optimizer.zero_grad()
             loss.mean().backward()

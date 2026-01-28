@@ -24,7 +24,7 @@ EVAL_ONLY = False
 TRAIN_EPISODES = 50000   
 MODEL_PATH = 'fermentation_multi_ppo.pth'               
 LOG_FILE = "training_log.csv"    
-
+n_reactors = 3
 def run_evaluation(env, agent):
     """Deterministic evaluation run with Storage Unit tracking."""
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy ---")
@@ -84,8 +84,6 @@ def run_evaluation(env, agent):
 def train():
     print(f"--- Training AM-PPO (Device: {device}) ---")
     
-    # --- SCALED CONFIGURATION ---
-    n_reactors = 3
     Mmax = np.array([220000.0, 220000.0, 220000.0])
     max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
     max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
@@ -125,7 +123,7 @@ def train():
         K_epochs, 
         eps_clip, 
         initial_entropy,
-        latent_dim=24
+        latent_dim=env.actionDim * 2 
     )
     memory = PPOMemory()
     

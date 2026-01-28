@@ -4,15 +4,16 @@ import numpy as np
 import tqdm
 import os
 from env import FermentationEnv
-
+from main import n_reactors
 # --- HARDWARE-AGNOSTIC CONFIG ---
 # This will detect ROCm/AMD or CUDA automatically
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {DEVICE}")
 
-STATE_DIM = 57       
-ACTION_DIM = 12      
-LATENT_DIM = 24      
+temp_env = FermentationEnv(n_reactors=n_reactors)
+STATE_DIM = temp_env.stateDim
+ACTION_DIM = temp_env.actionDim
+LATENT_DIM = ACTION_DIM * 2     
 FEASIBILITY_STEPS = 100000 
 
 # Hyperparameters optimized for speed
@@ -59,7 +60,7 @@ def compute_kde_vectorized(samples, support_size=64, sigma=0.1):
     return torch.mean(kernel_val, dim=-1) 
 
 def train_feasibility():
-    env = FermentationEnv(n_reactors=3)
+    env = FermentationEnv(n_reactors=n_reactors)
     policy = FeasibilityPolicy(STATE_DIM, ACTION_DIM, LATENT_DIM).to(DEVICE)
     optimizer = torch.optim.Adam(policy.parameters(), lr=LEARNING_RATE_START)
     

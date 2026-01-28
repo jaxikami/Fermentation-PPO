@@ -284,8 +284,8 @@ class FermentationEnv:
         a_reshaped = a.reshape(batch_k, samples_n, self.n_reactors, 4)
         
         # 3. State Extraction
-        # Masses: indices 15, 33, 51 | Furfural: 6, 24, 42 | Sugars: (4+5), (22+23), (40+41)
-        m_indices = np.array([15, 33, 51])
+        # Masses: indices 15, 33, 51 for reactors 1, 2, 3 respectively
+        m_indices = np.array([15 + (i * 18) for i in range(self.n_reactors)])
         # f_indices = np.array([6, 24, 42])
         # g_indices = np.array([4, 22, 40])
         # x_indices = np.array([5, 23, 41])

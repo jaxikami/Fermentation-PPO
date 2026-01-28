@@ -121,7 +121,7 @@ class FermentationEnv:
         # Central Storage Unit Config
         self.S_max = 400000.0        # Maximum capacity [kg]
         self.S_min = 5000.0          # Minimum threshold [kg]
-        self.S_out_rate = 4000.0     # Constant output rate [kg/hr]
+        self.S_out_rate = 4000.0/3600.0     # Constant output rate [kg/s]
         self.S_initial = 350000.0    # Starting mass [kg]
         
         def array_expand(arr, default_value, size):
@@ -284,33 +284,71 @@ class FermentationEnv:
         a_reshaped = a.reshape(batch_k, samples_n, self.n_reactors, 4)
         
         # 3. State Extraction
-        # Masses: indices 15, 33, 51 for reactors 1, 2, 3 respectively
+
         m_indices = np.array([15 + (i * 18) for i in range(self.n_reactors)])
-        # f_indices = np.array([6, 24, 42])
-        # g_indices = np.array([4, 22, 40])
-        # x_indices = np.array([5, 23, 41])
+        stage_indices = np.array([16 + (i * 18) for i in range(self.n_reactors)])
+        
         
         current_m = (states_norm[:, m_indices] * self.Mmax)[:, np.newaxis, :]
-        # focus on the mass part for now
-        # f_concs = (states_norm[:, f_indices] * 200.0)[:, np.newaxis, :]
-        # sugar_concs = ((states_norm[:, g_indices] + states_norm[:, x_indices]) * 200.0)[:, np.newaxis, :]
+        current_stages = np.round(states_norm[:, stage_indices] * 4.0).astype(int)
+        current_stages = current_stages[:, np.newaxis, :]
+        current_storage = (states_norm[:, -3] * self.S_max)[:, np.newaxis]
+        current_lf_stock = (states_norm[:, -2] * self.initial_lf)[:, np.newaxis]
+        current_c5_stock = (states_norm[:, -1] * self.initial_c5)[:, np.newaxis]
         
-        # 4. Mass Balance Calculation
+        # 4. Predicted Mass Flow
         f_in_lf = a_reshaped[:, :, :, 1] * self.max_flow_LF
         f_in_c5 = a_reshaped[:, :, :, 2] * self.max_flow_C5
         f_out_reac = a_reshaped[:, :, :, 3] * self.max_flow_out_reac
         
+        #Violation logic: It shouldn't overflow max mass capacity
         m_next = current_m + (f_in_lf + f_in_c5 - f_out_reac) * self.time_step_duration
         
-        # 5. Hinge Error Magnitudes
-        # We normalize each error by its limit so the optimizer treats them with equal priority.
-        m_err = np.maximum(0, m_next - (self.Mmax * tolerance)) / self.Mmax
-        # tox_err = np.maximum(0, f_concs - (3.5 * tolerance)) / 3.5
-        # sugar_err = np.maximum(0, sugar_concs - (120.0 * tolerance)) / 120.0
+        # Violation logic: flow > 0 when it should be 0
+        # Stage 0: ONLY LF (C5 and Out must be 0)
+        v0_c5 = np.where(current_stages == 0, f_in_c5, 0.0)/self.max_flow_C5
+        v0_out = np.where(current_stages == 0, f_out_reac, 0.0)/self.max_flow_out_reac
+
+        # Stage 1: LF & C5 (Out must be 0)
+        v1_out = np.where(current_stages == 1, f_out_reac, 0.0)/self.max_flow_out_reac
+        # Stage 2: Batch (LF, C5, and Out must be 0)
+        v2_lf = np.where(current_stages == 2, f_in_lf, 0.0)/self.max_flow_LF
+        v2_c5 = np.where(current_stages == 2, f_in_c5, 0.0)/self.max_flow_C5
+        v2_out = np.where(current_stages == 2, f_out_reac, 0.0)/self.max_flow_out_reac
+        # Stage 3: Harvest (LF and C5 must be 0)
+        v3_lf = np.where(current_stages == 3, f_in_lf, 0.0)/self.max_flow_LF
+        v3_c5 = np.where(current_stages == 3, f_in_c5, 0.0)/self.max_flow_C5
         
-        # Combined total violation across all 3 reactors
-        total_err = np.sum(m_err, axis=-1) # + tox_err + sugar_err
-        # total_err = np.sum(m_err + tox_err + sugar_err, axis=-1)
+        #Stage 4: Cleanup (LF, C5, and Out must be 0)
+        v4_lf = np.where(current_stages == 4, f_in_lf, 0.0)/self.max_flow_LF
+        v4_c5 = np.where(current_stages == 4, f_in_c5, 0.0)/self.max_flow_C5
+        v4_out = np.where(current_stages == 4, f_out_reac, 0.0)/self.max_flow_out_reac
+
+        req_lf_total = np.sum(f_in_lf * self.time_step_duration, axis=-1)
+        req_c5_total = np.sum(f_in_c5 * self.time_step_duration, axis=-1)
+
+        total_inflow_to_storage = np.sum(f_out_reac * self.time_step_duration, axis=-1)
+        storage_next = current_storage.squeeze() + total_inflow_to_storage - (self.S_out_rate * self.time_step_duration)
+        
+        # 5. Error Calculations 
+        m_under_err = np.maximum(0, 10*tolerance - m_next) / self.Mmax
+        m_over_err = np.maximum(0, m_next - (self.Mmax * tolerance)) / self.Mmax
+        m_err = np.sum(m_under_err + m_over_err, axis=-1)
+        f_err = np.sum(v0_c5 + v0_out + v1_out + v2_lf + v2_c5 + v2_out + v3_lf + v3_c5 + v4_lf + v4_c5 + v4_out, axis=-1)/(3*self.n_reactors*tolerance)
+        
+        # Starvation is scaled by total initial capacity
+        # Normalize by the requested amount to show the % of the demand that couldn't be met
+        max_possible_req_c5 = self.max_flow_C5.sum() * self.time_step_duration
+        max_possible_req_lf = self.max_flow_LF.sum() * self.time_step_duration
+        lf_starve_err = np.maximum(0, req_lf_total - current_lf_stock.squeeze()) / (max_possible_req_lf + 1e-8)
+        c5_starve_err = np.maximum(0, req_c5_total - current_c5_stock.squeeze()) / (max_possible_req_c5 + 1e-8)
+        
+
+        storage_under_err = np.maximum(0, self.S_min * tolerance - storage_next) / self.S_max
+        storage_over_err = np.maximum(0, storage_next - self.S_max * tolerance) / self.S_max
+        storage_deplete_err = storage_under_err + storage_over_err
+        
+        total_err = m_err + f_err + lf_starve_err + c5_starve_err + storage_deplete_err
         
         # 6. Scoring Output
         # Smooth exponential for pretraining gradients; binary-like for PPO step termination.
@@ -431,7 +469,7 @@ class FermentationEnv:
             self.stage_time_remaining[i] -= 1.0
 
         # 4. Storage Update
-        self.S_mass += (total_reactor_outflow * self.time_step_duration - self.S_out_rate)
+        self.S_mass += (total_reactor_outflow * self.time_step_duration - self.S_out_rate * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
 
         # 5. REWARD AND PENALTY CALCULATIONS

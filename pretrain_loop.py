@@ -119,7 +119,8 @@ def train_feasibility():
                              torch.sum(p_hat * torch.log((p_hat + 1e-8) / (m_hat + 1e-8)), dim=1)).mean()
 
             boundary_penalty = torch.mean(q_hat * (1.0 - g_val)) 
-            loss = js_div + BOUNDARY_COEFF * boundary_penalty
+            dist_penalty = torch.mean(torch.norm(actions - z[:, :, :env.actionDim], dim=-1))
+            loss = js_div + BOUNDARY_COEFF * boundary_penalty + 0.01 * dist_penalty
 
         # Scaled Optimization Step
         optimizer.zero_grad()

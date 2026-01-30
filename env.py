@@ -151,7 +151,8 @@ class FermentationEnv:
         self.C_LF = np.zeros(15)
         _LF_vals = {'CS':50.0, 'XS':1.0, 'LS':78.0, 'G':98.0, 'X':59.0, 'F':0.2, 'E':4.9, 'AC':16.0, 'ACT':0.1, 'HMF':0.1, 'Base':8.6}
         for k, v in _LF_vals.items(): self.C_LF[self.idx[k]] = v
-
+        
+        self.base_credits = np.array([10.0, 60.0, 120.0, 70.0, 2.0])
         self.time_step_duration = 3600.0
         self.n_inner_steps_unstable = 20 
         self.n_inner_steps_stable = 10    
@@ -193,13 +194,15 @@ class FermentationEnv:
         # 5. Tracking and Housekeeping
         # Initialize previous action for the smoothing penalty calculation
         self.prev_action = np.zeros(self.actionDim)
+        for i in range(self.n_reactors):
+            self.stage_credits[i] = self.base_credits[self.current_stage[i]]
         
         return self.get_state_norm()
     
     def get_state_norm(self):
         """
         Normalizes and flattens the environment state for the RL agent.
-        Includes reactor stats, storage mass, and remaining feedstock stocks.
+        Updated to use the Time Credit Drain system.
         """
         # 1. Normalize Chemical Concentrations (C)
         # Scaled by 200.0 based on typical operating ranges
@@ -213,9 +216,12 @@ class FermentationEnv:
         # Scaled by 4.0 (for stages 0 to 4)
         norm_stage = (self.current_stage.reshape(-1, 1) / 4.0)
         
-        # 4. Normalize Stage Timers
-        # Scaled by 150.0 (maximum expected stage duration)
-        norm_time_rem = (self.stage_time_remaining.reshape(-1, 1) / 150.0)
+        # 4. NEW: Normalize Stage Credits
+        # We calculate the percentage of credit remaining relative to the 
+        # base credit for the CURRENT stage.
+        # Resulting range: [0.0 (Stage done), 1.0 (Stage just started)]
+        current_base_credits = self.base_credits[self.current_stage].reshape(-1, 1)
+        norm_credit_rem = (self.stage_credits.reshape(-1, 1) / current_base_credits)
         
         # 5. Normalize Central Storage Mass (S)
         # Scaled by the storage capacity of 400,000 kg
@@ -227,11 +233,11 @@ class FermentationEnv:
         norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
         
         # --- Grouping Per Reactor ---
-        # Each reactor block: [C(15), M(1), Stage(1), Timer(1)] = 18 elements
-        reactor_states = np.hstack([norm_C, norm_M, norm_stage, norm_time_rem])
+        # Each reactor block: [C(15), M(1), Stage(1), Credit(1)] = 18 elements
+        reactor_states = np.hstack([norm_C, norm_M, norm_stage, norm_credit_rem])
         
         # Flatten reactor states and append global storage + resource states
-        # Total Dim: (18 * n_reactors) + 1 (S) + 1 (LF) + 1 (C5)
+        # Total Dim: (18 * n_reactors) + 3
         state = np.concatenate([
             reactor_states.flatten(), 
             norm_S.flatten(),
@@ -244,7 +250,7 @@ class FermentationEnv:
     def _reset_single_reactor(self, i):
         """
         Re-seeds a single reactor for a new batch cycle after Cleanup (Stage 4).
-        This resets mass and concentrations to the initial Inoculum state.
+        Resets mass, concentrations, and re-initializes the Time Credit for Stage 0.
         """
         # 1. Reset Mass to the initial loading baseline (10,000 kg)
         self.M[i] = 10000.0
@@ -258,6 +264,11 @@ class FermentationEnv:
         # Multiplied by 1000 to convert from kg/kg to the model's g/kg unit
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[i, self.idx['Cell']] = init_cell_conc
+
+        # 4. NEW: Re-initialize Time Credit for Stage 0
+        # Since this reactor just finished Cleanup (Stage 4) and is looping back to 0,
+        # we assign the full baseline credit defined in __init__.
+        self.stage_credits[i] = self.base_credits[0]
     
     def check_feasibility(self, states_norm, actions_batch, tolerance=1.0):
         """
@@ -330,11 +341,14 @@ class FermentationEnv:
         total_inflow_to_storage = np.sum(f_out_reac * self.time_step_duration, axis=-1)
         storage_next = current_storage.squeeze() + total_inflow_to_storage - (self.S_out_rate * self.time_step_duration)
         
+        multipliers = (a_reshaped[:, :, :, 0] * 0.75) + 1.25
+        v4_mult_err = np.where(current_stages == 4, np.abs(multipliers - 1.0), 0.0)
+        
         # 5. Error Calculations 
         m_under_err = np.maximum(0, 10*tolerance - m_next) / self.Mmax
         m_over_err = np.maximum(0, m_next - (self.Mmax * tolerance)) / self.Mmax
         m_err = np.sum(m_under_err + m_over_err, axis=-1)
-        f_err = np.sum(v0_c5 + v0_out + v1_out + v2_lf + v2_c5 + v2_out + v3_lf + v3_c5 + v4_lf + v4_c5 + v4_out, axis=-1)/(3*self.n_reactors*tolerance)
+        f_err = np.sum(v0_c5 + v0_out + v1_out + v2_lf + v2_c5 + v2_out + v3_lf + v3_c5 + v4_lf + v4_c5 + v4_out + v4_mult_err, axis=-1)/(4 * self.n_reactors*tolerance)
         
         # Starvation is scaled by total initial capacity
         # Normalize by the requested amount to show the % of the demand that couldn't be met
@@ -362,13 +376,13 @@ class FermentationEnv:
 
     def generate_partial_states(self, batch_size):
         """
-        High-speed vectorized state generation with independent reactor randomization.
+        High-speed vectorized state generation.
+        Updated to support the normalized Time Credit Drain system.
         """
-        # 1. Pre-allocate the matrix [batch_size, 57]
+        # 1. Pre-allocate the matrix [batch_size, stateDim]
         states = np.zeros((batch_size, self.stateDim))
         
         # 2. Vectorized Reactor randomization for ALL reactors at once
-        # We generate [batch_size, 3] arrays to ensure each reactor is unique
         mass_ratios = np.random.uniform(0.1, 1.1, (batch_size, self.n_reactors)) 
         furfural = np.random.uniform(0.0, 4.5, (batch_size, self.n_reactors))
         glucose = np.random.uniform(0.0, 140.0, (batch_size, self.n_reactors))
@@ -377,16 +391,19 @@ class FermentationEnv:
         # 3. Fill reactor blocks using slice assignment
         for i in range(self.n_reactors):
             base = i * 18
-            # Independent values for reactor i across all batch samples
             states[:, base + 4] = glucose[:, i] / 200.0    # Normalized Glucose
             states[:, base + 5] = xylose[:, i] / 200.0     # Normalized Xylose
             states[:, base + 6] = furfural[:, i] / 200.0   # Normalized Furfural
             states[:, base + 15] = mass_ratios[:, i]       # Normalized Mass
             states[:, base + 9] = 1.47 / 100.0             # Fixed Biomass baseline
             
-            # Randomize the stage and timer to cover mid-cycle scenarios
+            # Randomize the stage (0 to 4)
             states[:, base + 16] = np.random.randint(0, 5, batch_size) / 4.0
-            states[:, base + 17] = np.random.uniform(0, 150.0, batch_size) / 150.0
+            
+            # NEW: Randomize Normalized Credit Remaining [0.0, 1.0]
+            # This ensures the Feasibility Policy learns to handle the beginning, 
+            # middle, and end of every stage.
+            states[:, base + 17] = np.random.uniform(0.0, 1.0, batch_size)
 
         # 4. Fill Global Stocks (Randomized to ensure stock-out awareness)
         states[:, -3] = np.random.uniform(0.1, 1.0, batch_size) # Storage mass
@@ -396,129 +413,95 @@ class FermentationEnv:
         
 
     def step(self, action):
-        # 1. Action Processing (UNCHANGED)
+        # 1. Action Processing (Mapping raw outputs to physical values)
         a_clipped = np.clip(action, -1.0, 1.0)
         a = (a_clipped + 1.0) / 2.0
         a_reshaped = a.reshape(self.n_reactors, 4)
         
-        step_consumed_lf, step_consumed_c5 = 0.0, 0.0
+        # Action[0] is the Time Multiplier m_t. Map [0, 1] -> [0.5, 2.0]
+        multipliers = (a_reshaped[:, 0] * 1.5) + 0.5 
+        
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
 
-        # 2. Stage Transition Logic
+        # 2. Time Credit Drain & Stage Progress
+        dt_hours = self.time_step_duration / 3600.0 
+        
         for i in range(self.n_reactors):
-            if self.current_stage[i] == 3:
-                # UPDATED: Transition threshold matches the 10kg stability buffer
-                if self.M[i] <= 50.0:
-                    self.current_stage[i] = 4
-                    self.stage_time_remaining[i] = 20.0
-            elif self.stage_time_remaining[i] <= 0:
-                # ... (Reset/Progress logic unchanged) ...
+            m_t = multipliers[i]
+            
+            # Enforce Multiplier = 1.0 for Cleanup (Stage 4) via environment override
+            if self.current_stage[i] == 4:
+                m_t = 1.0 
+            
+            self.stage_credits[i] -= m_t * dt_hours
+            
+            # Check for stage completion
+            if self.stage_credits[i] <= 0:
                 if self.current_stage[i] == 4:
                     self.current_stage[i] = 0
-                    self._reset_single_reactor(i)
+                    self._reset_single_reactor(i) # Credits reset to Stage 0 inside here
                 else:
                     self.current_stage[i] += 1
-                self.stage_time_remaining[i] = 10 + a_reshaped[i, 0] * (150 - 10)
+                    self.stage_credits[i] = self.base_credits[self.current_stage[i]]
 
-        # 3. Physics Execution
+        # 3. Physics Execution (Flow restrictions removed; delegated to Feasibility Policy)
         current_n_steps = self.n_inner_steps_unstable if self.time_step_count < 20 else self.n_inner_steps_stable
         simulation_dt = self.time_step_duration / current_n_steps
-        overflowed, instability_detected = False, False
+        instability_detected = False
 
         for i in range(self.n_reactors):
-            stg = self.current_stage[i]
-            raw_lf, raw_c5, raw_out = a_reshaped[i, 1], a_reshaped[i, 2], a_reshaped[i, 3]
-            f_in_lf, f_in_c5, f_out_reac = 0.0, 0.0, 0.0
-
-            if stg == 0: f_in_lf = raw_lf * self.max_flow_LF[i]
-            elif stg == 1:
-                f_in_lf = raw_lf * self.max_flow_LF[i]
-                f_in_c5 = raw_c5 * self.max_flow_C5[i]
-            elif stg == 3:
-                # STABILITY FIX: Limit outflow to available mass
-                max_possible_f = max(0.0, (self.M[i] - 10.0) / self.time_step_duration)
-                f_out_reac = min(raw_out * self.max_flow_out_reac, max_possible_f)
-                
-                total_harvested_eth += (f_out_reac * self.C[i, self.idx['Eth']]) * self.time_step_duration
-                total_reactor_outflow += f_out_reac
+            # Directly apply agent's requested flows
+            f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
+            f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
             
-            if stg != 4:
-                # RESOURCE DEPLETION logic
-                act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
-                act_c5_mass = min(f_in_c5 * self.time_step_duration, self.total_c5)
-                
-                self.total_lf -= act_lf_mass
-                self.total_c5 -= act_c5_mass
-                step_consumed_lf += act_lf_mass
-                step_consumed_c5 += act_c5_mass
-                
-                f_lf_act = act_lf_mass / self.time_step_duration
-                f_c5_act = act_c5_mass / self.time_step_duration
-                if (f_lf_act + f_c5_act) > 0:
-                    Cin = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / (f_lf_act + f_c5_act)
-                else:
-                    Cin = np.zeros(15) # Default for batch/unload stages
-
-                c_new, m_new, unstable = integrate_rk4(
-                    self.C[i], self.M[i], (f_lf_act + f_c5_act), f_out_reac, Cin, self.params, simulation_dt, current_n_steps
-                )
-                self.C[i], self.M[i] = c_new, m_new
-                if unstable: instability_detected = True
-                if m_new > self.Mmax[i]: overflowed = True
+            # Outflow: still mass-limited for numerical stability
+            max_possible_f = max(0.0, (self.M[i] - 10.0) / self.time_step_duration)
+            f_out_reac = min(a_reshaped[i, 3] * self.max_flow_out_reac, max_possible_f)
             
-            self.stage_time_remaining[i] -= 1.0
+            total_harvested_eth += (f_out_reac * self.C[i, self.idx['Eth']]) * self.time_step_duration
+            total_reactor_outflow += f_out_reac
+            
+            # Global Stock Depletion
+            act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
+            act_c5_mass = min(f_in_c5 * self.time_step_duration, self.total_c5)
+            self.total_lf -= act_lf_mass
+            self.total_c5 -= act_c5_mass
+            
+            # Physical integration
+            f_lf_act = act_lf_mass / self.time_step_duration
+            f_c5_act = act_c5_mass / self.time_step_duration
+            
+            Cin = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / (f_lf_act + f_c5_act) if (f_lf_act + f_c5_act) > 0 else np.zeros(15)
+
+            c_new, m_new, unstable = integrate_rk4(self.C[i], self.M[i], (f_lf_act + f_c5_act), f_out_reac, Cin, self.params, simulation_dt, current_n_steps)
+            self.C[i], self.M[i] = c_new, m_new
+            if unstable: instability_detected = True
 
         # 4. Storage Update
         self.S_mass += (total_reactor_outflow * self.time_step_duration - self.S_out_rate * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
 
-        # 5. REWARD AND PENALTY CALCULATIONS
-        
-        # A. Feasibility Check (Step 1)
-        # We verify if the current state + action is physically/biologically allowed
+        # 5. Reward Calculation
         is_feasible = self.check_feasibility(self.get_state_norm(), action)
-
-        # B. Production Rewards (Primary Objective)
-        # Incentive for physical ethanol harvested
-        prod_reward = 20 * (total_harvested_eth / 1e6) 
-        # Incentive to keep the simulation stable
+        prod_reward = 20 * (total_harvested_eth / 1e6)
         alive_bonus = 0.1 if (is_feasible == 1.0 and not instability_detected) else 0.0
 
-        # C. Resource and Operational Penalties (Non-Feasibility Constraints)
-        # We keep these because they guide behavior without being 'hard' physical walls
+        # Track penalties for the 'info' return
         starvation_penalty = 0.0
         eff_penalty = 0.0
-        
         for i in range(self.n_reactors):
-            # Feedstock Starvation
-            if self.total_lf <= 0 and a_reshaped[i, 1] > 0.01:
-                starvation_penalty += 2.0 * a_reshaped[i, 1]
-            if self.total_c5 <= 0 and a_reshaped[i, 2] > 0.01:
-                starvation_penalty += 2.0 * a_reshaped[i, 2]
-                
-            # Operational efficiency
-            if self.current_stage[i] == 3: 
-                eff_penalty += 0.05 
+            if self.total_lf <= 0 and a_reshaped[i, 1] > 0.01: starvation_penalty += 2.0 * a_reshaped[i, 1]
+            if self.total_c5 <= 0 and a_reshaped[i, 2] > 0.01: starvation_penalty += 2.0 * a_reshaped[i, 2]
+            if self.current_stage[i] == 3: eff_penalty += 0.05
 
-        # D. Efficiency and Smoothing
         smoothing_penalty = 0.01 * np.mean(np.square(a_clipped - self.prev_action))
         self.prev_action = a_clipped.copy()
 
-        # 6. FINAL CALCULATION AND HOUSEKEEPING
-        # Notice: vol_penalty and conc_penalty are REMOVED
-        # These are now handled by the Feasibility Policy mapping [cite: 132]
-        total_reward = (prod_reward + alive_bonus) - (
-            smoothing_penalty + eff_penalty + starvation_penalty
-        )
-
+        total_reward = (prod_reward + alive_bonus) - (smoothing_penalty + eff_penalty + starvation_penalty)
         self.time_step_count += 1
         
-        # TERMINATION LOGIC:
-        # We terminate if the agent violates a 'hard' constraint (Feasibility) 
-        # or if the simulation reaches max time or crashes.
-        done = (self.time_step_count >= self.max_steps or 
-                is_feasible == 0.0 or 
-                instability_detected)
+        # 6. Termination and Extended Info (Matching original structure)
+        done = (self.time_step_count >= self.max_steps or is_feasible == 0.0 or instability_detected)
 
         info = {
             "prod": prod_reward,

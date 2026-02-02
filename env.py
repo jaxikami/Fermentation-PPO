@@ -194,6 +194,7 @@ class FermentationEnv:
         # 5. Tracking and Housekeeping
         # Initialize previous action for the smoothing penalty calculation
         self.prev_action = np.zeros(self.actionDim)
+        self.stage_credits = np.zeros(self.n_reactors, dtype=np.float64)
         for i in range(self.n_reactors):
             self.stage_credits[i] = self.base_credits[self.current_stage[i]]
         
@@ -339,7 +340,7 @@ class FermentationEnv:
         req_c5_total = np.sum(f_in_c5 * self.time_step_duration, axis=-1)
 
         total_inflow_to_storage = np.sum(f_out_reac * self.time_step_duration, axis=-1)
-        storage_next = current_storage.squeeze() + total_inflow_to_storage - (self.S_out_rate * self.time_step_duration)
+        storage_next = current_storage + total_inflow_to_storage - (self.S_out_rate * self.time_step_duration)
         
         multipliers = (a_reshaped[:, :, :, 0] * 0.75) + 1.25
         v4_mult_err = np.where(current_stages == 4, np.abs(multipliers - 1.0), 0.0)
@@ -354,8 +355,8 @@ class FermentationEnv:
         # Normalize by the requested amount to show the % of the demand that couldn't be met
         max_possible_req_c5 = self.max_flow_C5.sum() * self.time_step_duration
         max_possible_req_lf = self.max_flow_LF.sum() * self.time_step_duration
-        lf_starve_err = np.maximum(0, req_lf_total - current_lf_stock.squeeze()) / (max_possible_req_lf + 1e-8)
-        c5_starve_err = np.maximum(0, req_c5_total - current_c5_stock.squeeze()) / (max_possible_req_c5 + 1e-8)
+        lf_starve_err = np.maximum(0, req_lf_total - current_lf_stock) / (max_possible_req_lf + 1e-8)
+        c5_starve_err = np.maximum(0, req_c5_total - current_c5_stock) / (max_possible_req_c5 + 1e-8)
         
 
         storage_under_err = np.maximum(0, self.S_min * tolerance - storage_next) / self.S_max

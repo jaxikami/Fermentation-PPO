@@ -14,19 +14,19 @@ temp_env = FermentationEnv(n_reactors=n_reactors)
 STATE_DIM = temp_env.stateDim
 ACTION_DIM = temp_env.actionDim
 LATENT_DIM = ACTION_DIM * 2     
-FEASIBILITY_STEPS = 100000 
+FEASIBILITY_STEPS = 500000 
 
 # Hyperparameters optimized for speed
 BATCH_K = 64               
 SAMPLES_N = 128            
 KDE_SUPPORT = 64           
-SIGMA_START = 0.5    
+SIGMA_START = 1.2   
 SIGMA_END = 0.05           
 BOUNDARY_COEFF = 0.5
 
 LEARNING_RATE_START = 3e-4 
 LEARNING_RATE_END = 1e-5
-TOLERANCE_START = 1.2
+TOLERANCE_START = 5
 TOLERANCE_END = 1.0
 
 class FeasibilityPolicy(nn.Module):
@@ -120,7 +120,8 @@ def train_feasibility():
 
             boundary_penalty = torch.mean(q_hat * (1.0 - g_val)) 
             dist_penalty = torch.mean(torch.norm(actions - z[:, :, :env.actionDim], dim=-1))
-            loss = js_div + BOUNDARY_COEFF * boundary_penalty + 0.01 * dist_penalty
+            js_weight = 1.0 + (5.0 * (1.0 - (step / FEASIBILITY_STEPS)))
+            loss = js_div*js_weight + BOUNDARY_COEFF * boundary_penalty + 0.001 * dist_penalty
 
         # Scaled Optimization Step
         optimizer.zero_grad()
@@ -132,7 +133,13 @@ def train_feasibility():
         if step % 100 == 0:
             success_rate = (g_val > 0.98).float().mean().item()
             curr_lr = optimizer.param_groups[0]['lr']
-            pbar.set_description(f"Safe:{success_rate:.1%}|Tol:{tolerance:.2f}|LR:{curr_lr:.2e}")
+            avg_g_score = g_val.mean().item()
+            pbar.set_description(
+                f"Safe:{success_rate:.1%}|"
+                f"AvgG:{avg_g_score:.4f}|" # Shows the raw exponential score
+                f"Tol:{tolerance:.2f}|"
+                f"LR:{curr_lr:.2e}"
+            )
             
             if tolerance <= 1.0 and success_rate > 0.99 and step > 15000:
                 print(f"\nTarget achieved at step {step}.")

@@ -368,11 +368,12 @@ class FermentationEnv:
         # 6. Scoring Output
         # Smooth exponential for pretraining gradients; binary-like for PPO step termination.
         g_score = np.exp(-10.0 * total_err).astype(np.float32)
-
+        if batch_k == 1: # Only print during inference/training steps to avoid log spam
+            print(f"M_err: {m_err.mean():.2f} | F_err: {f_err.mean():.2f} | Starve: {lf_starve_err.mean():.2f} | Storage: {storage_deplete_err.mean():.2f}")
         # If this is a single action check (Inference in main.py), return a hard binary flag.
         if batch_k == 1 and samples_n == 1:
             return 1.0 if g_score[0, 0] > 0.98 else 0.0
-
+        
         return g_score # [K, N] array for Pretraining
 
     def generate_partial_states(self, batch_size):

@@ -5,8 +5,8 @@ import tqdm
 import os
 from env import FermentationEnv
 from main import n_reactors
+
 # --- HARDWARE-AGNOSTIC CONFIG ---
-# This will detect ROCm/AMD or CUDA automatically
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {DEVICE}")
 
@@ -16,7 +16,7 @@ ACTION_DIM = temp_env.actionDim
 LATENT_DIM = ACTION_DIM * 2     
 FEASIBILITY_STEPS = 500000 
 
-# Hyperparameters optimized for speed
+# Hyperparameters
 BATCH_K = 64               
 SAMPLES_N = 128            
 KDE_SUPPORT = 64           
@@ -64,10 +64,15 @@ def train_feasibility():
     policy = FeasibilityPolicy(STATE_DIM, ACTION_DIM, LATENT_DIM).to(DEVICE)
     optimizer = torch.optim.Adam(policy.parameters(), lr=LEARNING_RATE_START)
     
-    # Gradient Scaler for Mixed Precision on AMD
-    scaler = torch.amp.GradScaler('cuda') 
+    # --- HARDWARE-SPECIFIC OPTIMIZER SETUP ---
+    if DEVICE.type == 'cuda':
+        scaler = torch.amp.GradScaler('cuda') 
+        print("Initialized GradScaler for CUDA.")
+    else:
+        scaler = None
+        print("Running on CPU: Skipping GradScaler.")
     
-    # --- PRE-GENERATE STATE BANK (Fixed diversity bottleneck) ---
+    # Pre-generate state bank
     n_prestate = 20000
     print(f"Pre-generating {n_prestate} states...")
     state_bank_np = env.generate_partial_states(n_prestate)
@@ -79,7 +84,6 @@ def train_feasibility():
     
     pbar = tqdm.trange(1, FEASIBILITY_STEPS + 1)
     for step in pbar:
-        # Refresh 20% of the bank every 1000 steps to prevent overfitting
         if step % 1000 == 0 and step > 0:
             refresh_size = int(0.2 * n_prestate)
             new_states = env.generate_partial_states(refresh_size)
@@ -87,29 +91,24 @@ def train_feasibility():
             state_bank_np[replace_idx] = new_states
             state_bank_t = torch.FloatTensor(state_bank_np).to(DEVICE)
 
-        # Fast Sampling
         idx = torch.randint(0, n_prestate, (BATCH_K,))
         states = state_bank_t[idx]
         states_np = state_bank_np[idx.cpu().numpy()]
         
-        # Schedule logic
         half_steps = FEASIBILITY_STEPS // 2
         tolerance = (TOLERANCE_START - (step / half_steps) * (TOLERANCE_START - TOLERANCE_END)) if step <= half_steps else TOLERANCE_END
         curr_sigma = max(0.02, SIGMA_START * (0.9999 ** step))
 
-        # --- MIXED PRECISION TRAINING BLOCK ---
-        # Uses FP16 for math and FP32 for weight updates
-        with torch.amp.autocast('cuda'):
-            z = (torch.rand((BATCH_K, SAMPLES_N, LATENT_DIM)).to(DEVICE) * 2) - 1
-            states_rep = states.unsqueeze(1).repeat(1, SAMPLES_N, 1).view(-1, STATE_DIM)
-            actions = policy(states_rep, z.view(-1, LATENT_DIM)).view(BATCH_K, SAMPLES_N, ACTION_DIM)
+        # --- TRAINING LOGIC WITH HARDWARE BRANCHING ---
+        z = (torch.rand((BATCH_K, SAMPLES_N, LATENT_DIM)).to(DEVICE) * 2) - 1
+        states_rep = states.unsqueeze(1).repeat(1, SAMPLES_N, 1).view(-1, STATE_DIM)
 
-            # Move to CPU for the environment physics check
+        def calculate_loss():
+            actions = policy(states_rep, z.view(-1, LATENT_DIM)).view(BATCH_K, SAMPLES_N, ACTION_DIM)
             actions_np = actions.detach().cpu().numpy()
             g_val_np = env.check_feasibility(states_np, actions_np, tolerance=tolerance)
             g_val = torch.FloatTensor(g_val_np).to(DEVICE)
 
-            # JS Divergence Loss
             q_hat = compute_kde_vectorized(actions, support_size=KDE_SUPPORT, sigma=curr_sigma)
             q_hat = q_hat / (q_hat.sum(dim=1, keepdim=True) + 1e-8)
             p_hat = g_val / (g_val.sum(dim=1, keepdim=True) + 1e-8)
@@ -121,13 +120,23 @@ def train_feasibility():
             boundary_penalty = torch.mean(q_hat * (1.0 - g_val)) 
             dist_penalty = torch.mean(torch.norm(actions - z[:, :, :env.actionDim], dim=-1))
             js_weight = 1.0 + (5.0 * (1.0 - (step / FEASIBILITY_STEPS)))
-            loss = js_div*js_weight + BOUNDARY_COEFF * boundary_penalty + 0.001 * dist_penalty
+            return js_div*js_weight + BOUNDARY_COEFF * boundary_penalty + 0.001 * dist_penalty, g_val
 
-        # Scaled Optimization Step
         optimizer.zero_grad()
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
+
+        if DEVICE.type == 'cuda':
+            # GPU Path: Use Autocast and Scaler
+            with torch.amp.autocast('cuda'):
+                loss, g_val = calculate_loss()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            # CPU Path: Standard backprop
+            loss, g_val = calculate_loss()
+            loss.backward()
+            optimizer.step()
+
         scheduler.step()
 
         if step % 100 == 0:
@@ -136,7 +145,7 @@ def train_feasibility():
             avg_g_score = g_val.mean().item()
             pbar.set_description(
                 f"Safe:{success_rate:.1%}|"
-                f"AvgG:{avg_g_score:.4f}|" # Shows the raw exponential score
+                f"AvgG:{avg_g_score:.4f}|"
                 f"Tol:{tolerance:.2f}|"
                 f"LR:{curr_lr:.2e}"
             )

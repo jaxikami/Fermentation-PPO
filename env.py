@@ -271,110 +271,83 @@ class FermentationEnv:
         # we assign the full baseline credit defined in __init__.
         self.stage_credits[i] = self.base_credits[0]
     
-    def check_feasibility(self, states_norm, actions_batch, tolerance=1.0):
-        """
-        Vectorized feasibility engine. Handles both 3D pretraining batches 
-        and 1D/2D inference steps.
-        """
-        # 1. Shape Normalization: Ensure inputs are treated as [K, N, Dim]
-        # K = Batch size (states), N = Sample size (actions)
-        if states_norm.ndim == 1:
-            states_norm = states_norm[np.newaxis, :] # [1, 57]
+    def check_feasibility(self, states_norm, actions_batch, tolerance=1.0, return_raw=False):
+        # 1. Standard normalization and shape handling
+        if states_norm.ndim == 1: states_norm = states_norm[np.newaxis, :]
+        if actions_batch.ndim == 2: actions_batch = actions_batch[:, np.newaxis, :]
         
-        if actions_batch.ndim == 1:
-            # Standard PPO step: single action for a single state
-            actions_batch = actions_batch[np.newaxis, np.newaxis, :] # [1, 1, 12]
-        elif actions_batch.ndim == 2:
-            # Batch of single actions per state
-            actions_batch = actions_batch[:, np.newaxis, :] # [K, 1, 12]
-
-        batch_k = actions_batch.shape[0]
-        samples_n = actions_batch.shape[1]
-
-        # 2. Action Reshaping and Scaling
+        batch_k, samples_n = actions_batch.shape[0], actions_batch.shape[1]
         a = (np.clip(actions_batch, -1.0, 1.0) + 1.0) / 2.0
         a_reshaped = a.reshape(batch_k, samples_n, self.n_reactors, 4)
         
-        # 3. State Extraction
-
+        # 2. State extraction from the 18-element reactor blocks
         m_indices = np.array([15 + (i * 18) for i in range(self.n_reactors)])
         stage_indices = np.array([16 + (i * 18) for i in range(self.n_reactors)])
         
-        
-        current_m = (states_norm[:, m_indices] * self.Mmax)[:, np.newaxis, :]
+        current_m = (states_norm[:, m_indices] * self.Mmax)
         current_stages = np.round(states_norm[:, stage_indices] * 4.0).astype(int)
-        current_stages = current_stages[:, np.newaxis, :]
-        current_storage = (states_norm[:, -3] * self.S_max)[:, np.newaxis]
-        current_lf_stock = (states_norm[:, -2] * self.initial_lf)[:, np.newaxis]
-        current_c5_stock = (states_norm[:, -1] * self.initial_c5)[:, np.newaxis]
-        
-        # 4. Predicted Mass Flow
+        current_storage = (states_norm[:, -3] * self.S_max)
+        current_lf_stock = (states_norm[:, -2] * self.initial_lf)
+        current_c5_stock = (states_norm[:, -1] * self.initial_c5)
+
+        # 3. BROADCASTING FIX: Expand axes to match (Batch, Samples, Reactors)
+        if actions_batch.ndim == 3:
+            # Reactor-specific: (64, 3) -> (64, 1, 3)
+            current_m = current_m[:, np.newaxis, :]
+            current_stages = current_stages[:, np.newaxis, :]
+            # Global resources: (64,) -> (64, 1, 1)
+            current_storage = current_storage[:, np.newaxis, np.newaxis]
+            current_lf_stock = current_lf_stock[:, np.newaxis, np.newaxis]
+            current_c5_stock = current_c5_stock[:, np.newaxis, np.newaxis]
+        else:
+            # Standard 2D handling for inference/main RL loop
+            current_m = current_m[:, np.newaxis, :]
+            current_storage = current_storage[:, np.newaxis]
+            current_lf_stock = current_lf_stock[:, np.newaxis]
+            current_c5_stock = current_c5_stock[:, np.newaxis]
+
+        # 4. Flow and Multiplier Scaling
         f_in_lf = a_reshaped[:, :, :, 1] * self.max_flow_LF
         f_in_c5 = a_reshaped[:, :, :, 2] * self.max_flow_C5
         f_out_reac = a_reshaped[:, :, :, 3] * self.max_flow_out_reac
-        
-        #Violation logic: It shouldn't overflow max mass capacity
+        # Target mt=1.0 occurs at raw action ~0.333
+        multipliers = (a_reshaped[:, :, :, 0] * 1.5) + 0.5 
+
+        # 5. Soft-Floor Component: Mass and Storage Errors
         m_next = current_m + (f_in_lf + f_in_c5 - f_out_reac) * self.time_step_duration
+        m_err = np.sum(np.maximum(0, 10 - m_next) + np.maximum(0, m_next - self.Mmax), axis=-1) / self.Mmax.mean()
         
-        # Violation logic: flow > 0 when it should be 0
-        # Stage 0: ONLY LF (C5 and Out must be 0)
-        v0_c5 = np.where(current_stages == 0, f_in_c5, 0.0)/self.max_flow_C5
-        v0_out = np.where(current_stages == 0, f_out_reac, 0.0)/self.max_flow_out_reac
+        storage_next = current_storage + np.sum(f_out_reac * self.time_step_duration, axis=-1, keepdims=True) - (self.S_out_rate * self.time_step_duration)
+        storage_err = (np.maximum(0, self.S_min - storage_next) + np.maximum(0, storage_next - self.S_max)) / self.S_max
+        
+        # 6. Differentiable Violation: Stage-Specific Flow Gates
+        v_mask = np.zeros_like(a_reshaped) 
+        v_mask[:, :, :, 1] = np.where((current_stages == 2) | (current_stages >= 3), 1.0, 0.0) # LF forbidden
+        v_mask[:, :, :, 2] = np.where((current_stages == 0) | (current_stages >= 2), 1.0, 0.0) # C5 forbidden
+        v_mask[:, :, :, 3] = np.where(current_stages < 3, 1.0, 0.0) # Outflow forbidden
+        
+        # 7. Multi-Scale Penalties: Time and Starvation
+        v4_time_vio = np.where(current_stages == 4, np.abs(multipliers - 1.0), 0.0)
 
-        # Stage 1: LF & C5 (Out must be 0)
-        v1_out = np.where(current_stages == 1, f_out_reac, 0.0)/self.max_flow_out_reac
-        # Stage 2: Batch (LF, C5, and Out must be 0)
-        v2_lf = np.where(current_stages == 2, f_in_lf, 0.0)/self.max_flow_LF
-        v2_c5 = np.where(current_stages == 2, f_in_c5, 0.0)/self.max_flow_C5
-        v2_out = np.where(current_stages == 2, f_out_reac, 0.0)/self.max_flow_out_reac
-        # Stage 3: Harvest (LF and C5 must be 0)
-        v3_lf = np.where(current_stages == 3, f_in_lf, 0.0)/self.max_flow_LF
-        v3_c5 = np.where(current_stages == 3, f_in_c5, 0.0)/self.max_flow_C5
-        
-        #Stage 4: Cleanup (LF, C5, and Out must be 0)
-        v4_lf = np.where(current_stages == 4, f_in_lf, 0.0)/self.max_flow_LF
-        v4_c5 = np.where(current_stages == 4, f_in_c5, 0.0)/self.max_flow_C5
-        v4_out = np.where(current_stages == 4, f_out_reac, 0.0)/self.max_flow_out_reac
+        # Total requested across all reactors compared to global stock
+        total_lf_req = np.sum(f_in_lf * self.time_step_duration, axis=-1, keepdims=True)
+        total_c5_req = np.sum(f_in_c5 * self.time_step_duration, axis=-1, keepdims=True)
 
-        req_lf_total = np.sum(f_in_lf * self.time_step_duration, axis=-1)
-        req_c5_total = np.sum(f_in_c5 * self.time_step_duration, axis=-1)
+        lf_starve_err = np.maximum(0, total_lf_req - current_lf_stock) / self.initial_lf
+        c5_starve_err = np.maximum(0, total_c5_req - current_c5_stock) / self.initial_c5
 
-        total_inflow_to_storage = np.sum(f_out_reac * self.time_step_duration, axis=-1)
-        storage_next = current_storage + total_inflow_to_storage - (self.S_out_rate * self.time_step_duration)
+        if return_raw:
+            return {
+                "total_dist": (m_err + storage_err.squeeze(-1) + 
+                            lf_starve_err.squeeze(-1) + 
+                            c5_starve_err.squeeze(-1)).astype(np.float32),
+                "flow_vio_mask": v_mask.astype(np.float32),
+                "time_vio_mask": v4_time_vio.astype(np.float32)
+            }
         
-        multipliers = (a_reshaped[:, :, :, 0] * 0.75) + 1.25
-        v4_mult_err = np.where(current_stages == 4, np.abs(multipliers - 1.0), 0.0)
-        
-        # 5. Error Calculations 
-        m_under_err = np.maximum(0, 10*tolerance - m_next) / self.Mmax
-        m_over_err = np.maximum(0, m_next - (self.Mmax * tolerance)) / self.Mmax
-        m_err = np.sum(m_under_err + m_over_err, axis=-1)
-        f_err = np.sum(v0_c5 + v0_out + v1_out + v2_lf + v2_c5 + v2_out + v3_lf + v3_c5 + v4_lf + v4_c5 + v4_out + v4_mult_err, axis=-1)/(4 * self.n_reactors*tolerance)
-        
-        # Starvation is scaled by total initial capacity
-        # Normalize by the requested amount to show the % of the demand that couldn't be met
-        max_possible_req_c5 = self.max_flow_C5.sum() * self.time_step_duration
-        max_possible_req_lf = self.max_flow_LF.sum() * self.time_step_duration
-        lf_starve_err = np.maximum(0, req_lf_total - current_lf_stock) / (max_possible_req_lf + 1e-8)
-        c5_starve_err = np.maximum(0, req_c5_total - current_c5_stock) / (max_possible_req_c5 + 1e-8)
-        
-
-        storage_under_err = np.maximum(0, self.S_min * tolerance - storage_next) / self.S_max
-        storage_over_err = np.maximum(0, storage_next - self.S_max * tolerance) / self.S_max
-        storage_deplete_err = storage_under_err + storage_over_err
-        
-        total_err = m_err + f_err + lf_starve_err + c5_starve_err + storage_deplete_err
-        
-        # 6. Scoring Output
-        # Smooth exponential for pretraining gradients; binary-like for PPO step termination.
-        g_score = np.exp(-10.0 * total_err).astype(np.float32)
-        if batch_k == 1: # Only print during inference/training steps to avoid log spam
-            print(f"M_err: {m_err.mean():.2f} | F_err: {f_err.mean():.2f} | Starve: {lf_starve_err.mean():.2f} | Storage: {storage_deplete_err.mean():.2f}")
-        # If this is a single action check (Inference in main.py), return a hard binary flag.
-        if batch_k == 1 and samples_n == 1:
-            return 1.0 if g_score[0, 0] > 0.98 else 0.0
-        
-        return g_score # [K, N] array for Pretraining
+        # 8. Composite Error for RL Monitoring
+        total_err = m_err + storage_err.squeeze(-1) + np.sum(v_mask * a_reshaped, axis=(2,3)) + v4_time_vio.sum(axis=-1)
+        return np.exp(-10.0 * total_err).astype(np.float32)
 
     def generate_partial_states(self, batch_size):
         """

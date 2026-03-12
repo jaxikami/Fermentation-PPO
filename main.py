@@ -1,14 +1,11 @@
+import os
+# Suppress library warnings BEFORE importing heavy libraries
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import torch
 import numpy as np
 import tqdm
 from collections import deque
-import os
 
-import agent
-import env
-
-# Suppress library warnings
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 from env import FermentationEnv
 from agent import PPO_Agent, PPOMemory, device

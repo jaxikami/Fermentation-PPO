@@ -1,6 +1,6 @@
 import numpy as np
 from numba import njit
-
+from tqdm import tqdm
 # --- KINETIC ENGINE (UNCHANGED) ---
 @njit
 def calculate_rates_numba(C, params):
@@ -271,121 +271,35 @@ class FermentationEnv:
         # we assign the full baseline credit defined in __init__.
         self.stage_credits[i] = self.base_credits[0]
     
-    def check_feasibility(self, states_norm, actions_batch, tolerance=1.0, return_raw=False):
-        # 1. Standard normalization and shape handling
-        if states_norm.ndim == 1: states_norm = states_norm[np.newaxis, :]
-        if actions_batch.ndim == 2: actions_batch = actions_batch[:, np.newaxis, :]
-        
-        batch_k, samples_n = actions_batch.shape[0], actions_batch.shape[1]
-        a = (np.clip(actions_batch, -1.0, 1.0) + 1.0) / 2.0
-        a_reshaped = a.reshape(batch_k, samples_n, self.n_reactors, 4)
-        
-        # 2. State extraction from the 18-element reactor blocks
-        m_indices = np.array([15 + (i * 18) for i in range(self.n_reactors)])
-        stage_indices = np.array([16 + (i * 18) for i in range(self.n_reactors)])
-        
-        current_m = (states_norm[:, m_indices] * self.Mmax)
-        current_stages = np.round(states_norm[:, stage_indices] * 4.0).astype(int)
-        current_storage = (states_norm[:, -3] * self.S_max)
-        current_lf_stock = (states_norm[:, -2] * self.initial_lf)
-        current_c5_stock = (states_norm[:, -1] * self.initial_c5)
 
-        # 3. BROADCASTING FIX: Expand axes to match (Batch, Samples, Reactors)
-        if actions_batch.ndim == 3:
-            # Reactor-specific: (64, 3) -> (64, 1, 3)
-            current_m = current_m[:, np.newaxis, :]
-            current_stages = current_stages[:, np.newaxis, :]
-            # Global resources: (64,) -> (64, 1, 1)
-            current_storage = current_storage[:, np.newaxis, np.newaxis]
-            current_lf_stock = current_lf_stock[:, np.newaxis, np.newaxis]
-            current_c5_stock = current_c5_stock[:, np.newaxis, np.newaxis]
-        else:
-            # Standard 2D handling for inference/main RL loop
-            current_m = current_m[:, np.newaxis, :]
-            current_storage = current_storage[:, np.newaxis]
-            current_lf_stock = current_lf_stock[:, np.newaxis]
-            current_c5_stock = current_c5_stock[:, np.newaxis]
 
-        # 4. Flow and Multiplier Scaling
-        f_in_lf = a_reshaped[:, :, :, 1] * self.max_flow_LF
-        f_in_c5 = a_reshaped[:, :, :, 2] * self.max_flow_C5
-        f_out_reac = a_reshaped[:, :, :, 3] * self.max_flow_out_reac
-        # Target mt=1.0 occurs at raw action ~0.333
-        multipliers = (a_reshaped[:, :, :, 0] * 1.5) + 0.5 
+    # --- INTERNAL STATE MANAGEMENT ---
 
-        # 5. Soft-Floor Component: Mass and Storage Errors
-        m_next = current_m + (f_in_lf + f_in_c5 - f_out_reac) * self.time_step_duration
-        m_err = np.sum(np.maximum(0, 10 - m_next) + np.maximum(0, m_next - self.Mmax), axis=-1) / self.Mmax.mean()
-        
-        storage_next = current_storage + np.sum(f_out_reac * self.time_step_duration, axis=-1, keepdims=True) - (self.S_out_rate * self.time_step_duration)
-        storage_err = (np.maximum(0, self.S_min - storage_next) + np.maximum(0, storage_next - self.S_max)) / self.S_max
-        
-        # 6. Differentiable Violation: Stage-Specific Flow Gates
-        v_mask = np.zeros_like(a_reshaped) 
-        v_mask[:, :, :, 1] = np.where((current_stages == 2) | (current_stages >= 3), 1.0, 0.0) # LF forbidden
-        v_mask[:, :, :, 2] = np.where((current_stages == 0) | (current_stages >= 2), 1.0, 0.0) # C5 forbidden
-        v_mask[:, :, :, 3] = np.where(current_stages < 3, 1.0, 0.0) # Outflow forbidden
-        
-        # 7. Multi-Scale Penalties: Time and Starvation
-        v4_time_vio = np.where(current_stages == 4, np.abs(multipliers - 1.0), 0.0)
+    def _get_full_internal_state(self):
+        """Captures the complete physical and logical state of the environment."""
+        return {
+            'C': self.C.copy(),
+            'M': self.M.copy(),
+            'current_stage': self.current_stage.copy(),
+            'stage_credits': self.stage_credits.copy(),
+            'total_lf': self.total_lf,
+            'total_c5': self.total_c5,
+            'S_mass': self.S_mass,
+            'time_step_count': self.time_step_count,
+            'prev_action': self.prev_action.copy()
+        }
 
-        # Total requested across all reactors compared to global stock
-        total_lf_req = np.sum(f_in_lf * self.time_step_duration, axis=-1, keepdims=True)
-        total_c5_req = np.sum(f_in_c5 * self.time_step_duration, axis=-1, keepdims=True)
-
-        lf_starve_err = np.maximum(0, total_lf_req - current_lf_stock) / self.initial_lf
-        c5_starve_err = np.maximum(0, total_c5_req - current_c5_stock) / self.initial_c5
-
-        if return_raw:
-            return {
-                "total_dist": (m_err + storage_err.squeeze(-1) + 
-                            lf_starve_err.squeeze(-1) + 
-                            c5_starve_err.squeeze(-1)).astype(np.float32),
-                "flow_vio_mask": v_mask.astype(np.float32),
-                "time_vio_mask": v4_time_vio.astype(np.float32)
-            }
-        
-        # 8. Composite Error for RL Monitoring
-        total_err = m_err + storage_err.squeeze(-1) + np.sum(v_mask * a_reshaped, axis=(2,3)) + v4_time_vio.sum(axis=-1)
-        return np.exp(-10.0 * total_err).astype(np.float32)
-
-    def generate_partial_states(self, batch_size):
-        """
-        High-speed vectorized state generation.
-        Updated to support the normalized Time Credit Drain system.
-        """
-        # 1. Pre-allocate the matrix [batch_size, stateDim]
-        states = np.zeros((batch_size, self.stateDim))
-        
-        # 2. Vectorized Reactor randomization for ALL reactors at once
-        mass_ratios = np.random.uniform(0.1, 1.1, (batch_size, self.n_reactors)) 
-        furfural = np.random.uniform(0.0, 4.5, (batch_size, self.n_reactors))
-        glucose = np.random.uniform(0.0, 140.0, (batch_size, self.n_reactors))
-        xylose = np.random.uniform(0.0, 140.0, (batch_size, self.n_reactors))
-        
-        # 3. Fill reactor blocks using slice assignment
-        for i in range(self.n_reactors):
-            base = i * 18
-            states[:, base + 4] = glucose[:, i] / 200.0    # Normalized Glucose
-            states[:, base + 5] = xylose[:, i] / 200.0     # Normalized Xylose
-            states[:, base + 6] = furfural[:, i] / 200.0   # Normalized Furfural
-            states[:, base + 15] = mass_ratios[:, i]       # Normalized Mass
-            states[:, base + 9] = 1.47 / 100.0             # Fixed Biomass baseline
-            
-            # Randomize the stage (0 to 4)
-            states[:, base + 16] = np.random.randint(0, 5, batch_size) / 4.0
-            
-            # NEW: Randomize Normalized Credit Remaining [0.0, 1.0]
-            # This ensures the Feasibility Policy learns to handle the beginning, 
-            # middle, and end of every stage.
-            states[:, base + 17] = np.random.uniform(0.0, 1.0, batch_size)
-
-        # 4. Fill Global Stocks (Randomized to ensure stock-out awareness)
-        states[:, -3] = np.random.uniform(0.1, 1.0, batch_size) # Storage mass
-        states[:, -2:] = np.random.beta(0.5, 0.5, (batch_size, 2)) # LF and C5 stocks
-                
-        return states.astype(np.float32)
-        
+    def _set_full_internal_state(self, state_dict):
+        """Restores the environment to a previously captured state."""
+        self.C = state_dict['C'].copy()
+        self.M = state_dict['M'].copy()
+        self.current_stage = state_dict['current_stage'].copy()
+        self.stage_credits = state_dict['stage_credits'].copy()
+        self.total_lf = state_dict['total_lf']
+        self.total_c5 = state_dict['total_c5']
+        self.S_mass = state_dict['S_mass']
+        self.time_step_count = state_dict['time_step_count']
+        self.prev_action = state_dict['prev_action'].copy()
 
     def step(self, action):
         # 1. Action Processing (Mapping raw outputs to physical values)
@@ -396,6 +310,41 @@ class FermentationEnv:
         # Action[0] is the Time Multiplier m_t. Map [0, 1] -> [0.5, 2.0]
         multipliers = (a_reshaped[:, 0] * 1.5) + 0.5 
         
+        # --- SE-RL LOGICAL MAPPING ---
+        # We forcefully apply the logical structure of the environment stages right here.
+        # This prevents the action choice from breaking structural bounds.
+        # Track original requests to calculate the flow gate SE-RL penalty
+        original_a_reshaped = a_reshaped.copy()
+        
+        for i in range(self.n_reactors):
+            stage = self.current_stage[i]
+            
+            if stage == 0:   # Feed C5
+                a_reshaped[i, 1] = 0.0 # No LF
+                a_reshaped[i, 3] = 0.0 # No Outflow
+            elif stage == 1: # Feed LF
+                a_reshaped[i, 2] = 0.0 # No C5
+                a_reshaped[i, 3] = 0.0 # No Outflow
+            elif stage == 2: # Reaction Stage (0 flow)
+                a_reshaped[i, 1] = 0.0
+                a_reshaped[i, 2] = 0.0
+                a_reshaped[i, 3] = 0.0
+            elif stage == 3: # Harvest
+                a_reshaped[i, 1] = 0.0 # No LF
+                a_reshaped[i, 2] = 0.0 # No C5
+            elif stage == 4: # Cleanup
+                a_reshaped[i, 1] = 0.0
+                a_reshaped[i, 2] = 0.0
+                a_reshaped[i, 3] = 0.0
+                multipliers[i] = 1.0 # Force time passing to realistic pace
+
+        # Calculate the SE-RL Awareness Penalty: MSE difference between what they asked vs what SE-RL enforced
+        # For multipliers, since the range expands differently, we assess the raw difference.
+        original_mults = (original_a_reshaped[:, 0] * 1.5) + 0.5
+        mults_penalty = np.mean((original_mults - multipliers)**2)
+        flow_penalty = np.mean((original_a_reshaped[:, 1:] - a_reshaped[:, 1:])**2)
+        flow_gate_penalty = mults_penalty + flow_penalty
+
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
 
         # 2. Time Credit Drain & Stage Progress
@@ -403,10 +352,6 @@ class FermentationEnv:
         
         for i in range(self.n_reactors):
             m_t = multipliers[i]
-            
-            # Enforce Multiplier = 1.0 for Cleanup (Stage 4) via environment override
-            if self.current_stage[i] == 4:
-                m_t = 1.0 
             
             self.stage_credits[i] -= m_t * dt_hours
             
@@ -457,9 +402,8 @@ class FermentationEnv:
         self.S_mass = np.maximum(0.0, self.S_mass)
 
         # 5. Reward Calculation
-        is_feasible = self.check_feasibility(self.get_state_norm(), action)
+        # Feasibility network handles constraints, so we no longer check it here
         prod_reward = 20 * (total_harvested_eth / 1e6)
-        alive_bonus = 0.1 if (is_feasible == 1.0 and not instability_detected) else 0.0
 
         # Track penalties for the 'info' return
         starvation_penalty = 0.0
@@ -472,11 +416,13 @@ class FermentationEnv:
         smoothing_penalty = 0.01 * np.mean(np.square(a_clipped - self.prev_action))
         self.prev_action = a_clipped.copy()
 
-        total_reward = (prod_reward + alive_bonus) - (smoothing_penalty + eff_penalty + starvation_penalty)
+        # Removed alive_bonus since agent's output is guaranteed safe by the Feasibility Map
+        total_reward = prod_reward - (smoothing_penalty + eff_penalty + starvation_penalty)
         self.time_step_count += 1
         
-        # 6. Termination and Extended Info (Matching original structure)
-        done = (self.time_step_count >= self.max_steps or is_feasible == 0.0 or instability_detected)
+        # 6. Termination and Extended Info
+        # Time step limit or numeric explosion ends the episode
+        done = (self.time_step_count >= self.max_steps or instability_detected)
 
         info = {
             "prod": prod_reward,
@@ -484,7 +430,6 @@ class FermentationEnv:
             "eth_harvested": total_harvested_eth,
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
-            "is_feasible": is_feasible
+            "flow_gate_penalty": float(flow_gate_penalty)
         }
-
         return self.get_state_norm(), total_reward, done, info

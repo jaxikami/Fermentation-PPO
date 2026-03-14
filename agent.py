@@ -10,48 +10,41 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # --- FEASIBILITY POLICY ARCHITECTURE (MUST MATCH PRETRAIN_LOOP.PY) ---
 
 
-class FeasibilityPolicy(nn.Module):
-    """Stage-Aware Delta-Corrector Architecture with Skip Connections. 
-    Must match pretrain_loop.py exactly to load pth file."""
-
-    def __init__(self, input_dim, action_dim):
-        super().__init__()
-
-        # Main non-linear path (Two hidden layers)
-        self.fc1 = nn.Linear(input_dim + action_dim, 512)
-        self.fc2 = nn.Linear(512, 512)
-
-        # Skip connection path: directly maps raw input features to the output
-        self.skip = nn.Linear(input_dim + action_dim, action_dim)
-
-        # Final merger layer
-        self.fc3 = nn.Linear(512 + action_dim, action_dim)
-
-        self.relu = nn.ReLU()
-        self.tanh = nn.Tanh()
-
-        # Initialize final layer near zero so it starts as a perfect 1-to-1 mapping
-        nn.init.uniform_(self.fc3.weight, -1e-4, 1e-4)
-        nn.init.zeros_(self.fc3.bias)
-
-    def forward(self, state, unsafe_action):
-        x = torch.cat([state, unsafe_action], dim=-1)
-
-        # Main Path
-        x1 = self.relu(self.fc1(x))
-        x2 = self.relu(self.fc2(x1)) + x1  # Internal residual block
-
-        # Skip Connection (Bypasses the 512-dim hidden layers)
-        x_skip = self.skip(x)
-
-        # Merge the deep features with the raw feature skip connection
-        x_merged = torch.cat([x2, x_skip], dim=-1)
-
-        # Delta correction scaled down initially for stable training
-        delta = self.tanh(self.fc3(x_merged)) * 0.5
-
-        # Output is the unsafe action shifted by the learned safe delta, clamped to physical bounds
-        return torch.clamp(unsafe_action + delta, -1.0, 1.0)
+class ActionProjectionNetwork(nn.Module):
+    """
+    A Neural Network that projects unsafe actions back into the safe operational region
+    for the multi-reactor FermentationEnv.
+    """
+    def __init__(self, state_dim, action_dim, latent_dim=128):
+        super(ActionProjectionNetwork, self).__init__()
+        
+        self.input_layer = nn.Linear(state_dim + action_dim, latent_dim)
+        
+        self.res_block1 = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim),
+            nn.LayerNorm(latent_dim),
+            nn.ELU(), 
+            nn.Linear(latent_dim, latent_dim),
+            nn.LayerNorm(latent_dim)
+        )
+        
+        self.final_layer = nn.Linear(latent_dim, action_dim)
+        
+        nn.init.uniform_(self.final_layer.weight, -1e-2, 1e-2)
+        nn.init.constant_(self.final_layer.bias, 0)
+        self.elu = nn.ELU()
+        
+    def forward(self, state_norm, nom_act_norm):
+        x_in = torch.cat([state_norm, nom_act_norm], dim=1)
+        x_proj = self.elu(self.input_layer(x_in))
+        
+        x_res = self.res_block1(x_proj)
+        x_combined = self.elu(x_res + x_proj)
+        
+        delta = self.final_layer(x_combined) 
+        u_nn = nom_act_norm - delta
+        
+        return torch.clamp(u_nn, min=-1.0, max=1.0)
 
 
 class PPOMemory:
@@ -81,8 +74,8 @@ class ActorCritic(nn.Module):
 
         # Actor: Shared layers
         self.actor_base = nn.Sequential(
-            nn.Linear(state_dim, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(state_dim, 512), nn.ReLU(),
+            nn.Linear(512, 256), nn.ReLU(),
             nn.Linear(256, 128), nn.ReLU()
         )
 
@@ -92,8 +85,8 @@ class ActorCritic(nn.Module):
 
         # Critic: Estimating Value
         self.critic = nn.Sequential(
-            nn.Linear(state_dim, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(state_dim, 512), nn.ReLU(),
+            nn.Linear(512, 256), nn.ReLU(),
             nn.Linear(256, 1)
         )
 
@@ -157,16 +150,16 @@ class PPO_Agent:
         self.policy_old.load_state_dict(self.policy.state_dict())
 
         # 2. Load the Pretrained 'Smart Steering Wheel' (Maps unsafe_action -> Safe Action)
-        self.feasibility_net = FeasibilityPolicy(
+        self.feasibility_net = ActionProjectionNetwork(
             state_dim, action_dim).to(device)
 
-        if os.path.exists("feasibility_policy.pth"):
+        if os.path.exists("action_projection_network.pth"):
             self.feasibility_net.load_state_dict(torch.load(
-                "feasibility_policy.pth", map_location=device, weights_only=True))
+                "action_projection_network.pth", map_location=device, weights_only=True))
             self.feasibility_net.eval()
-            print("Successfully loaded Feasibility Policy.")
+            print("Successfully loaded Action Projection Network.")
         else:
-            print("WARNING: feasibility_policy.pth not found. Actions will be unmapped.")
+            print("WARNING: action_projection_network.pth not found. Actions will be unmapped.")
 
         self.valueLoss = nn.SmoothL1Loss()
         self.return_rms = RunningMeanStd(shape=())
@@ -177,10 +170,13 @@ class PPO_Agent:
             state_t = torch.FloatTensor(state).to(device)
             # A. Agent picks 'unsafe intent' (previously latent z)
             unsafe_action, log_prob = self.policy_old.act(state_t)
+            
+            # Squashing to match safety filter [-1, 1] requirement
+            unsafe_action_squashed = torch.tanh(unsafe_action)
 
             # B. Feasibility Policy maps unsafe intent to physical safety via delta
             safe_action = self.feasibility_net(
-                state_t.unsqueeze(0), unsafe_action.unsqueeze(0))
+                state_t.unsqueeze(0), unsafe_action_squashed.unsqueeze(0))
 
         return safe_action.cpu().numpy().flatten(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
@@ -234,12 +230,12 @@ class PPO_Agent:
                 # Map the agent's intent to the physical safe action
                 # Note: feasibility_net outputs are in range [-1, 1]
                 safe_physical_actions = self.feasibility_net(
-                    old_states, old_latents)
+                    old_states, torch.tanh(old_latents))
 
             # The penalty is the MSE between 'Unsafe Intent' and 'Safe Reality'
             # (which is just the magnitude of the delta correction)
             mapping_penalty = torch.mean(
-                (old_latents - safe_physical_actions)**2)
+                (torch.tanh(old_latents) - safe_physical_actions)**2)
 
             # --- 4. SE-RL LOGICAL PENALTY ---
             # Retrieve the average flow gate penalty to make the agent aware of the SE-RL constraints

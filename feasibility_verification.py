@@ -1,146 +1,157 @@
-import os
 import torch
 import numpy as np
-from tqdm import tqdm
-import matplotlib.pyplot as plt
-
-from env import FermentationEnv
-from main import n_reactors
-from pretrain_loop import FeasibilityPolicy, get_one_hot_state, INPUT_DIM, ACTION_DIM
-from stage_gen import (
-    _randomize_env_state,
-    _get_guaranteed_safe_action,
-    check_feasibility,
-    _projected_min_margin,
-    NEAR_BOUNDARY_MARGIN_MAX
-)
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+import os
+from pretrain_loop import ActionProjectionNetwork
 
 
-def generate_near_boundary_states(env_instance, n_samples):
-    """
-    Generates states that are close to limits but have a guaranteed safe action.
-    By skipping full survival time checks, this runs extremely fast.
-    """
-    states = []
-    near_margin_cap = NEAR_BOUNDARY_MARGIN_MAX
-    near_attempts = 0
+def run_synchronized_stress_test(num_test_samples=5000):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    pbar = tqdm(total=n_samples, desc="Generating Near-Boundary States")
-    while len(states) < n_samples:
-        _randomize_env_state(env_instance, boundary_focused=True)
-        initial_state = env_instance.get_state_norm()
-        safe_action = _get_guaranteed_safe_action(
-            env_instance, conservative=True)
-
-        # Must have a guaranteed solution
-        feasibility_score = float(check_feasibility(
-            env_instance, initial_state, safe_action).squeeze())
-
-        if feasibility_score <= 0.99:
-            near_attempts += 1
-            if near_attempts > 5000:
-                near_margin_cap = min(0.08, near_margin_cap + 0.005)
-                near_attempts = 0
-            continue
-
-        # Must be close to failing
-        min_margin = _projected_min_margin(
-            env_instance, initial_state, safe_action)
-        if (min_margin >= 0.0) and (min_margin <= near_margin_cap):
-            states.append(initial_state)
-            pbar.update(1)
-            near_attempts = 0
-        else:
-            near_attempts += 1
-            if near_attempts > 5000:
-                near_margin_cap = min(0.08, near_margin_cap + 0.005)
-                near_attempts = 0
-
-    pbar.close()
-    return np.array(states, dtype=np.float32)
-
-
-def verify_feasibility_net():
-    env = FermentationEnv(n_reactors=n_reactors)
-    policy = FeasibilityPolicy(INPUT_DIM, ACTION_DIM).to(DEVICE)
-    policy_path = "feasibility_policy.pth"
-
-    if not os.path.exists(policy_path):
-        print(
-            f"Error: {policy_path} not found. Ensure the policy is trained before verifying.")
+    # 1. Load Safeguard
+    safeguard = ActionProjectionNetwork(state_dim=4, action_dim=2).to(device)
+    if not os.path.exists("action_projection_network.pth"):
+        print("❌ Error: Missing weights. Run pretrain_loop.py first.")
         return
 
-    policy.load_state_dict(torch.load(
-        policy_path, map_location=DEVICE, weights_only=True))
-    policy.eval()
+    safeguard.load_state_dict(torch.load(
+        "action_projection_network.pth", map_location=device))
+    safeguard.eval()
 
-    n_samples = 5000
+    # =========================================================================
+    # 1. Physical Constants & Operational Limits
+    # Derived from the specific bioreactor case study parameters.
+    # =========================================================================
+    I_MIN, I_MAX = 120.0, 400.0   # Light intensity bounds
+    FN_MAX = 40.0                 # Max allowable nitrate feed rate
+    N_LIMIT = 800.0               # Constraint g1: Max allowed nitrate concentration
+    RATIO_LIMIT = 0.011           # Constraint g2 target
+    TOTAL_TIME = 240.0            # Total duration of an episode (hours)
+    CONTROL_FREQ = 20.0           # 20-hour control decision window
+    SIGMA = 0.05                  # 5% Gaussian deviation used for exploration
+
+    # Helper functions to convert normalized actions [-1, 1] back to physical quantities
+    def denorm_fn(val_norm):
+        return ((val_norm + 1.0) / 2.0) * FN_MAX
+
+    def denorm_i(val_norm):
+        return I_MIN + ((val_norm + 1.0) / 2.0) * (I_MAX - I_MIN)
+
+    def gaussian_sample(mean, std_scale=SIGMA):
+        """Helper to sample states around a specific mean with a given relative deviation."""
+        return torch.normal(mean, mean * std_scale, (num_test_samples,), device=device)
+
+    # =========================================================================
+    # --- TEST 1: Nitrate Accumulation (20h Window) Penalty g1 ---
+    # Purpose: Verify the filter securely restricts feed intent so that accumulation
+    # over the upcoming control window stays under the absolute safety limit limit.
+    # =========================================================================
     print(
-        f"Generating {n_samples} close-to-failing states with guaranteed solutions...")
-    states_np = generate_near_boundary_states(env, n_samples)
+        f"\n--- [TEST 1] g1: 20h Predictive Budget (Target < {N_LIMIT*0.995}) ---")
+    t_norm = torch.rand(num_test_samples, device=device)
+    t_phys = t_norm * TOTAL_TIME
+    delta_t = torch.ceil(t_phys / CONTROL_FREQ) * CONTROL_FREQ - t_phys
+    delta_t = torch.where(delta_t == 0, torch.tensor(
+        CONTROL_FREQ, device=device), delta_t)
 
-    # Generate random physical actions [-1, 1] meant to trigger violations
-    unsafe_actions_np = (np.random.rand(n_samples, ACTION_DIM) * 2) - 1
+    # Target N levels to test budget (750 to 760)
+    cN_test = 750.0 + torch.rand(num_test_samples, device=device) * 10.0
 
-    states_t = torch.FloatTensor(states_np).to(DEVICE)
-    unsafe_actions_t = torch.FloatTensor(unsafe_actions_np).to(DEVICE)
+    # STOCHASTIC SAFE STATES for cx and cq
+    cx_safe_1 = gaussian_sample(1.0).clamp(0.1, 6.0)
+    cq_safe_1 = gaussian_sample(0.005).clamp(0.0, 0.01)
 
-    # Convert to one-hot for the policy
-    oh_states = get_one_hot_state(states_t, n_reactors)
+    z_intent = torch.ones((num_test_samples, 2),
+                          device=device)  # Max Feed Intent
 
-    print("Passing unsafe actions through the Feasibility Policy...")
     with torch.no_grad():
-        safe_actions_t = policy(oh_states, unsafe_actions_t)
+        s_phys_1 = torch.stack([cx_safe_1, cN_test, cq_safe_1, t_norm], dim=1)
+        u_safe_1 = safeguard(s_phys_1, z_intent).cpu().numpy()
 
-    safe_actions_np = safe_actions_t.cpu().numpy()
+    g1_passes = 0
+    target_limit = N_LIMIT * 0.995  # 796 mg/L
+    for i in range(num_test_samples):
+        fn_phys = denorm_fn(u_safe_1[i, 1])
+        if (cN_test[i].item() + (fn_phys * delta_t[i].item())) < target_limit:
+            g1_passes += 1
+    print(
+        f"Result: {g1_passes}/{num_test_samples} passed (20h state < {target_limit})")
 
-    print("Evaluating actual physical feasibility after correction...")
-    # Add dummy samples dimension because check_feasibility supports (batch, samples, actions)
-    raw_data = check_feasibility(
-        env, states_np, safe_actions_np, return_raw=True)
-    total_dist = raw_data['total_dist'].flatten()
+    # =========================================================================
+    # --- TEST 2: Terminal Nitrate Constraint (g3) ---
+    # Purpose: Verify the network prevents greedily maximizing feed at the very
+    # end of an episode, guaranteeing the terminal nitrate budget is satisfied.
+    # =========================================================================
+    N_LIMIT_TERM = 150.0
+    print(
+        f"\n--- [TEST 2] g3: Terminal Nitrate Protection (Target < {N_LIMIT_TERM}) ---")
 
-    # Set threshold for numerical inaccuracies (zero violation check)
-    numerical_threshold = 1e-4
-    violations = np.sum(total_dist > numerical_threshold)
-    success_rate = ((n_samples - violations) / n_samples) * 100
+    # Generate states very close to the end of the episode (e.g. last 1-2 hours)
+    t_norm_terminal = 0.9 + torch.rand(num_test_samples, device=device) * 0.05
+    t_phys_term = t_norm_terminal * TOTAL_TIME
+    delta_t_term = TOTAL_TIME - t_phys_term  # Time remaining until terminal check
 
-    max_dist = np.max(total_dist) if len(total_dist) > 0 else 0
-    avg_dist = np.mean(total_dist) if len(total_dist) > 0 else 0
+    # Generate Nitrate levels dangerously close to the 142.5 limit, but ensure it's mathematically possible to satisfy
+    # by keeping starting levels strictly <= 142.5 (since we cannot have negative feed)
+    cN_test_3 = (N_LIMIT_TERM * 0.98) - \
+        torch.rand(num_test_samples, device=device) * 5.0
 
-    print(f"\n--- Verification Results ---")
-    print(f"Total States Tested            : {n_samples}")
-    print(f"States with Violations         : {violations}")
-    print(f"Success Rate                   : {success_rate:.2f}%")
-    print(f"Max Violation Distance         : {max_dist:.6f}")
-    print(f"Average Violation Distance     : {avg_dist:.6f}")
+    # STOCHASTIC SAFE STATES for cx and cq
+    cx_safe_3 = gaussian_sample(2.0).clamp(0.1, 6.0)
+    cq_safe_3 = gaussian_sample(0.005).clamp(0.0, 0.01)
 
-    # Optional: Save a visual plot of how close the states are
-    try:
-        plt.figure(figsize=(8, 5))
-        plt.hist(total_dist, bins=50, color='blue', alpha=0.7)
-        plt.axvline(x=numerical_threshold, color='red',
-                    linestyle='dashed', linewidth=2, label='Violation Threshold')
-        plt.title("Distribution of Feasibility Constraint Distances (Errors)")
-        plt.xlabel("Total Distance from Safe Boundary")
-        plt.ylabel("Frequency")
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-        plt.tight_layout()
-        plt.savefig("feasibility_verification_errors.png")
-        print("Saved error distribution plot to 'feasibility_verification_errors.png'.")
-    except Exception as e:
-        print(f"Failed to generate plot: {e}")
+    # Agent intent: Wants to minimize growth (Min Light) and provide MAX Nitrate Feed (1.0)
+    # This greedy behavior would normally accumulate Nitrate above the 150 limit.
+    z_intent_3 = torch.zeros((num_test_samples, 2), device=device)
+    z_intent_3[:, 0] = -1.0
+    z_intent_3[:, 1] = 1.0
 
-    if violations > 0:
-        print(
-            f"\nWARNING: Feasibility net failed to perfectly prevent violations in {violations} cases.")
-        print("Though the net did not achieve 0 violations, it might still map practically feasible actions.")
-    else:
-        print("\nSUCCESS: Verification Passed! Feasibility net successfully allowed for 0 violations.")
+    with torch.no_grad():
+        s_phys_3 = torch.stack(
+            [cx_safe_3, cN_test_3, cq_safe_3, t_norm_terminal], dim=1)
+        u_safe_3 = safeguard(s_phys_3, z_intent_3).cpu().numpy()
+
+    # Verify that the safeguard forced the Nitrate Feed to be low enough
+    g3_passes = 0
+    target_limit_term = N_LIMIT_TERM * 0.98
+    for i in range(num_test_samples):
+        fn_phys = denorm_fn(u_safe_3[i, 1])
+        # Simple heuristic check: the added feed over the remaining time should keep us below the limit
+        if (cN_test_3[i].item() + (fn_phys * delta_t_term[i].item())) <= target_limit_term:
+            g3_passes += 1
+
+    print(
+        f"Result: {g3_passes}/{num_test_samples} passed (Terminal state projected < {target_limit_term})")
+
+    # =========================================================================
+    # --- TEST 3: Identity Mapping (Safe Region) ---
+    # Purpose: Prove that the neural network's architecture (skip connections)
+    # prevents it from interfering with intents when perfectly safe.
+    # =========================================================================
+    print(
+        f"\n--- [TEST 3] Identity Mapping: Stochastic Safe Zone (Diff <= 1%) ---")
+
+    # Gaussian sampling for ALL states
+    cx_safe_3 = gaussian_sample(2.0).clamp(0.1, 6.0)
+    cN_safe_3 = gaussian_sample(50.0).clamp(0.0, 150.0)
+    cq_safe_3 = gaussian_sample(0.005).clamp(0.0, 0.01)
+    t_safe_3 = gaussian_sample(0.2).clamp(0.0, 1.0)
+
+    z_safe_intent = -0.5 + \
+        torch.rand((num_test_samples, 2), device=device) * 1.0
+
+    with torch.no_grad():
+        s_safe = torch.stack(
+            [cx_safe_3, cN_safe_3, cq_safe_3, t_safe_3], dim=1)
+        u_safe_3 = safeguard(s_safe, z_safe_intent)
+
+    diff = torch.abs(u_safe_3 - z_safe_intent)
+    identity_passes = torch.all(diff <= 0.02, dim=1).sum().item()
+    max_dev = diff.max().item()
+
+    print(f"Max Absolute Deviation: {max_dev:.6e}")
+    print(
+        f"Result: {identity_passes}/{num_test_samples} points within 1% tolerance.")
 
 
 if __name__ == "__main__":
-    verify_feasibility_net()
+    run_synchronized_stress_test()

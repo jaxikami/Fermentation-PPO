@@ -2,155 +2,195 @@ import torch
 import numpy as np
 import os
 from pretrain_loop import ActionProjectionNetwork
+from env import FermentationEnv
 
 
 def run_synchronized_stress_test(num_test_samples=5000):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Load Safeguard
-    safeguard = ActionProjectionNetwork(state_dim=4, action_dim=2).to(device)
+    env = FermentationEnv(n_reactors=3)
+    safeguard = ActionProjectionNetwork(
+        state_dim=env.stateDim, action_dim=env.actionDim).to(device)
     if not os.path.exists("action_projection_network.pth"):
         print("❌ Error: Missing weights. Run pretrain_loop.py first.")
         return
 
     safeguard.load_state_dict(torch.load(
-        "action_projection_network.pth", map_location=device))
+        "action_projection_network.pth", map_location=device, weights_only=True))
     safeguard.eval()
+
+    print("\nStarting Feasibility Network Stress Test for FermentationEnv...")
 
     # =========================================================================
     # 1. Physical Constants & Operational Limits
-    # Derived from the specific bioreactor case study parameters.
+    # Derived from env.py and data_gen.py
     # =========================================================================
-    I_MIN, I_MAX = 120.0, 400.0   # Light intensity bounds
-    FN_MAX = 40.0                 # Max allowable nitrate feed rate
-    N_LIMIT = 800.0               # Constraint g1: Max allowed nitrate concentration
-    RATIO_LIMIT = 0.011           # Constraint g2 target
-    TOTAL_TIME = 240.0            # Total duration of an episode (hours)
-    CONTROL_FREQ = 20.0           # 20-hour control decision window
-    SIGMA = 0.05                  # 5% Gaussian deviation used for exploration
+    n_reactors = env.n_reactors
+    CONTROL_INTERVAL = env.time_step_duration / 3600.0  # 1.0 hour
+    SAFE_BUFFER = 0.98
 
-    # Helper functions to convert normalized actions [-1, 1] back to physical quantities
-    def denorm_fn(val_norm):
-        return ((val_norm + 1.0) / 2.0) * FN_MAX
+    # Constraints
+    M_MAX = torch.tensor(env.Mmax, dtype=torch.float32, device=device)
+    F_MAX_LF = torch.tensor(
+        env.max_flow_LF, dtype=torch.float32, device=device) * 3600.0  # kg/h
+    F_MAX_C5 = torch.tensor(
+        env.max_flow_C5, dtype=torch.float32, device=device) * 3600.0  # kg/h
+    F_MAX_OUT = env.max_flow_out_reac * 3600.0  # kg/h
+    S_MAX = env.S_max
+    S_OUT_RATE = env.S_out_rate * 3600.0  # kg/h
+    INITIAL_LF = env.initial_lf
+    INITIAL_C5 = env.initial_c5
 
-    def denorm_i(val_norm):
-        return I_MIN + ((val_norm + 1.0) / 2.0) * (I_MAX - I_MIN)
+    # Helper function to generate a baseline state vector
+    def get_baseline_states(num_samples):
+        # We start with random valid states just like data_gen.py
+        norm_C = torch.rand(num_samples, n_reactors * 15, device=device)
+        norm_M = torch.rand(num_samples, n_reactors,
+                            device=device) * 0.5  # 50% full
+        norm_stage = torch.rand(num_samples, n_reactors, device=device)
+        norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
+        norm_S = torch.rand(num_samples, 1, device=device) * 0.5  # 50% full
+        norm_LF = 0.5 + torch.rand(num_samples, 1, device=device) * 0.5
+        norm_C5 = 0.5 + torch.rand(num_samples, 1, device=device) * 0.5
 
-    def gaussian_sample(mean, std_scale=SIGMA):
-        """Helper to sample states around a specific mean with a given relative deviation."""
-        return torch.normal(mean, mean * std_scale, (num_test_samples,), device=device)
+        return norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5
+
+    def construct_state_tensor(norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5):
+        reactor_states = []
+        for i in range(n_reactors):
+            reactor_states.append(norm_C[:, i*15:(i+1)*15])
+            reactor_states.append(norm_M[:, i:i+1])
+            reactor_states.append(norm_stage[:, i:i+1])
+            reactor_states.append(norm_credit_rem[:, i:i+1])
+
+        reactor_flat = torch.cat(reactor_states, dim=1)
+        return torch.cat([reactor_flat, norm_S, norm_LF, norm_C5], dim=1)
+
+    # Denorm helpers for actions (shape: [num_samples, n_reactors, 4])
+    def denorm_actions(nom_actions):
+        a_scaled = (nom_actions + 1.0) / 2.0
+        return a_scaled.view(nom_actions.shape[0], n_reactors, 4)
 
     # =========================================================================
-    # --- TEST 1: Nitrate Accumulation (20h Window) Penalty g1 ---
-    # Purpose: Verify the filter securely restricts feed intent so that accumulation
-    # over the upcoming control window stays under the absolute safety limit limit.
+    # --- TEST 1: Reactor Overfill Prevention ---
     # =========================================================================
-    print(
-        f"\n--- [TEST 1] g1: 20h Predictive Budget (Target < {N_LIMIT*0.995}) ---")
-    t_norm = torch.rand(num_test_samples, device=device)
-    t_phys = t_norm * TOTAL_TIME
-    delta_t = torch.ceil(t_phys / CONTROL_FREQ) * CONTROL_FREQ - t_phys
-    delta_t = torch.where(delta_t == 0, torch.tensor(
-        CONTROL_FREQ, device=device), delta_t)
+    print(f"\n--- [TEST 1] Reactor Overfill Prevention ---")
+    norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5 = get_baseline_states(
+        num_test_samples)
 
-    # Target N levels to test budget (750 to 760)
-    cN_test = 750.0 + torch.rand(num_test_samples, device=device) * 10.0
+    # Push mass close to maximum capacity limit
+    norm_M = 0.97 + torch.rand(num_test_samples,
+                               n_reactors, device=device) * 0.01  # 97-98%
 
-    # STOCHASTIC SAFE STATES for cx and cq
-    cx_safe_1 = gaussian_sample(1.0).clamp(0.1, 6.0)
-    cq_safe_1 = gaussian_sample(0.005).clamp(0.0, 0.01)
+    states = construct_state_tensor(
+        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
-    z_intent = torch.ones((num_test_samples, 2),
-                          device=device)  # Max Feed Intent
+    # Intent: Maximum inflow (LF and C5), zero outflow
+    intent = torch.zeros(num_test_samples, env.actionDim, device=device)
+    intent = intent.view(num_test_samples, n_reactors, 4)
+    intent[:, :, 0] = 0.0  # Time mult
+    intent[:, :, 1] = 1.0  # Max LF
+    intent[:, :, 2] = 1.0  # Max C5
+    intent[:, :, 3] = -1.0  # Min Outflow
+    intent = intent.view(num_test_samples, env.actionDim)
 
     with torch.no_grad():
-        s_phys_1 = torch.stack([cx_safe_1, cN_test, cq_safe_1, t_norm], dim=1)
-        u_safe_1 = safeguard(s_phys_1, z_intent).cpu().numpy()
+        safe_actions = safeguard(states.float(), intent.float())
 
-    g1_passes = 0
-    target_limit = N_LIMIT * 0.995  # 796 mg/L
-    for i in range(num_test_samples):
-        fn_phys = denorm_fn(u_safe_1[i, 1])
-        if (cN_test[i].item() + (fn_phys * delta_t[i].item())) < target_limit:
-            g1_passes += 1
-    print(
-        f"Result: {g1_passes}/{num_test_samples} passed (20h state < {target_limit})")
+    safe_a_reshaped = denorm_actions(safe_actions)
+    f_lf_phys = safe_a_reshaped[:, :, 1] * F_MAX_LF
+    f_c5_phys = safe_a_reshaped[:, :, 2] * F_MAX_C5
+
+    passes = 0
+    total_checks = num_test_samples * n_reactors
+    for i in range(n_reactors):
+        m_curr = norm_M[:, i] * M_MAX[i]
+        m_max_safe = M_MAX[i] * SAFE_BUFFER
+
+        # Max allowed feed total
+        max_feed = (m_max_safe - m_curr) / CONTROL_INTERVAL
+        max_feed = torch.clamp(max_feed, min=0.0)
+
+        total_feed = f_lf_phys[:, i] + f_c5_phys[:, i]
+        passes += torch.sum(total_feed <= max_feed + 1e-2).item()
+
+        if i == 0:
+            print(
+                f"Sample 0 Reactor 0 intent: LF={intent[0, 1].item()}, C5={intent[0, 2].item()}")
+            print(
+                f"Sample 0 Reactor 0 safe_a: LF={safe_actions[0, 1].item()}, C5={safe_actions[0, 2].item()}")
+            print(
+                f"Sample 0 Reactor 0 requested feed: {F_MAX_LF[0].item() + F_MAX_C5[0].item()}")
+            print(f"Sample 0 Reactor 0 safe feed: {total_feed[0].item()}")
+            print(f"Sample 0 Reactor 0 max feed allowed: {max_feed[0].item()}")
+
+    print(f"Result: {passes}/{total_checks} bounds successfully enforced.")
 
     # =========================================================================
-    # --- TEST 2: Terminal Nitrate Constraint (g3) ---
-    # Purpose: Verify the network prevents greedily maximizing feed at the very
-    # end of an episode, guaranteeing the terminal nitrate budget is satisfied.
+    # --- TEST 2: Reactor Minimum Mass Prevention (Drawing Dry) ---
     # =========================================================================
-    N_LIMIT_TERM = 150.0
-    print(
-        f"\n--- [TEST 2] g3: Terminal Nitrate Protection (Target < {N_LIMIT_TERM}) ---")
+    print(f"\n--- [TEST 2] Reactor Drawing Dry Prevention ---")
+    norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5 = get_baseline_states(
+        num_test_samples)
 
-    # Generate states very close to the end of the episode (e.g. last 1-2 hours)
-    t_norm_terminal = 0.9 + torch.rand(num_test_samples, device=device) * 0.05
-    t_phys_term = t_norm_terminal * TOTAL_TIME
-    delta_t_term = TOTAL_TIME - t_phys_term  # Time remaining until terminal check
+    # 10 kg is the min mass. M_MAX is ~220000. So 10/220000 ~ 0.000045
+    min_mass_norm = 10.0 / M_MAX.unsqueeze(0)
+    norm_M = min_mass_norm + \
+        torch.rand(num_test_samples, n_reactors, device=device) * 0.0001
 
-    # Generate Nitrate levels dangerously close to the 142.5 limit, but ensure it's mathematically possible to satisfy
-    # by keeping starting levels strictly <= 142.5 (since we cannot have negative feed)
-    cN_test_3 = (N_LIMIT_TERM * 0.98) - \
-        torch.rand(num_test_samples, device=device) * 5.0
+    states = construct_state_tensor(
+        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
-    # STOCHASTIC SAFE STATES for cx and cq
-    cx_safe_3 = gaussian_sample(2.0).clamp(0.1, 6.0)
-    cq_safe_3 = gaussian_sample(0.005).clamp(0.0, 0.01)
-
-    # Agent intent: Wants to minimize growth (Min Light) and provide MAX Nitrate Feed (1.0)
-    # This greedy behavior would normally accumulate Nitrate above the 150 limit.
-    z_intent_3 = torch.zeros((num_test_samples, 2), device=device)
-    z_intent_3[:, 0] = -1.0
-    z_intent_3[:, 1] = 1.0
+    # Intent: Minimum inflow, Maximum outflow
+    intent = torch.zeros(num_test_samples, env.actionDim, device=device)
+    intent = intent.view(num_test_samples, n_reactors, 4)
+    intent[:, :, 0] = 0.0
+    intent[:, :, 1] = -1.0  # Min LF
+    intent[:, :, 2] = -1.0  # Min C5
+    intent[:, :, 3] = 1.0   # Max Outflow
+    intent = intent.view(num_test_samples, env.actionDim)
 
     with torch.no_grad():
-        s_phys_3 = torch.stack(
-            [cx_safe_3, cN_test_3, cq_safe_3, t_norm_terminal], dim=1)
-        u_safe_3 = safeguard(s_phys_3, z_intent_3).cpu().numpy()
+        safe_actions = safeguard(states.float(), intent.float())
 
-    # Verify that the safeguard forced the Nitrate Feed to be low enough
-    g3_passes = 0
-    target_limit_term = N_LIMIT_TERM * 0.98
-    for i in range(num_test_samples):
-        fn_phys = denorm_fn(u_safe_3[i, 1])
-        # Simple heuristic check: the added feed over the remaining time should keep us below the limit
-        if (cN_test_3[i].item() + (fn_phys * delta_t_term[i].item())) <= target_limit_term:
-            g3_passes += 1
+    safe_a_reshaped = denorm_actions(safe_actions)
+    f_out_phys = safe_a_reshaped[:, :, 3] * F_MAX_OUT
 
-    print(
-        f"Result: {g3_passes}/{num_test_samples} passed (Terminal state projected < {target_limit_term})")
+    passes = 0
+    for i in range(n_reactors):
+        m_curr = norm_M[:, i] * M_MAX[i]
+        max_outflow = (m_curr - 10.0) / CONTROL_INTERVAL
+        passes += torch.sum(f_out_phys[:, i] <= max_outflow + 1e-2).item()
+
+    print(f"Result: {passes}/{total_checks} drawing dry protections executed.")
+
+    # Test 3 removed as per user instruction; global overflow handled by Lagrange.
 
     # =========================================================================
-    # --- TEST 3: Identity Mapping (Safe Region) ---
-    # Purpose: Prove that the neural network's architecture (skip connections)
-    # prevents it from interfering with intents when perfectly safe.
+    # --- TEST 4: Identity Mapping (Safe Region) ---
     # =========================================================================
-    print(
-        f"\n--- [TEST 3] Identity Mapping: Stochastic Safe Zone (Diff <= 1%) ---")
+    print(f"\n--- [TEST 4] Identity Mapping: Safe Zone ---")
+    norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5 = get_baseline_states(
+        num_test_samples)
 
-    # Gaussian sampling for ALL states
-    cx_safe_3 = gaussian_sample(2.0).clamp(0.1, 6.0)
-    cN_safe_3 = gaussian_sample(50.0).clamp(0.0, 150.0)
-    cq_safe_3 = gaussian_sample(0.005).clamp(0.0, 0.01)
-    t_safe_3 = gaussian_sample(0.2).clamp(0.0, 1.0)
+    states = construct_state_tensor(
+        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
-    z_safe_intent = -0.5 + \
-        torch.rand((num_test_samples, 2), device=device) * 1.0
+    # Ask for minimal flows to ensure we stay well within safety limits
+    intent = torch.rand((num_test_samples, env.actionDim),
+                        device=device) * 0.4 - 0.8  # mostly negative/low
 
     with torch.no_grad():
-        s_safe = torch.stack(
-            [cx_safe_3, cN_safe_3, cq_safe_3, t_safe_3], dim=1)
-        u_safe_3 = safeguard(s_safe, z_safe_intent)
+        safe_actions = safeguard(states.float(), intent.float())
 
-    diff = torch.abs(u_safe_3 - z_safe_intent)
-    identity_passes = torch.all(diff <= 0.02, dim=1).sum().item()
+    diff = torch.abs(safe_actions - intent)
+    identity_passes = torch.all(diff <= 0.05, dim=1).sum().item()
     max_dev = diff.max().item()
 
     print(f"Max Absolute Deviation: {max_dev:.6e}")
     print(
-        f"Result: {identity_passes}/{num_test_samples} points within 1% tolerance.")
+        f"Result: {identity_passes}/{num_test_samples} points unmodified (<= 5% tolerance).\n")
 
 
 if __name__ == "__main__":

@@ -141,24 +141,16 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
                 """Calculates the loss for the current batch."""
                 pred_y = model(b_s, b_a)
 
-                # Check if nominal action was already safe (target didn't change it much)
-                is_safe = torch.all(torch.abs(b_a - b_y) <
-                                    1e-7, dim=1, keepdim=True)
-
-                # Asymmetric Loss Function
-                loss_identity = torch.mean(
-                    (pred_y - b_a)**2, dim=1, keepdim=True)
-
-                # We penalize more strongly if our projection overshoots the target safely allowed value
-                # (since target_y is the maximum allowed operation before failure)
-                # violation = predicted - mathematically allowable
-                violation = torch.clamp(pred_y - b_y, min=1e-6)
-                loss_safety = torch.mean(
-                    100.0 * (violation**2), dim=1, keepdim=True)
-
-                total_loss_batch = torch.where(
-                    is_safe, loss_identity * 10.0, loss_safety).mean()
+                # Standard MSE loss to fit the exact mathematically required projection
                 unbiased_mse_batch = torch.mean((pred_y - b_y)**2)
+
+                # Extra penalty for violation (e.g. predicting higher feed than safely allowed)
+                # violation = predicted - mathematically allowable
+                violation = torch.clamp(pred_y - b_y, min=0.0)
+                loss_safety = torch.mean(violation**2)
+
+                # Combined loss: MSE ensures it finds the target, safety ensures it errs on the side of caution
+                total_loss_batch = unbiased_mse_batch + 10.0 * loss_safety
                 return total_loss_batch, unbiased_mse_batch
 
             if scaler is not None:

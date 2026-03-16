@@ -322,8 +322,7 @@ class FermentationEnv:
             if stage == 0:   # Feed C5
                 a_reshaped[i, 1] = 0.0 # No LF
                 a_reshaped[i, 3] = 0.0 # No Outflow
-            elif stage == 1: # Feed LF
-                a_reshaped[i, 2] = 0.0 # No C5
+            elif stage == 1: # Feed LF and C5
                 a_reshaped[i, 3] = 0.0 # No Outflow
             elif stage == 2: # Reaction Stage (0 flow)
                 a_reshaped[i, 1] = 0.0
@@ -360,6 +359,9 @@ class FermentationEnv:
                 if self.current_stage[i] == 4:
                     self.current_stage[i] = 0
                     self._reset_single_reactor(i) # Credits reset to Stage 0 inside here
+                elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
+                    # SE-RL: Block Harvest -> Cleanup until reactor is emptied below 100 kg
+                    self.stage_credits[i] = 0.0  # Hold at 0; stage won't advance
                 else:
                     self.current_stage[i] += 1
                     self.stage_credits[i] = self.base_credits[self.current_stage[i]]

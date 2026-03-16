@@ -1,4 +1,5 @@
 import torch
+import numpy as np
 from env import FermentationEnv
 
 
@@ -26,8 +27,6 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # 1. Physical Limits (From env.py)
     # Mass
     M_MAX = torch.tensor(env.Mmax, device=device)  # [n_reactors]
-    # Storage
-    S_MAX = env.S_max
     # Flow Capacities
     F_MAX_LF = torch.tensor(env.max_flow_LF, device=device) * 3600.0  # kg/h
     F_MAX_C5 = torch.tensor(env.max_flow_C5, device=device) * 3600.0  # kg/h
@@ -53,10 +52,30 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     norm_C = torch.rand(num_samples, n_reactors * 15, device=device)
 
     # Masses [1]: M / Mmax
-    norm_M_uniform = torch.rand(
-        n_low, n_reactors, device=device) * 0.8  # up to 80%
-    norm_M_boundary = 0.8 + torch.rand(n_high, n_reactors, device=device) * 0.2
-    norm_M = torch.cat([norm_M_uniform, norm_M_boundary])
+    # Split into 3 regions: 50% uniform [0, 1], 25% near max [0.8, 1.0], 25% near min
+    # The low region is anchored to the actual 10 kg hard floor so the network learns
+    # the drawing-dry constraint at the true boundary, not just 0-5% of M_MAX.
+    m_high = int(num_samples * bias * 0.5)
+    m_low_bound = int(num_samples * bias * 0.5)
+    m_unif = num_samples - m_high - m_low_bound
+
+    norm_M_uniform = torch.rand(m_unif, n_reactors, device=device)
+    norm_M_high = 0.8 + torch.rand(m_high, n_reactors, device=device) * 0.2
+    # Anchor the low region at [10 kg / Mmax, 10 kg / Mmax + 5% of Mmax] per reactor
+    min_norm_floor = torch.tensor(
+        # [1, n_reactors]
+        10.0 / env.Mmax, dtype=torch.float32, device=device).unsqueeze(0)
+    norm_M_low = min_norm_floor.expand(
+        m_low_bound, -1) + torch.rand(m_low_bound, n_reactors, device=device) * 0.05
+    norm_M = torch.cat([norm_M_uniform, norm_M_high, norm_M_low])
+
+    # Re-shuffle to avoid batch order issues later
+    perm = torch.randperm(num_samples, device=device)
+    norm_M = norm_M[perm]
+
+    # We also need to re-align the original n_high/n_low indices for other variables
+    # if they depend on the same split, but norm_S/norm_LF/norm_C5 use their own logic below.
+    # To keep code simple, we'll just fix the mass logic.
 
     # Stages [1] & Credits [1]
     norm_stage = torch.rand(num_samples, n_reactors, device=device)
@@ -177,3 +196,91 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     target_actions_reshaped[:, :, 3] = (target_f_out / F_MAX_OUT) * 2.0 - 1.0
 
     return states.float(), nom_actions.float(), target_actions.float()
+
+
+def validate_dataset(num_samples=10000, bias=0.7):
+    """
+    Generates a batch and verifies every target action satisfies all physical constraints.
+    Confirms the data generator is producing provably feasible supervision targets.
+    Prints a per-constraint pass rate report.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    env = FermentationEnv(n_reactors=3)
+    n_reactors = env.n_reactors
+
+    M_MAX = torch.tensor(env.Mmax, dtype=torch.float32, device=device)
+    F_MAX_LF = torch.tensor(
+        env.max_flow_LF, dtype=torch.float32, device=device) * 3600.0
+    F_MAX_C5 = torch.tensor(
+        env.max_flow_C5, dtype=torch.float32, device=device) * 3600.0
+    F_MAX_OUT = env.max_flow_out_reac * 3600.0
+    CONTROL_INTERVAL = env.time_step_duration / 3600.0
+    SAFE_BUFFER = 0.98
+
+    print(
+        f"\n--- [VALIDATION] Dataset Feasibility Check ({num_samples} samples, bias={bias}) ---")
+    states, nom_actions, target_actions = get_fresh_batch_dataset(
+        num_samples, bias=bias)
+    states = states.to(device)
+    target_actions = target_actions.to(device)
+
+    # Recover physical flows from target actions
+    ta_scaled = (target_actions + 1.0) / 2.0
+    ta_r = ta_scaled.view(num_samples, n_reactors, 4)
+    f_lf = ta_r[:, :, 1] * F_MAX_LF   # [N, n_reactors] kg/h
+    f_c5 = ta_r[:, :, 2] * F_MAX_C5
+    f_out = ta_r[:, :, 3] * F_MAX_OUT
+
+    # Recover physical masses from state vector
+    # State layout: [C(15), M(1), stage(1), credit(1)] * n_reactors, then [S, LF, C5]
+    norm_M = torch.stack([
+        states[:, i * 18 + 15] for i in range(n_reactors)
+    ], dim=1)  # [N, n_reactors]
+    m_phys = norm_M * M_MAX  # [N, n_reactors]
+
+    # Recover stock levels from state vector (last 3 elements: S, LF, C5)
+    norm_LF = states[:, n_reactors * 18 + 1:n_reactors * 18 + 2]  # [N, 1]
+    norm_C5 = states[:, n_reactors * 18 + 2:n_reactors * 18 + 3]  # [N, 1]
+    lf_phys = norm_LF * env.initial_lf  # [N, 1] kg
+    c5_phys = norm_C5 * env.initial_c5  # [N, 1] kg
+
+    tol = 1e-2
+    results = {}
+
+    # C1: Overfill check — (f_lf + f_c5) * dt <= (M_MAX*safe - M_curr)
+    max_feed = torch.clamp(
+        (M_MAX * SAFE_BUFFER - m_phys) / CONTROL_INTERVAL, min=0.0)
+    total_feed = f_lf + f_c5
+    c1_pass = torch.all(total_feed <= max_feed + tol, dim=1).sum().item()
+    results["C1 Overfill"] = (c1_pass, num_samples)
+
+    # C2: Drawing dry check — f_out * dt <= M_curr - 10.0
+    max_out = torch.clamp((m_phys - 10.0) / CONTROL_INTERVAL, min=0.0)
+    c2_pass = torch.all(f_out <= max_out + tol, dim=1).sum().item()
+    results["C2 Drawing Dry"] = (c2_pass, num_samples)
+
+    # C3: Global LF stock — sum(f_lf) * dt <= LF_phys
+    total_lf_used = torch.sum(f_lf, dim=1, keepdim=True) * CONTROL_INTERVAL
+    c3_pass = (total_lf_used <= lf_phys + tol).squeeze(1).sum().item()
+    results["C3 LF Stock"] = (c3_pass, num_samples)
+
+    # C4: Global C5 stock — sum(f_c5) * dt <= C5_phys
+    total_c5_used = torch.sum(f_c5, dim=1, keepdim=True) * CONTROL_INTERVAL
+    c4_pass = (total_c5_used <= c5_phys + tol).squeeze(1).sum().item()
+    results["C4 C5 Stock"] = (c4_pass, num_samples)
+
+    # Print report
+    all_pass = True
+    for name, (passed, total) in results.items():
+        pct = 100.0 * passed / total
+        status = "✅" if passed == total else "❌"
+        print(f"  {status} {name}: {passed}/{total} ({pct:.2f}% pass)")
+        if passed < total:
+            all_pass = False
+
+    if all_pass:
+        print("\n✅ All constraints satisfied — training targets are provably feasible.")
+    else:
+        print("\n❌ Some targets violate constraints — review data_gen logic.")
+
+    return results

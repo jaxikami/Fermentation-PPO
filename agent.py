@@ -15,35 +15,36 @@ class ActionProjectionNetwork(nn.Module):
     A Neural Network that projects unsafe actions back into the safe operational region
     for the multi-reactor FermentationEnv.
     """
-    def __init__(self, state_dim, action_dim, latent_dim=128):
+
+    def __init__(self, state_dim, action_dim, latent_dim=256):
         super(ActionProjectionNetwork, self).__init__()
-        
+
         self.input_layer = nn.Linear(state_dim + action_dim, latent_dim)
-        
+
         self.res_block1 = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim),
-            nn.ELU(), 
+            nn.ELU(),
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim)
         )
-        
+
         self.final_layer = nn.Linear(latent_dim, action_dim)
-        
+
         nn.init.uniform_(self.final_layer.weight, -1e-2, 1e-2)
         nn.init.constant_(self.final_layer.bias, 0)
         self.elu = nn.ELU()
-        
+
     def forward(self, state_norm, nom_act_norm):
         x_in = torch.cat([state_norm, nom_act_norm], dim=1)
         x_proj = self.elu(self.input_layer(x_in))
-        
+
         x_res = self.res_block1(x_proj)
         x_combined = self.elu(x_res + x_proj)
-        
-        delta = self.final_layer(x_combined) 
+
+        delta = self.final_layer(x_combined)
         u_nn = nom_act_norm - delta
-        
+
         return torch.clamp(u_nn, min=-1.0, max=1.0)
 
 
@@ -159,7 +160,8 @@ class PPO_Agent:
             self.feasibility_net.eval()
             print("Successfully loaded Action Projection Network.")
         else:
-            print("WARNING: action_projection_network.pth not found. Actions will be unmapped.")
+            print(
+                "WARNING: action_projection_network.pth not found. Actions will be unmapped.")
 
         self.valueLoss = nn.SmoothL1Loss()
         self.return_rms = RunningMeanStd(shape=())
@@ -170,7 +172,7 @@ class PPO_Agent:
             state_t = torch.FloatTensor(state).to(device)
             # A. Agent picks 'unsafe intent' (previously latent z)
             unsafe_action, log_prob = self.policy_old.act(state_t)
-            
+
             # Squashing to match safety filter [-1, 1] requirement
             unsafe_action_squashed = torch.tanh(unsafe_action)
 
@@ -246,7 +248,7 @@ class PPO_Agent:
                 0.5 * self.valueLoss(torch.squeeze(state_values), scaled_rewards) - \
                 self.entropy_coeff * dist_entropy + \
                 0.5 * mapping_penalty + \
-                0.5 * serl_penalty  # <--- SE-RL penalties passed logically
+                0.05 * serl_penalty  # SE-RL awareness: small coeff keeps reward signal dominant
 
             self.optimizer.zero_grad()
             loss.mean().backward()

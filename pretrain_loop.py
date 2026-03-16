@@ -106,9 +106,10 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
 
     best_moving_avg = float('inf')
     plateau_counter = 0
-    patience = 1000
+    patience = 5000
     window_size = 200
     improvement_threshold = 0.001
+    min_training = 15000
 
     pbar = tqdm(range(epochs), desc="Training Safeguard Manifold")
     # Using Automatic Mixed Precision (AMP) to speed up large batch training
@@ -121,7 +122,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
         if epoch % refresh_interval == 0:
             buffer_success_count = 0
             b_s_raw, b_a_norm, b_y_target = get_fresh_batch_dataset(
-                buffer_size, bias=0.5)
+                buffer_size, bias=0.7)
 
         model.train()
         epoch_raw_loss = 0
@@ -181,7 +182,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
             else:
                 plateau_counter += 1
 
-        if epoch >= 10000 and avg_unbiased < early_stop_threshold:
+        if epoch >= min_training and avg_unbiased < early_stop_threshold:
             buffer_success_count += 1
         else:
             buffer_success_count = 0
@@ -197,7 +198,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
                 f"\n[Success] Safety Manifold Converged (MSE threshold) at epoch {epoch}")
             break
 
-        if epoch >= 10000 and plateau_counter >= patience:
+        if epoch >= min_training and plateau_counter >= patience:
             print(
                 f"\n[Plateau] No 0.1% improvement for {patience} epochs. Terminating.")
             break

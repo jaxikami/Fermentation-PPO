@@ -5,7 +5,7 @@ from utils import (
     plot_training_results
 )
 from agent import PPO_Agent, PPOMemory, device
-from env import FermentationEnv
+from env import FermentationEnv, get_main_reactor_config
 from collections import deque
 import tqdm
 import numpy as np
@@ -88,15 +88,13 @@ def run_evaluation(env, agent):
 def train():
     print(f"--- Training AM-PPO (Device: {device}) ---")
 
-    Mmax = np.array([220000.0, 220000.0, 220000.0])
-    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
-    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    cfg = get_main_reactor_config()
 
     env = FermentationEnv(
         n_reactors=n_reactors,
-        Mmax=Mmax,
-        max_flow_LF=max_flow_LF,
-        max_flow_C5=max_flow_C5
+        Mmax=cfg['Mmax'],
+        max_flow_LF=cfg['max_flow_LF'],
+        max_flow_C5=cfg['max_flow_C5']
     )
 
     # Hyperparameters

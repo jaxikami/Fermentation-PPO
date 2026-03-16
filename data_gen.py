@@ -1,6 +1,6 @@
 import torch
 import numpy as np
-from env import FermentationEnv
+from env import FermentationEnv, get_main_reactor_config
 
 
 def get_fresh_batch_dataset(num_samples, bias=0.5):
@@ -19,13 +19,11 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Intialize a reference environment for dimensions and standard constraints
-    # Must match main.py heterogeneous reactor configuration
-    Mmax = np.array([220000.0, 220000.0, 220000.0])
-    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
-    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    # using the centralized heterogeneous configuration from env.py.
+    cfg = get_main_reactor_config()
     env = FermentationEnv(
-        n_reactors=3, Mmax=Mmax,
-        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+        n_reactors=3, Mmax=cfg['Mmax'],
+        max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
     )
     n_reactors = env.n_reactors
 
@@ -213,12 +211,10 @@ def validate_dataset(num_samples=10000, bias=0.7):
     Prints a per-constraint pass rate report.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    Mmax = np.array([220000.0, 220000.0, 220000.0])
-    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
-    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    cfg = get_main_reactor_config()
     env = FermentationEnv(
-        n_reactors=3, Mmax=Mmax,
-        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+        n_reactors=3, Mmax=cfg['Mmax'],
+        max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
     )
     n_reactors = env.n_reactors
 

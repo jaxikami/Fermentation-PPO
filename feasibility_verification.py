@@ -2,7 +2,7 @@ import torch
 import numpy as np
 import os
 from pretrain_loop import ActionProjectionNetwork
-from env import FermentationEnv
+from env import FermentationEnv, get_main_reactor_config
 from data_gen import validate_dataset
 
 
@@ -10,12 +10,10 @@ def run_synchronized_stress_test(num_test_samples=5000):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Load Safeguard — must match main.py heterogeneous reactor config
-    Mmax = np.array([220000.0, 220000.0, 220000.0])
-    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
-    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    cfg = get_main_reactor_config()
     env = FermentationEnv(
-        n_reactors=3, Mmax=Mmax,
-        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+        n_reactors=3, Mmax=cfg['Mmax'],
+        max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
     )
     safeguard = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)

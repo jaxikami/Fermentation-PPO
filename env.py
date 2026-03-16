@@ -4,6 +4,17 @@ from tqdm import tqdm
 # --- KINETIC ENGINE (UNCHANGED) ---
 
 
+def get_main_reactor_config():
+    """Single source of truth for the 3-reactor heterogeneous setup."""
+    return {
+        'Mmax': np.array([220000.0, 220000.0, 220000.0], dtype=np.float64),
+        'max_flow_LF': np.array(
+            [(2487/3600), (2487/3600) * 4, (2487/3600) / 2], dtype=np.float64),
+        'max_flow_C5': np.array(
+            [(628/3600), (628/3600) * 4, (628/3600) / 2], dtype=np.float64),
+    }
+
+
 @njit
 def calculate_rates_numba(C, params):
     # (Same indices as before)

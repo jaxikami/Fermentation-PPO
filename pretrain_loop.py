@@ -94,9 +94,27 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
     optimizer = optim.Adam(model.parameters(), lr=1e-3)
 
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=0.5, patience=500, min_lr=1e-5
+    # Total optimizer steps across the full run (epochs × steps per epoch)
+    steps_per_epoch = buffer_size // batch_size
+    total_steps = epochs * steps_per_epoch
+
+    # OneCycleLR: best built-in for supervised regression with a known epoch budget.
+    # ReduceLROnPlateau was previously used but effectively never triggered — the
+    # dataset refresh every 100 epochs causes periodic loss spikes that continually
+    # reset its patience counter, leaving LR stuck at the initial value.
+    # OneCycleLR is loss-agnostic (immune to refresh spikes) and provides:
+    #   - 10% warmup: LR rises from max_lr/div_factor (1e-4) → max_lr (1e-3)
+    #   - Cosine anneal: smooth descent to max_lr/final_div_factor (1e-6)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=1e-3,
+        total_steps=total_steps,
+        pct_start=0.1,          # 10% of steps used for warmup
+        anneal_strategy='cos',  # cosine annealing (default)
+        div_factor=10.0,        # initial LR = max_lr / 10 = 1e-4
+        final_div_factor=1000.0 # final LR = max_lr / 1000 = 1e-6
     )
+
 
     raw_history = []
     unbiased_history = []
@@ -165,13 +183,15 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
                 total_loss.backward()
                 optimizer.step()
 
+            # OneCycleLR steps once per optimizer step (not per epoch)
+            scheduler.step()
+
             epoch_raw_loss += total_loss.item()
             epoch_unbiased_loss += unbiased_mse.item()
 
         avg_unbiased = epoch_unbiased_loss / (buffer_size / batch_size)
         raw_history.append(epoch_raw_loss / (buffer_size / batch_size))
         unbiased_history.append(avg_unbiased)
-        scheduler.step(raw_history[-1])
 
         if len(raw_history) >= window_size and epoch >= 7000:
             current_moving_avg = np.mean(raw_history[-window_size:])

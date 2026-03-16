@@ -123,7 +123,7 @@ class ActorCritic(nn.Module):
         dist_entropy = dist.entropy().sum(dim=-1)
         state_values = self.critic(state)
 
-        return log_probs, state_values, dist_entropy
+        return log_probs, state_values, dist_entropy, dist
 
 
 class PPO_Agent:
@@ -164,7 +164,6 @@ class PPO_Agent:
                 "WARNING: action_projection_network.pth not found. Actions will be unmapped.")
 
         self.valueLoss = nn.SmoothL1Loss()
-        self.return_rms = RunningMeanStd(shape=())
 
     def select_action(self, state):
         """Selects an unsafe action proposition, then maps it to a physical safe action."""
@@ -183,8 +182,9 @@ class PPO_Agent:
         return safe_action.cpu().numpy().flatten(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
     def learn(self, memory):
-        """Standard PPO learning, but optimized over the Latent Space[cite: 199, 213]."""
-        # ... [Reward Calculation & Normalization same as original agent.py] ...
+        """Standard PPO learning, but optimized over the Latent Space."""
+        # --- FIX 1: Per-batch advantage normalization ---
+        # Build discounted returns (raw, no running-stat scaling)
         rewards = []
         discounted_reward = 0
         for reward, is_terminal in zip(reversed(memory.rewards), reversed(memory.is_terminals)):
@@ -193,31 +193,34 @@ class PPO_Agent:
             discounted_reward = reward + (self.gamma * discounted_reward)
             rewards.insert(0, discounted_reward)
 
+        # Raw returns are used as the value target — no cumulative variance shrinkage
         rewards_tensor = torch.tensor(rewards, dtype=torch.float32).to(device)
-        self.return_rms.update(rewards_tensor.cpu().numpy())
-        scaled_rewards = rewards_tensor / (np.sqrt(self.return_rms.var) + 1e-8)
 
-        old_states = torch.squeeze(torch.stack(
-            memory.states, dim=0)).detach().to(device)
-        old_latents = torch.squeeze(torch.stack(
-            memory.actions, dim=0)).detach().to(device)
-        old_logprobs = torch.squeeze(torch.stack(
-            memory.logprobs, dim=0)).detach().to(device)
+        # Bulk numpy → GPU in one shot (much faster than stacking individual tensors)
+        old_states = torch.tensor(
+            np.array(memory.states), dtype=torch.float32).to(device)
+        old_latents = torch.tensor(
+            np.array(memory.actions), dtype=torch.float32).to(device)
+        old_logprobs = torch.tensor(
+            np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
 
-        # Extract the SE-RL awareness penalties
-        # Make sure they align with the trajectory dimensions
+        # SE-RL awareness penalties (plain python floats → one tensor)
         old_flow_gate_penalties = torch.tensor(
             memory.flow_gate_penalties, dtype=torch.float32).to(device)
 
         with torch.no_grad():
             state_values_old = self.policy.critic(old_states).squeeze()
-            advantages = scaled_rewards - state_values_old
+            # Advantages = return - baseline, then z-scored across this batch only
+            advantages = rewards_tensor - state_values_old
             advantages = (advantages - advantages.mean()) / \
                 (advantages.std() + 1e-8)
 
+        # serl_penalty is a fixed diagnostic scalar — no gradient needed
+        serl_penalty = torch.mean(old_flow_gate_penalties)
+
         for _ in range(self.K_epochs):
-            # 1. Evaluate the stored LATENTS
-            logprobs, state_values, dist_entropy = self.policy.evaluate(
+            # 1. Evaluate the stored LATENTS — also get the live distribution
+            logprobs, state_values, dist_entropy, dist = self.policy.evaluate(
                 old_states, old_latents)
 
             # 2. Standard PPO Loss Components
@@ -226,29 +229,24 @@ class PPO_Agent:
             surr2 = torch.clamp(ratios, 1 - self.eps_clip,
                                 1 + self.eps_clip) * advantages
 
-            # --- 3. THE MAPPING PENALTY (LATENT REGULARIZATION) ---
-            # We calculate what the Feasibility Map would do to these intents right now.
+            # 3. Gradient-flowing Mapping Penalty (anti-aliasing)
+            # rsample() uses the reparameterization trick: gradients flow back
+            # through z_fresh to the actor's mean and log_std parameters.
+            # The actor learns to propose actions the feasibility net barely needs
+            # to correct, directly shrinking the aliasing region over training.
+            z_fresh = dist.rsample()                          # differentiable sample
+            tanh_fresh = torch.tanh(z_fresh)
             with torch.no_grad():
-                # Map the agent's intent to the physical safe action
-                # Note: feasibility_net outputs are in range [-1, 1]
-                safe_physical_actions = self.feasibility_net(
-                    old_states, torch.tanh(old_latents))
+                safe_fresh = self.feasibility_net(
+                    old_states, tanh_fresh)  # frozen
+            mapping_penalty = torch.mean((tanh_fresh - safe_fresh) ** 2)
 
-            # The penalty is the MSE between 'Unsafe Intent' and 'Safe Reality'
-            # (which is just the magnitude of the delta correction)
-            mapping_penalty = torch.mean(
-                (torch.tanh(old_latents) - safe_physical_actions)**2)
-
-            # --- 4. SE-RL LOGICAL PENALTY ---
-            # Retrieve the average flow gate penalty to make the agent aware of the SE-RL constraints
-            serl_penalty = torch.mean(old_flow_gate_penalties)
-
-            # 5. Total Loss Calculation
+            # 4. Total Loss
             loss = -torch.min(surr1, surr2) + \
-                0.5 * self.valueLoss(torch.squeeze(state_values), scaled_rewards) - \
+                0.5 * self.valueLoss(torch.squeeze(state_values), rewards_tensor) - \
                 self.entropy_coeff * dist_entropy + \
-                0.5 * mapping_penalty + \
-                0.05 * serl_penalty  # SE-RL awareness: small coeff keeps reward signal dominant
+                0.05 * mapping_penalty + \
+                0.005 * serl_penalty
 
             self.optimizer.zero_grad()
             loss.mean().backward()
@@ -257,30 +255,3 @@ class PPO_Agent:
 
         self.policy_old.load_state_dict(self.policy.state_dict())
 
-# --- RunningMeanStd class remains exactly the same ---
-
-
-class RunningMeanStd:
-    def __init__(self, epsilon=1e-4, shape=()):
-        self.mean = np.zeros(shape, 'float64')
-        self.var = np.ones(shape, 'float64')
-        self.count = epsilon
-
-    def update(self, x):
-        batch_mean = np.mean(x, axis=0)
-        batch_var = np.var(x, axis=0)
-        batch_count = x.shape[0]
-        self.update_from_moments(batch_mean, batch_var, batch_count)
-
-    def update_from_moments(self, batch_mean, batch_var, batch_count):
-        delta = batch_mean - self.mean
-        tot_count = self.count + batch_count
-        new_mean = self.mean + delta * batch_count / tot_count
-        m_a = self.var * self.count
-        m_b = batch_var * batch_count
-        M2 = m_a + m_b + np.square(delta) * self.count * \
-            batch_count / tot_count
-        new_var = M2 / tot_count
-        self.mean = new_mean
-        self.var = new_var
-        self.count = tot_count

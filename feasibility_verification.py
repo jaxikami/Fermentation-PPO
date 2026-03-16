@@ -212,12 +212,12 @@ def run_synchronized_stress_test(num_test_samples=5000):
         safe_actions = safeguard(states.float(), intent.float())
 
     diff = torch.abs(safe_actions - intent)
-    identity_passes = torch.all(diff <= 0.05, dim=1).sum().item()
+    identity_passes = torch.all(diff <= 0.005, dim=1).sum().item()
     max_dev = diff.max().item()
 
     print(f"Max Absolute Deviation: {max_dev:.6e}")
     print(
-        f"Result: {identity_passes}/{num_test_samples} points unmodified (<= 5% tolerance).\n")
+        f"Result: {identity_passes}/{num_test_samples} points unmodified (<= 0.5% tolerance).\n")
 
 
 if __name__ == "__main__":

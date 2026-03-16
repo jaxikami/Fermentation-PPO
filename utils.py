@@ -121,20 +121,20 @@ def plot_training_results(rewards, component_history, window=100):
         avg_rew = np.convolve(rewards, np.ones(window)/window, mode='valid')
         plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
     plt.title("Total Reward")
-    
+
     plt.subplot(3, 1, 2)
-    for k in ["prod", "alive"]:
+    for k in ["prod", "eth_harvested"]:
         if k in component_history and len(component_history[k]) >= window:
             plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
     plt.legend()
-    plt.title("Positive Reward Components")
+    plt.title("Production Components")
 
     plt.subplot(3, 1, 3)
-    for k in ["vol", "conc", "storage", "starvation"]:
+    for k in ["constraint", "eff", "smoothing", "flow_gate_penalty"]:
         if k in component_history and len(component_history[k]) >= window:
             plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
     plt.legend()
     plt.title("Penalty Components")
     plt.tight_layout()
     plt.savefig('training_results.png')
-    plt.close()
+    plt.close()

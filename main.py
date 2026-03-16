@@ -102,14 +102,14 @@ def train():
     # Hyperparameters
     update_timestep = env.max_steps * 10
     K_epochs = 10
-    eps_clip = 0.1
+    eps_clip = 0.2  # Relaxed from 0.1 — allows larger policy updates to escape local optima
     gamma = 0.99
     lr_actor_init = 3e-5
     lr_actor_min = 1e-7
     lr_critic_init = 8e-5
-    lr_critic_min = 3e-7
     initial_entropy = 0.02
     min_entropy = 1e-5
+    LR_T_0 = 10000  # Restart cycle length in episodes (also used for entropy schedule)
 
     # Early Leaving / Plateau Logic
     patience = 100
@@ -131,50 +131,66 @@ def train():
     )
     memory = PPOMemory()
 
+    # Cosine Annealing with Warm Restarts scheduler
+    # Restarts every T_0 episodes, resetting LR to initial — each restart gives the
+    # policy a fresh gradient impulse to escape any plateau it settled into.
+    # eta_min applies to all param groups; critic starts higher (8e-5) and scales
+    # proportionally to the same floor.
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        agent.optimizer,
+        T_0=LR_T_0,
+        T_mult=1,
+        eta_min=1e-7
+    )
+
     all_rewards = []
     rewards_window = deque(maxlen=100)
 
     # TRACKING ALL REWARDS AND PENALTIES
-    track_keys = ["prod", "starvation", "eth_harvested", "is_feasible"]
+    track_keys = ["prod", "constraint", "smoothing", "eff", "flow_gate_penalty", "eth_harvested", "is_feasible"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
 
     log_files = initialize_csv(LOG_FILE, env.n_reactors, env.species_names)
     pbar = tqdm.trange(1, TRAIN_EPISODES + 1)
-
     for episode in pbar:
-        # Learning rate and Entropy decay
-        frac = 1.0 - (episode - 1.0) / TRAIN_EPISODES
-        curr_lr_a = max(lr_actor_min, lr_actor_init * frac)
-        curr_lr_c = max(lr_critic_min, lr_critic_init * frac)
+        # CosineAnnealingWarmRestarts: step with current 0-indexed episode
+        # The scheduler manages all optimizer param groups automatically.
+        scheduler.step(episode - 1)
 
-        for i in range(len(agent.optimizer.param_groups) - 1):
-            agent.optimizer.param_groups[i]['lr'] = curr_lr_a
-        agent.optimizer.param_groups[-1]['lr'] = curr_lr_c
-        agent.entropy_coeff = max(min_entropy, initial_entropy * frac)
+        # Entropy follows the same cosine cycle as LR
+        # Derive cos_frac from actor LR position relative to its range
+        curr_lr_a = agent.optimizer.param_groups[0]['lr']
+        cos_frac = (curr_lr_a - lr_actor_min) / (lr_actor_init - lr_actor_min + 1e-12)
+        agent.entropy_coeff = min_entropy + (initial_entropy - min_entropy) * cos_frac
 
         state = env.reset()
         ep_reward = 0
         ep_components = {k: 0.0 for k in track_keys}
+        ep_hard_violation = False
         done = False
 
         while not done:
             # 1. ACTION MAPPING: Agent returns (physical_action, latent_z, log_prob)
             action, latent_z, log_prob = agent.select_action(state)
 
-            # 2. STORE EXPERIENCE: Store the latent 'z' in memory
-            memory.states.append(torch.FloatTensor(state).to(device))
-            memory.actions.append(torch.FloatTensor(latent_z).to(device))
-            memory.logprobs.append(torch.tensor(log_prob).to(device))
+            # 2. STORE EXPERIENCE: Store as numpy — bulk GPU transfer happens in learn()
+            memory.states.append(state)                    # np.ndarray, stays on CPU
+            memory.actions.append(latent_z)               # np.ndarray, stays on CPU
+            memory.logprobs.append(np.atleast_1d(log_prob))  # np.ndarray, stays on CPU
 
             # 3. ENVIRONMENT STEP: Use the mapped physical action
             state, reward, done, info = env.step(action)
 
-            # Accumulate components (Production, Starvation, etc.)
+            # Accumulate components (all penalties + production)
             for k in track_keys:
                 if k in info:
                     ep_components[k] += info[k]
+
+            # Track hard constraint violations (not corrected by SE-RL)
+            if info.get("hard_violation", False):
+                ep_hard_violation = True
 
             memory.rewards.append(reward)
             memory.is_terminals.append(done)
@@ -203,13 +219,16 @@ def train():
             full_comp_history[k].append(val)
             comp_window[k].append(val)
 
-        # UPDATED PROGRESS BAR: 'Safe' now shows % of completed episodes
-        pbar.set_description(
-            f"Rwd:{np.mean(rewards_window):.1f}|"
-            f"Eth:{np.mean(comp_window['prod']):.2f}|"
-            f"Safe:{np.mean(comp_window['is_feasible']):.1%}|"
-            f"Strv:{np.mean(comp_window['starvation']):.1f}"
-        )
+        # PROGRESS BAR: Per-episode totals for all penalties + hard violation flag
+        pbar.set_postfix({
+            'Rwd':  f'{ep_reward:.1f}',
+            'Prod': f'{ep_components["prod"]:.2f}',
+            'Cons': f'{ep_components["constraint"]:.3f}',
+            'Eff':  f'{ep_components["eff"]:.2f}',
+            'Smth': f'{ep_components["smoothing"]:.3f}',
+            'SERL': f'{ep_components["flow_gate_penalty"]:.3f}',
+            'HardViol': '❌' if ep_hard_violation else '✅',
+        })
 
         # Early Stopping check every 500 episodes
         if episode % 500 == 0:

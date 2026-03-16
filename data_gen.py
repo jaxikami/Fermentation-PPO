@@ -19,7 +19,14 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Intialize a reference environment for dimensions and standard constraints
-    env = FermentationEnv(n_reactors=3)
+    # Must match main.py heterogeneous reactor configuration
+    Mmax = np.array([220000.0, 220000.0, 220000.0])
+    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
+    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    env = FermentationEnv(
+        n_reactors=3, Mmax=Mmax,
+        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+    )
     n_reactors = env.n_reactors
 
     actionDim = env.actionDim
@@ -38,6 +45,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # Time constants
     CONTROL_INTERVAL = env.time_step_duration / 3600.0  # usually 1.0 hour
     SAFE_BUFFER = 0.98
+    DRY_FLOOR = 10.0 * 1.05
 
     n_high = int(num_samples * bias)
     n_low = num_samples - n_high
@@ -53,7 +61,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     # Masses [1]: M / Mmax
     # Split into 3 regions: 50% uniform [0, 1], 25% near max [0.8, 1.0], 25% near min
-    # The low region is anchored to the actual 10 kg hard floor so the network learns
+    # The low region is anchored to the safeguarded dry floor so the network learns
     # the drawing-dry constraint at the true boundary, not just 0-5% of M_MAX.
     m_high = int(num_samples * bias * 0.5)
     m_low_bound = int(num_samples * bias * 0.5)
@@ -61,10 +69,10 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     norm_M_uniform = torch.rand(m_unif, n_reactors, device=device)
     norm_M_high = 0.8 + torch.rand(m_high, n_reactors, device=device) * 0.2
-    # Anchor the low region at [10 kg / Mmax, 10 kg / Mmax + 5% of Mmax] per reactor
+    # Anchor the low region at [dry floor / Mmax, dry floor / Mmax + 5% of Mmax] per reactor
     min_norm_floor = torch.tensor(
         # [1, n_reactors]
-        10.0 / env.Mmax, dtype=torch.float32, device=device).unsqueeze(0)
+        DRY_FLOOR / env.Mmax, dtype=torch.float32, device=device).unsqueeze(0)
     norm_M_low = min_norm_floor.expand(
         m_low_bound, -1) + torch.rand(m_low_bound, n_reactors, device=device) * 0.05
     norm_M = torch.cat([norm_M_uniform, norm_M_high, norm_M_low])
@@ -159,8 +167,8 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
         target_f_c5[:, i] = target_f_c5[:, i] * scale_factor
 
         # C2: Minimum Mass to avoid drawing dry
-        # M_curr - f_out * dt >= 10.0 (Safety buffer)
-        max_outflow_mass = (m - 10.0) / CONTROL_INTERVAL
+        # M_curr - f_out * dt >= dry floor (Safety buffer)
+        max_outflow_mass = (m - DRY_FLOOR) / CONTROL_INTERVAL
         target_f_out[:, i] = torch.minimum(
             target_f_out[:, i], torch.clamp(max_outflow_mass, min=0.0))
 
@@ -205,7 +213,13 @@ def validate_dataset(num_samples=10000, bias=0.7):
     Prints a per-constraint pass rate report.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    env = FermentationEnv(n_reactors=3)
+    Mmax = np.array([220000.0, 220000.0, 220000.0])
+    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
+    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    env = FermentationEnv(
+        n_reactors=3, Mmax=Mmax,
+        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+    )
     n_reactors = env.n_reactors
 
     M_MAX = torch.tensor(env.Mmax, dtype=torch.float32, device=device)
@@ -216,6 +230,7 @@ def validate_dataset(num_samples=10000, bias=0.7):
     F_MAX_OUT = env.max_flow_out_reac * 3600.0
     CONTROL_INTERVAL = env.time_step_duration / 3600.0
     SAFE_BUFFER = 0.98
+    DRY_FLOOR = 10.0 * 1.05
 
     print(
         f"\n--- [VALIDATION] Dataset Feasibility Check ({num_samples} samples, bias={bias}) ---")
@@ -254,8 +269,8 @@ def validate_dataset(num_samples=10000, bias=0.7):
     c1_pass = torch.all(total_feed <= max_feed + tol, dim=1).sum().item()
     results["C1 Overfill"] = (c1_pass, num_samples)
 
-    # C2: Drawing dry check — f_out * dt <= M_curr - 10.0
-    max_out = torch.clamp((m_phys - 10.0) / CONTROL_INTERVAL, min=0.0)
+    # C2: Drawing dry check — f_out * dt <= M_curr - dry floor
+    max_out = torch.clamp((m_phys - DRY_FLOOR) / CONTROL_INTERVAL, min=0.0)
     c2_pass = torch.all(f_out <= max_out + tol, dim=1).sum().item()
     results["C2 Drawing Dry"] = (c2_pass, num_samples)
 

@@ -123,7 +123,7 @@ class ActorCritic(nn.Module):
         dist_entropy = dist.entropy().sum(dim=-1)
         state_values = self.critic(state)
 
-        return log_probs, state_values, dist_entropy, dist
+        return log_probs, state_values, dist_entropy
 
 
 class PPO_Agent:
@@ -204,10 +204,6 @@ class PPO_Agent:
         old_logprobs = torch.tensor(
             np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
 
-        # SE-RL awareness penalties (plain python floats → one tensor)
-        old_flow_gate_penalties = torch.tensor(
-            memory.flow_gate_penalties, dtype=torch.float32).to(device)
-
         with torch.no_grad():
             state_values_old = self.policy.critic(old_states).squeeze()
             # Advantages = return - baseline, then z-scored across this batch only
@@ -215,12 +211,9 @@ class PPO_Agent:
             advantages = (advantages - advantages.mean()) / \
                 (advantages.std() + 1e-8)
 
-        # serl_penalty is a fixed diagnostic scalar — no gradient needed
-        serl_penalty = torch.mean(old_flow_gate_penalties)
-
         for _ in range(self.K_epochs):
-            # 1. Evaluate the stored LATENTS — also get the live distribution
-            logprobs, state_values, dist_entropy, dist = self.policy.evaluate(
+            # 1. Evaluate the stored LATENTS
+            logprobs, state_values, dist_entropy = self.policy.evaluate(
                 old_states, old_latents)
 
             # 2. Standard PPO Loss Components
@@ -229,24 +222,14 @@ class PPO_Agent:
             surr2 = torch.clamp(ratios, 1 - self.eps_clip,
                                 1 + self.eps_clip) * advantages
 
-            # 3. Gradient-flowing Mapping Penalty (anti-aliasing)
-            # rsample() uses the reparameterization trick: gradients flow back
-            # through z_fresh to the actor's mean and log_std parameters.
-            # The actor learns to propose actions the feasibility net barely needs
-            # to correct, directly shrinking the aliasing region over training.
-            z_fresh = dist.rsample()                          # differentiable sample
-            tanh_fresh = torch.tanh(z_fresh)
-            with torch.no_grad():
-                safe_fresh = self.feasibility_net(
-                    old_states, tanh_fresh)  # frozen
-            mapping_penalty = torch.mean((tanh_fresh - safe_fresh) ** 2)
-
-            # 4. Total Loss
+            # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy
+            # Mapping penalty removed: it conflicted with SERL shaping in Stage 2/4
+            # by pushing actions toward the feasibility net's stage-unaware manifold.
+            # SERL shaping in the reward now provides the stage-aware correction signal.
             loss = -torch.min(surr1, surr2) + \
                 0.5 * self.valueLoss(torch.squeeze(state_values), rewards_tensor) - \
-                self.entropy_coeff * dist_entropy + \
-                0.05 * mapping_penalty + \
-                0.005 * serl_penalty
+                self.entropy_coeff * dist_entropy
+
 
             self.optimizer.zero_grad()
             loss.mean().backward()

@@ -89,7 +89,13 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    env = FermentationEnv()
+    Mmax = np.array([220000.0, 220000.0, 220000.0])
+    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
+    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    env = FermentationEnv(
+        n_reactors=3, Mmax=Mmax,
+        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+    )
     model = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
     optimizer = optim.Adam(model.parameters(), lr=1e-3)

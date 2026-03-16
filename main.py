@@ -109,13 +109,15 @@ def train():
     lr_critic_init = 8e-5
     initial_entropy = 0.02
     min_entropy = 1e-5
-    LR_T_0 = 10000  # Restart cycle length in episodes (also used for entropy schedule)
+    # Restart cycle length in episodes (also used for entropy schedule)
+    LR_T_0 = 10000
 
-    # Early Leaving / Plateau Logic
-    patience = 100
-    min_improvement = 1e-5
-    best_avg_reward = -100000
-    patience_counter = 0
+    # Early stopping: per-episode check after warmup, 1000-episode patience
+    EARLY_STOP_WARMUP = 5000     # don't check before this episode
+    EARLY_STOP_PATIENCE = 1000   # consecutive episodes with no improvement
+    min_improvement = 1e-4       # minimum absolute change in 100-ep avg to count
+    best_avg_reward = -float('inf')
+    no_improve_count = 0
 
     # Agent initialization: Uses actionDim for latent_dim
     agent = PPO_Agent(
@@ -147,7 +149,8 @@ def train():
     rewards_window = deque(maxlen=100)
 
     # TRACKING ALL REWARDS AND PENALTIES
-    track_keys = ["prod", "constraint", "smoothing", "eff", "flow_gate_penalty", "eth_harvested", "is_feasible"]
+    track_keys = ["prod", "constraint", "smoothing", "eff",
+                  "flow_gate_penalty", "eth_harvested", "is_feasible"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
@@ -162,13 +165,15 @@ def train():
         # Entropy follows the same cosine cycle as LR
         # Derive cos_frac from actor LR position relative to its range
         curr_lr_a = agent.optimizer.param_groups[0]['lr']
-        cos_frac = (curr_lr_a - lr_actor_min) / (lr_actor_init - lr_actor_min + 1e-12)
-        agent.entropy_coeff = min_entropy + (initial_entropy - min_entropy) * cos_frac
+        cos_frac = (curr_lr_a - lr_actor_min) / \
+            (lr_actor_init - lr_actor_min + 1e-12)
+        agent.entropy_coeff = min_entropy + \
+            (initial_entropy - min_entropy) * cos_frac
 
         state = env.reset()
         ep_reward = 0
         ep_components = {k: 0.0 for k in track_keys}
-        ep_hard_violation = False
+        ep_violation_id = 0
         done = False
 
         while not done:
@@ -176,9 +181,12 @@ def train():
             action, latent_z, log_prob = agent.select_action(state)
 
             # 2. STORE EXPERIENCE: Store as numpy — bulk GPU transfer happens in learn()
-            memory.states.append(state)                    # np.ndarray, stays on CPU
-            memory.actions.append(latent_z)               # np.ndarray, stays on CPU
-            memory.logprobs.append(np.atleast_1d(log_prob))  # np.ndarray, stays on CPU
+            # np.ndarray, stays on CPU
+            memory.states.append(state)
+            # np.ndarray, stays on CPU
+            memory.actions.append(latent_z)
+            # np.ndarray, stays on CPU
+            memory.logprobs.append(np.atleast_1d(log_prob))
 
             # 3. ENVIRONMENT STEP: Use the mapped physical action
             state, reward, done, info = env.step(action)
@@ -188,13 +196,15 @@ def train():
                 if k in info:
                     ep_components[k] += info[k]
 
-            # Track hard constraint violations (not corrected by SE-RL)
-            if info.get("hard_violation", False):
-                ep_hard_violation = True
+            # Track which constraint was violated (keep highest)
+            vid = info.get("violation_id", 0)
+            if vid > 0:
+                ep_violation_id = vid
 
             memory.rewards.append(reward)
             memory.is_terminals.append(done)
-            memory.flow_gate_penalties.append(info.get("flow_gate_penalty", 0.0))
+            memory.flow_gate_penalties.append(
+                info.get("flow_gate_penalty", 0.0))
             ep_reward += reward
             global_step += 1
 
@@ -221,48 +231,45 @@ def train():
 
         # PROGRESS BAR: Per-episode totals for all penalties + hard violation flag
         pbar.set_postfix({
-            'Rwd':  f'{ep_reward:.1f}',
-            'Prod': f'{ep_components["prod"]:.2f}',
-            'Cons': f'{ep_components["constraint"]:.3f}',
-            'Eff':  f'{ep_components["eff"]:.2f}',
-            'Smth': f'{ep_components["smoothing"]:.3f}',
-            'SERL': f'{ep_components["flow_gate_penalty"]:.3f}',
-            'HardViol': '❌' if ep_hard_violation else '✅',
+            'Rwd':      f'{ep_reward:.1f}',
+            'Prod':     f'{ep_components["prod"]:.2f}',
+            'Cons':     f'{ep_components["constraint"]:.3f}',
+            'Eff':      f'{ep_components["eff"]:.2f}',
+            'Smth':     f'{ep_components["smoothing"]:.3f}',
+            'SERLShp':  f'{0.001 * ep_components["flow_gate_penalty"]:.3f}',
+            'CV': ep_violation_id,  # 0=ok, 1=G1, 2=G2, 3=G3
         })
 
-        # Early Stopping check every 500 episodes
-        if episode % 500 == 0:
+        # Early stopping: per-episode, active after warmup
+        if episode > EARLY_STOP_WARMUP and len(rewards_window) == 100:
             avg_reward = np.mean(rewards_window)
-            improvement = (avg_reward - best_avg_reward) / \
-                (abs(best_avg_reward) + 1e-9)
 
-            if improvement > min_improvement:
+            if avg_reward > best_avg_reward + min_improvement:
                 best_avg_reward = avg_reward
-                patience_counter = 0
+                no_improve_count = 0
                 torch.save(agent.policy.state_dict(), f"best_{MODEL_PATH}")
             else:
-                patience_counter += 1
+                no_improve_count += 1
 
-            # Logging mechanism (Ensure 'is_feasible' in CSV reflects the perfect run)
-            comp_data = [
-                ep_components.get("prod", 0.0),
-                0.0, 0.0, 0.0,  # Placeholders for old metrics
-                ep_components.get("starvation", 0.0),
-                is_perfect_run  # Logging the perfect run status
-            ]
+            # CSV logging on improvement or every 500 episodes
+            if no_improve_count == 0 or episode % 500 == 0:
+                comp_data = [
+                    ep_components.get("prod", 0.0),
+                    0.0, 0.0, 0.0,
+                    ep_components.get("starvation", 0.0),
+                    is_perfect_run
+                ]
+                for i in range(env.n_reactors):
+                    log_data = (
+                        [episode, ep_reward, avg_reward, agent.entropy_coeff] +
+                        comp_data + [env.M[i]] + list(env.C[i])
+                    )
+                    log_to_csv(log_files[i], log_data)
 
-            for i in range(env.n_reactors):
-                log_data = (
-                    [episode, ep_reward, avg_reward, agent.entropy_coeff] +
-                    comp_data +
-                    [env.M[i]] +
-                    list(env.C[i])
-                )
-                log_to_csv(log_files[i], log_data)
-
-            if patience_counter >= patience:
-                print(
-                    f"\n[Early Stopping] Plateau reached at episode {episode}.")
+            if no_improve_count >= EARLY_STOP_PATIENCE:
+                print(f"\n[Early Stopping] No improvement for "
+                      f"{EARLY_STOP_PATIENCE} episodes. "
+                      f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
     torch.save(agent.policy.state_dict(), MODEL_PATH)

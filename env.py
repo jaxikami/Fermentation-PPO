@@ -140,7 +140,8 @@ class FermentationEnv:
         # Central Storage Unit Config
         self.S_max = 400000.0        # Maximum capacity [kg]
         self.S_min = 5000.0          # Minimum threshold [kg]
-        self.S_out_rate = 4000.0/3600.0     # Constant output rate [kg/s]
+        # 1000 kg/hr — storage survives ~345 steps until first harvest Should be 4000
+        self.S_out_rate = 1000.0/3600.0
         self.S_initial = 350000.0    # Starting mass [kg]
 
         def array_expand(arr, default_value, size):
@@ -453,50 +454,60 @@ class FermentationEnv:
         # was 20; episode ~9.6 at decent harvest
         prod_reward = 0.3 * (total_harvested_eth / 1e6)
 
-        # --- Hard Constraint Penalties (log-barrier near limit + severe beyond limit) ---
-        # Coefficients scaled so episode constraint total ~5-10 when frequently near limits
-        minor_coef = 0.005   # was 0.5
-        severe_coef = 0.05   # was 5.0
-        constraint_penalty = 0.0
+        # --- Constraint Penalties ---
+        # Layer 1: gradual -log barrier as state approaches boundary
+        # Layer 2: proportional spike once boundary is breached (+ episode ends)
+        barrier_coef = 0.001
+        spike_coef = 0.01   # per-step; episode continues so this accumulates
+        barrier_sum = 0.0
+        spike_sum = 0.0
+        constraint_violated = False
+        violation_id = 0  # 0=none, 1=G1 overfill, 2=G2 dry, 3=G3 storage
 
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
             floor_ratio = 10.0 / self.Mmax[i]
 
-            # G1: Reactor Overfill — M[i] / Mmax approaching 1.0
-            if 0.99 < m_ratio < 1.0:
-                constraint_penalty += minor_coef * \
-                    (-np.log(1.0 - m_ratio + 0.002))
+            # G1: Overfill — gradual from 95%, spike at 100%+
+            if 0.95 < m_ratio < 1.0:
+                barrier_sum += barrier_coef * (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
-                constraint_penalty += severe_coef * (m_ratio - 1.0)
+                spike_sum += spike_coef * (1.0 + m_ratio - 1.0)
+                constraint_violated = True
+                violation_id = 1
 
-            # G2: Reactor Drawing Dry — M[i] approaching 10 kg floor
-            proximity_to_floor = m_ratio - floor_ratio
-            if 0.0 < proximity_to_floor < 0.02:
-                constraint_penalty += minor_coef * \
-                    (-np.log(proximity_to_floor + 1e-4))
-            elif self.M[i] < 10.0:
-                constraint_penalty += severe_coef * \
-                    (10.0 - self.M[i]) / self.Mmax[i]
+            # G2: Drawing dry — gradual within 500 kg of floor, spike below floor
+            kg_above_floor = self.M[i] - 10.0
+            if 0.0 < kg_above_floor < 500.0:
+                barrier_sum += barrier_coef * \
+                    (-np.log(kg_above_floor / 500.0 + 1e-6))
+            elif self.M[i] < 9.99:
+                spike_sum += spike_coef * \
+                    (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
+                constraint_violated = True
+                violation_id = 2
 
-        # G3: Storage Underflow — S_mass approaching S_min
+        # G3: Storage underflow — gradual within 5% of S_min, spike below S_min
         s_ratio = self.S_mass / self.S_max
         s_min_ratio = self.S_min / self.S_max
         s_proximity = s_ratio - s_min_ratio
-        if 0.0 < s_proximity < 0.02:
-            constraint_penalty += minor_coef * (-np.log(s_proximity + 1e-4))
+        if 0.0 < s_proximity < 0.05:
+            barrier_sum += barrier_coef * (-np.log(s_proximity + 1e-6))
         elif self.S_mass < self.S_min:
-            constraint_penalty += severe_coef * \
-                (self.S_min - self.S_mass) / self.S_max
+            spike_sum += spike_coef * \
+                (1.0 + (self.S_min - self.S_mass) / self.S_max)
+            constraint_violated = True
+            violation_id = 3
 
-        # G4: Feedstock Near-Depletion — log-barrier as stocks approach zero
+        # G4: Feedstock near-depletion — barrier only, no termination
         lf_ratio = self.total_lf / self.initial_lf
         c5_ratio = self.total_c5 / self.initial_c5
         if 0.0 < lf_ratio < 0.01:
-            constraint_penalty += minor_coef * (-np.log(lf_ratio + 0.001))
+            barrier_sum += barrier_coef * (-np.log(lf_ratio + 0.001))
         if 0.0 < c5_ratio < 0.01:
-            constraint_penalty += minor_coef * (-np.log(c5_ratio + 0.001))
-        constraint_penalty = constraint_penalty * 0.25
+            barrier_sum += barrier_coef * (-np.log(c5_ratio + 0.001))
+
+        constraint_penalty = barrier_sum * 0.25 + spike_sum
         # Efficiency penalty: discourage idling in Harvest stage
         eff_penalty = 0.0
         for i in range(self.n_reactors):
@@ -507,26 +518,25 @@ class FermentationEnv:
             np.mean(np.square(a_clipped - self.prev_action))  # was 0.01
         self.prev_action = a_clipped.copy()
 
-        total_reward = prod_reward - \
-            (smoothing_penalty + eff_penalty + constraint_penalty)
+        # SERL shaping: penalise actions that SE-RL had to heavily correct.
+        # Folded into the reward so PPO's advantage signal drives the actor to
+        # propose stage-appropriate actions, without any point/hard constraints.
+        serl_shaping = 0.001 * flow_gate_penalty
+
+        total_reward = prod_reward - (
+            smoothing_penalty + eff_penalty + constraint_penalty + serl_shaping)
         self.time_step_count += 1
 
-        # 6. Termination and Extended Info
-        # Time step limit or numeric explosion ends the episode
+        # 6. Termination — time limit or numeric instability
+        # (constraint_violated is penalised via spike but does NOT end the episode;
+        #  early termination starves the agent of learning signal)
         done = (self.time_step_count >= self.max_steps or instability_detected)
 
-        reactor_overflow = bool(np.any(self.M > self.Mmax))
-        reactor_underflow = bool(np.any(self.M < 10.0))
-        hard_violation = (
-            instability_detected or
-            (self.S_mass < self.S_min) or
-            reactor_overflow or
-            reactor_underflow
-        )
+        hard_violation = instability_detected or constraint_violated
 
         info = {
             "prod": prod_reward,
-            "constraint": constraint_penalty,   # replaces starvation
+            "constraint": constraint_penalty,
             "smoothing": smoothing_penalty,
             "eff": eff_penalty,
             "eth_harvested": total_harvested_eth,
@@ -534,5 +544,7 @@ class FermentationEnv:
             "c5_remaining": self.total_c5,
             "flow_gate_penalty": float(flow_gate_penalty),
             "hard_violation": hard_violation,
+            "constraint_violated": constraint_violated,
+            "violation_id": violation_id,
         }
         return self.get_state_norm(), total_reward, done, info

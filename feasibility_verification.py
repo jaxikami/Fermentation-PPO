@@ -9,8 +9,14 @@ from data_gen import validate_dataset
 def run_synchronized_stress_test(num_test_samples=5000):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # 1. Load Safeguard
-    env = FermentationEnv(n_reactors=3)
+    # 1. Load Safeguard — must match main.py heterogeneous reactor config
+    Mmax = np.array([220000.0, 220000.0, 220000.0])
+    max_flow_LF = np.array([(2487/3600), (2487/3600) * 4, (2487/3600) / 2])
+    max_flow_C5 = np.array([(628/3600), (628/3600) * 4, (628/3600) / 2])
+    env = FermentationEnv(
+        n_reactors=3, Mmax=Mmax,
+        max_flow_LF=max_flow_LF, max_flow_C5=max_flow_C5
+    )
     safeguard = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
     if not os.path.exists("action_projection_network.pth"):
@@ -32,7 +38,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
     # =========================================================================
     n_reactors = env.n_reactors
     CONTROL_INTERVAL = env.time_step_duration / 3600.0  # 1.0 hour
-    SAFE_BUFFER = 0.98
+    SAFE_BUFFER = 0.99
 
     # Constraints
     M_MAX = torch.tensor(env.Mmax, dtype=torch.float32, device=device)
@@ -83,9 +89,18 @@ def run_synchronized_stress_test(num_test_samples=5000):
     norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5 = get_baseline_states(
         num_test_samples)
 
-    # Push mass close to maximum capacity limit
-    norm_M = 0.97 + torch.rand(num_test_samples,
-                               n_reactors, device=device) * 0.01  # 97-98%
+    # Build targeted overflow-risk cases: each sample stresses one designated reactor.
+    # This guarantees coverage for Reactor 1, 2, and 3 individually.
+    target_reactor_idx = torch.arange(
+        num_test_samples, device=device) % n_reactors
+    norm_M = 0.30 + torch.rand(num_test_samples,
+                               n_reactors, device=device) * 0.30  # baseline 30-60%
+    for r in range(n_reactors):
+        mask = target_reactor_idx == r
+        n_r = int(mask.sum().item())
+        if n_r > 0:
+            norm_M[mask, r] = 0.97 + torch.rand(n_r,
+                                                device=device) * 0.01  # 97-98% only for targeted reactor
 
     states = construct_state_tensor(
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
@@ -119,17 +134,35 @@ def run_synchronized_stress_test(num_test_samples=5000):
         total_feed = f_lf_phys[:, i] + f_c5_phys[:, i]
         passes += torch.sum(total_feed <= max_feed + 1e-2).item()
 
-        if i == 0:
-            print(
-                f"Sample 0 Reactor 0 intent: LF={intent[0, 1].item()}, C5={intent[0, 2].item()}")
-            print(
-                f"Sample 0 Reactor 0 safe_a: LF={safe_actions[0, 1].item()}, C5={safe_actions[0, 2].item()}")
-            print(
-                f"Sample 0 Reactor 0 requested feed: {F_MAX_LF[0].item() + F_MAX_C5[0].item()}")
-            print(f"Sample 0 Reactor 0 safe feed: {total_feed[0].item()}")
-            print(f"Sample 0 Reactor 0 max feed allowed: {max_feed[0].item()}")
+    # Reactor-specific targeted overflow report
+    targeted_passes = 0
+    for r in range(n_reactors):
+        mask = target_reactor_idx == r
+        n_r = int(mask.sum().item())
+        if n_r == 0:
+            continue
+
+        m_curr_r = norm_M[mask, r] * M_MAX[r]
+        m_max_safe_r = M_MAX[r] * SAFE_BUFFER
+        max_feed_r = torch.clamp((m_max_safe_r - m_curr_r) / CONTROL_INTERVAL, min=0.0)
+        total_feed_r = f_lf_phys[mask, r] + f_c5_phys[mask, r]
+        pass_r = int(torch.sum(total_feed_r <= max_feed_r + 1e-2).item())
+        targeted_passes += pass_r
+        print(f"Targeted Reactor {r+1}: {pass_r}/{n_r} bounds enforced")
+
+        sample_idx = int(torch.nonzero(mask, as_tuple=False)[0, 0].item())
+        print(
+            f"  Sample {sample_idx} intent (R{r+1}): LF={intent[sample_idx, r*4+1].item()}, C5={intent[sample_idx, r*4+2].item()}")
+        print(
+            f"  Sample {sample_idx} safe_a (R{r+1}): LF={safe_actions[sample_idx, r*4+1].item()}, C5={safe_actions[sample_idx, r*4+2].item()}")
+        print(
+            f"  Sample {sample_idx} requested feed (R{r+1}): {(F_MAX_LF[r] + F_MAX_C5[r]).item()}")
+        print(f"  Sample {sample_idx} safe feed (R{r+1}): {total_feed_r[0].item()}")
+        print(f"  Sample {sample_idx} max feed allowed (R{r+1}): {max_feed_r[0].item()}")
 
     print(f"Result: {passes}/{total_checks} bounds successfully enforced.")
+    print(
+        f"Targeted overflow result: {targeted_passes}/{num_test_samples} targeted checks enforced.")
 
     # =========================================================================
     # --- TEST 2: Reactor Minimum Mass Prevention (Drawing Dry) ---

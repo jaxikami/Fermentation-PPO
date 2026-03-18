@@ -67,12 +67,20 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     norm_M_uniform = torch.rand(m_unif, n_reactors, device=device)
     norm_M_high = 0.8 + torch.rand(m_high, n_reactors, device=device) * 0.2
-    # Anchor the low region at [dry floor / Mmax, dry floor / Mmax + 5% of Mmax] per reactor
+    # Anchor the low region close to the dry floor in absolute kg, not as a
+    # large fraction of Mmax. This improves learning for extreme near-floor
+    # cases such as 11 kg -> keep above 10 kg.
     min_norm_floor = torch.tensor(
         # [1, n_reactors]
         DRY_FLOOR / env.Mmax, dtype=torch.float32, device=device).unsqueeze(0)
+    near_floor_span_kg = 25.0
+    near_floor_span_norm = torch.tensor(
+        near_floor_span_kg / env.Mmax,
+        dtype=torch.float32,
+        device=device
+    ).unsqueeze(0)
     norm_M_low = min_norm_floor.expand(
-        m_low_bound, -1) + torch.rand(m_low_bound, n_reactors, device=device) * 0.05
+        m_low_bound, -1) + torch.rand(m_low_bound, n_reactors, device=device) * near_floor_span_norm
     norm_M = torch.cat([norm_M_uniform, norm_M_high, norm_M_low])
 
     # Re-shuffle to avoid batch order issues later

@@ -76,7 +76,7 @@ class ActionProjectionNetwork(nn.Module):
         return torch.clamp(u_nn, min=-1.0, max=1.0)
 
 
-def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh_interval=100):
+def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refresh_interval=100):
     """
     Executes the pretraining loop for the safeguard manifold.
 
@@ -96,7 +96,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
     )
     model = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
-    optimizer = optim.Adam(model.parameters(), lr=1e-3)
+    optimizer = optim.Adam(model.parameters(), lr=3e-3)
 
     steps_per_epoch = buffer_size // batch_size
     # CosineAnnealingWarmRestarts provides periodic LR spikes.
@@ -106,7 +106,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
         optimizer,
         T_0=refresh_interval,  # restart period in epochs
         T_mult=1,
-        eta_min=1e-6
+        eta_min=1e-5
     )
 
 
@@ -118,10 +118,10 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
 
     best_moving_avg = float('inf')
     plateau_counter = 0
-    patience = 5000
-    window_size = 150
-    improvement_threshold = 0.001
-    min_training = 15000
+    patience = 2000
+    window_size = 200
+    improvement_threshold = 1e-3
+    min_training = 10000
 
     pbar = tqdm(range(epochs), desc="Training Safeguard Manifold")
     # Using Automatic Mixed Precision (AMP) to speed up large batch training
@@ -154,16 +154,26 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
                 """Calculates the loss for the current batch."""
                 pred_y = model(b_s, b_a)
 
-                # Standard MSE loss to fit the exact mathematically required projection
-                unbiased_mse_batch = torch.mean((pred_y - b_y)**2)
+                prediction_error = pred_y - b_y
 
-                # Extra penalty for violation (e.g. predicting higher feed than safely allowed)
-                # violation = predicted - mathematically allowable
-                violation = torch.clamp(pred_y - b_y, min=0.0)
-                loss_safety = torch.mean(violation**2)
+                # Keep an unweighted metric for logging and early stopping.
+                unbiased_mse_batch = torch.mean(prediction_error**2)
 
-                # Combined loss: MSE ensures it finds the target, safety ensures it errs on the side of caution
-                total_loss_batch = unbiased_mse_batch + 10.0 * loss_safety
+                # Preserve identity on already-safe action components.
+                safe_mask = (torch.abs(b_y - b_a) < 5e-5).float()
+                identity_denominator = safe_mask.sum().clamp_min(1.0)
+                identity_loss = torch.sum(
+                    ((pred_y - b_a)**2) * safe_mask) / identity_denominator
+
+                # Extra penalty for deviation in the flow dimensions in either direction.
+                flow_prediction_error = prediction_error.view(-1, env.n_reactors, 4)[:, :, 1:4]
+                loss_safety = torch.mean(flow_prediction_error**2)
+
+                # Combined loss: standard regression fits the exact target,
+                # the flow penalty emphasizes physically meaningful deviations,
+                # and identity avoids needless edits.
+                
+                total_loss_batch = unbiased_mse_batch + 6.0 * loss_safety + 3 * identity_loss
                 return total_loss_batch, unbiased_mse_batch
 
             if scaler is not None:
@@ -188,7 +198,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
         raw_history.append(epoch_raw_loss / (buffer_size / batch_size))
         unbiased_history.append(avg_unbiased)
 
-        if len(raw_history) >= window_size and epoch >= 7000:
+        if len(raw_history) >= window_size and epoch >= min_training:
             current_moving_avg = np.mean(raw_history[-window_size:])
 
             if current_moving_avg < best_moving_avg * (1 - improvement_threshold):
@@ -223,27 +233,29 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
     fig, ax1 = plt.subplots(figsize=(10, 6))
     ax2 = ax1.twinx()
 
-    if len(raw_history) >= window_size:
-        moving_avg_raw = np.convolve(raw_history, np.ones(
-            window_size)/window_size, mode='valid')
-        moving_avg_mse = np.convolve(unbiased_history, np.ones(
-            window_size)/window_size, mode='valid')
-        epochs_range = range(window_size - 1, len(raw_history))
+    def moving_average(values, window):
+        values_np = np.asarray(values, dtype=np.float64)
+        cumulative = np.cumsum(values_np)
+        smoothed = np.empty_like(values_np)
 
-        line1 = ax1.plot(epochs_range, moving_avg_raw, color='blue',
-                         label=f'Total Loss ({window_size}-Ep MA)')
-        line2 = ax2.plot(epochs_range, moving_avg_mse, color='red',
-                         label=f'Unbiased MSE ({window_size}-Ep MA)')
-        lines = line1 + line2
-        labels = [l.get_label() for l in lines]
-        ax1.legend(lines, labels, loc='upper right')
-    else:
-        line1 = ax1.plot(raw_history, color='blue',
-                         label='Total Weighted Loss')
-        line2 = ax2.plot(unbiased_history, color='red', label='Unbiased MSE')
-        lines = line1 + line2
-        labels = [l.get_label() for l in lines]
-        ax1.legend(lines, labels, loc='upper right')
+        for idx in range(len(values_np)):
+            start_idx = max(0, idx - window + 1)
+            total = cumulative[idx] - (cumulative[start_idx - 1] if start_idx > 0 else 0.0)
+            smoothed[idx] = total / (idx - start_idx + 1)
+
+        return smoothed
+
+    smoothed_raw = moving_average(raw_history, window_size)
+    smoothed_mse = moving_average(unbiased_history, window_size)
+    epochs_range = range(len(raw_history))
+
+    line1 = ax1.plot(epochs_range, smoothed_raw, color='blue',
+                     label=f'Total Loss ({window_size}-Ep MA)')
+    line2 = ax2.plot(epochs_range, smoothed_mse, color='red',
+                     label=f'Unbiased MSE ({window_size}-Ep MA)')
+    lines = line1 + line2
+    labels = [l.get_label() for l in lines]
+    ax1.legend(lines, labels, loc='upper right')
 
     ax1.set_xlabel("Epochs")
     ax1.set_ylabel("Total Loss", color='blue')
@@ -252,7 +264,7 @@ def run_pretraining(epochs=50000, batch_size=65536, buffer_size=2000000, refresh
     ax1.set_yscale('log')
     ax2.set_yscale('log')
 
-    plt.title("Safeguard Convergence: 200-Epoch Moving Averages")
+    plt.title("Safeguard Convergence: 500-Epoch Moving Averages")
     ax1.grid(True, which="both", linestyle="--", alpha=0.5)
     plt.tight_layout()
     plt.savefig("manifold_convergence.png")

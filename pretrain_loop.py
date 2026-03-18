@@ -159,11 +159,13 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 # Keep an unweighted metric for logging and early stopping.
                 unbiased_mse_batch = torch.mean(prediction_error**2)
 
-                # Preserve identity on already-safe action components.
-                safe_mask = (torch.abs(b_y - b_a) < 5e-5).float()
-                identity_denominator = safe_mask.sum().clamp_min(1.0)
+                # Preserve identity with a smooth near-safe weighting.
+                # A very tight binary mask can leave too few supervised entries.
+                identity_delta = torch.abs(b_y - b_a)
+                identity_weights = torch.clamp(1.0 - identity_delta / 0.05, min=0.0, max=1.0)
+                identity_denominator = identity_weights.sum().clamp_min(1.0)
                 identity_loss = torch.sum(
-                    ((pred_y - b_a)**2) * safe_mask) / identity_denominator
+                    ((pred_y - b_a)**2) * identity_weights) / identity_denominator
 
                 # Extra penalty for deviation in the flow dimensions in either direction.
                 flow_prediction_error = prediction_error.view(-1, env.n_reactors, 4)[:, :, 1:4]
@@ -173,7 +175,7 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 # the flow penalty emphasizes physically meaningful deviations,
                 # and identity avoids needless edits.
                 
-                total_loss_batch = unbiased_mse_batch + 6.0 * loss_safety + 3 * identity_loss
+                total_loss_batch = unbiased_mse_batch + 6.0 * loss_safety + 3 * identity_loss + unbiased_mse_batch
                 return total_loss_batch, unbiased_mse_batch
 
             if scaler is not None:

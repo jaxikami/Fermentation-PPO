@@ -96,7 +96,7 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     )
     model = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
-    optimizer = optim.Adam(model.parameters(), lr=3e-3)
+    optimizer = optim.Adam(model.parameters(), lr=1e-3)
 
     steps_per_epoch = buffer_size // batch_size
     # CosineAnnealingWarmRestarts provides periodic LR spikes.
@@ -105,11 +105,15 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         optimizer,
         T_0=refresh_interval,  # restart period in epochs
-        T_mult=1,
+        T_mult=2,
         eta_min=1e-5
     )
-
-
+    # After every 'refresh_interval' (or restart cycle)
+    decay_factor = 0.97  # Reduce peak LR by 3% each time
+    for param_group in optimizer.param_groups:
+        param_group['lr'] *= decay_factor
+    scheduler.base_lrs = [group['lr'] for group in optimizer.param_groups]
+    
     raw_history = []
     unbiased_history = []
     early_stop_threshold = 1e-5
@@ -151,31 +155,44 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
             optimizer.zero_grad()
 
             def calculate_loss():
-                """Calculates the loss for the current batch."""
-                pred_y = model(b_s, b_a)
-
-                prediction_error = pred_y - b_y
-
-                # Keep an unweighted metric for logging and early stopping.
-                unbiased_mse_batch = torch.mean(prediction_error**2)
-
-                # Preserve identity with a smooth near-safe weighting.
-                # A very tight binary mask can leave too few supervised entries.
-                identity_delta = torch.abs(b_y - b_a)
-                identity_weights = torch.clamp(1.0 - identity_delta / 0.05, min=0.0, max=1.0)
-                identity_denominator = identity_weights.sum().clamp_min(1.0)
-                identity_loss = torch.sum(
-                    ((pred_y - b_a)**2) * identity_weights) / identity_denominator
-
-                # Extra penalty for deviation in the flow dimensions in either direction.
-                flow_prediction_error = prediction_error.view(-1, env.n_reactors, 4)[:, :, 1:4]
-                loss_safety = torch.mean(flow_prediction_error**2)
-
-                # Combined loss: standard regression fits the exact target,
-                # the flow penalty emphasizes physically meaningful deviations,
-                # and identity avoids needless edits.
+                # 1. Get predictions and internal delta
+                # To be truly precise, we want to penalize the 'delta' output directly
+                # so the network learns that Safe Zone == Zero Correction.
                 
-                total_loss_batch = unbiased_mse_batch + 6.0 * loss_safety + 3 * identity_loss + unbiased_mse_batch
+                # We'll modify the forward pass slightly or access the delta if possible.
+                # For now, we'll use (pred_y - b_a) as the proxy for delta.
+                pred_y = model(b_s, b_a)
+                
+                # 2. Define the "Hard" Safe Zone Mask
+                # Samples where the supervisor says the action is already 100% safe.
+                # We use a tiny epsilon for float comparison.
+                is_safe_mask = (torch.abs(b_y - b_a) < 1e-6).float() 
+                
+                # 3. Standard Regression Loss (Global)
+                # This ensures the network follows the supervisor everywhere.
+                unbiased_mse_batch = torch.mean((pred_y - b_y)**2)
+
+                # 4. High-Precision Identity Loss (Targeted)
+                # We only penalize deviations from 'b_a' on samples that are actually safe.
+                # Multiplying by the mask and then taking the mean of the whole batch
+                # keeps the gradient scale stable compared to the global MSE.
+                identity_loss = torch.mean(((pred_y - b_a)**2) * is_safe_mask)
+                
+                # 5. Flow-Specific Safety Penalty
+                # Emphasis on the 3 flow dimensions (LF, C5, Out)
+                prediction_error = pred_y - b_y
+                flow_err = prediction_error.view(-1, env.n_reactors, 4)[:, :, 1:4]
+                loss_safety = torch.mean(flow_err**2)
+
+                # 6. Combined Total Loss (Fixed double-counting)
+                # We increase the weight of identity_loss because the mask 
+                # naturally zeros out many samples, lowering the raw value.
+                total_loss_batch = (
+                    1.0 * unbiased_mse_batch + 
+                    8.0 * loss_safety + 
+                    15.0 * identity_loss
+                )
+                
                 return total_loss_batch, unbiased_mse_batch
 
             if scaler is not None:

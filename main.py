@@ -70,7 +70,7 @@ def run_evaluation(env, agent):
     final_info = {}
     while not done:
         with torch.no_grad():
-            action, _ = agent.select_action(state)
+            action, _, _ = agent.select_action(state)
         state, reward, done, info = env.step(action)
         record_step(action)
         final_info = info
@@ -98,22 +98,28 @@ def train():
     )
 
     # Hyperparameters
-    update_timestep = env.max_steps * 10
+    update_timestep = env.max_steps * 5
     K_epochs = 10
     eps_clip = 0.2  # Relaxed from 0.1 — allows larger policy updates to escape local optima
     gamma = 0.99
     lr_actor_init = 3e-5
-    lr_actor_min = 1e-7
-    lr_critic_init = 8e-5
-    initial_entropy = 0.02
+    # was 1e-7; prevents LR freezing at cosine floor (300x drop → 6x drop)
+    lr_actor_min = 1e-5
+    lr_critic_init = 1e-4 
+    initial_entropy = 0.05  # was 0.02; wider exploration to escape early local optima
     min_entropy = 1e-5
     # Restart cycle length in episodes (also used for entropy schedule)
-    LR_T_0 = 10000
+    # T_mult=2 means cycles double in length: 2k → 4k → 8k → 16k → 20k
+    # Short early cycles give frequent LR impulses to escape plateaus;
+    # long later cycles allow stable fine-tuning once a good regime is found.
+    LR_T_0 = 2000  # was 10000; faster early restarts
 
-    # Early stopping: per-episode check after warmup, 1000-episode patience
-    EARLY_STOP_WARMUP = 5000     # don't check before this episode
-    EARLY_STOP_PATIENCE = 1000   # consecutive episodes with no improvement
-    min_improvement = 1e-4       # minimum absolute change in 100-ep avg to count
+    # Early stopping: per-episode check after warmup
+    # Patience is set to 2*LR_T_0 so the agent gets at least one full restart
+    # cycle worth of chances before giving up.
+    EARLY_STOP_WARMUP = 5000       # don't check before this episode
+    EARLY_STOP_PATIENCE = LR_T_0 * 2  # = 4000; was 1000, must be >= one full cycle
+    min_improvement = 1e-3       # minimum absolute change in 100-ep avg to count
     best_avg_reward = -float('inf')
     no_improve_count = 0
 
@@ -132,19 +138,21 @@ def train():
     memory = PPOMemory()
 
     # Cosine Annealing with Warm Restarts scheduler
-    # Restarts every T_0 episodes, resetting LR to initial — each restart gives the
-    # policy a fresh gradient impulse to escape any plateau it settled into.
-    # eta_min applies to all param groups; critic starts higher (8e-5) and scales
-    # proportionally to the same floor.
+    # T_0=2000, T_mult=2 → cycle lengths: 2k, 4k, 8k, 16k, 20k episodes
+    # Each restart resets LR to initial peak — gives the policy a gradient
+    # impulse to escape any local optimum it settled into.
+    # Front-loaded with short cycles for exploration; back-loaded with long
+    # cycles for stable convergence once a good regime is found.
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         agent.optimizer,
         T_0=LR_T_0,
-        T_mult=1,
-        eta_min=1e-7
+        T_mult=2,       # was 1; each cycle doubles — explore early, refine late
+        eta_min=lr_actor_min  # was 1e-7; floor now matches lr_actor_min (1e-5)
     )
 
     all_rewards = []
-    rewards_window = deque(maxlen=100)
+    window_size = 200
+    rewards_window = deque(maxlen=window_size)
 
     # TRACKING ALL REWARDS AND PENALTIES
     track_keys = ["prod", "constraint", "smoothing", "eff",
@@ -152,17 +160,31 @@ def train():
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
+    ep_action_std = 0.0  # tracks safe-action diversity within the episode
 
     log_files = initialize_csv(LOG_FILE, env.n_reactors, env.species_names)
     pbar = tqdm.trange(1, TRAIN_EPISODES + 1)
+    prev_lr_a = lr_actor_init  # used to detect cosine LR restarts
     for episode in pbar:
         # CosineAnnealingWarmRestarts: step with current 0-indexed episode
         # The scheduler manages all optimizer param groups automatically.
         scheduler.step(episode - 1)
 
-        # Entropy follows the same cosine cycle as LR
-        # Derive cos_frac from actor LR position relative to its range
+        # CosineAnnealingWarmRestarts uses one shared eta_min for all param groups,
+        # so the critic would otherwise drop to the same floor as the actor and lose
+        # its learning-rate advantage at the trough.
+        # Critic is param_group[3]; enforce its own higher floor here.
+        lr_critic_min = lr_actor_min * 3  # critic floor = 3× actor floor (3e-5)
+        agent.optimizer.param_groups[3]['lr'] = max(
+            agent.optimizer.param_groups[3]['lr'], lr_critic_min)
+
+        # Detect a LR restart: actor LR is higher than before the step
+        # When this happens, reset the patience counter so early stopping
+        # cannot trigger during an intentional exploration burst.
         curr_lr_a = agent.optimizer.param_groups[0]['lr']
+        if curr_lr_a > prev_lr_a and episode > EARLY_STOP_WARMUP:
+            no_improve_count = 0
+        prev_lr_a = curr_lr_a
         cos_frac = (curr_lr_a - lr_actor_min) / \
             (lr_actor_init - lr_actor_min + 1e-12)
         agent.entropy_coeff = min_entropy + \
@@ -173,10 +195,12 @@ def train():
         ep_components = {k: 0.0 for k in track_keys}
         ep_violation_id = 0
         done = False
+        episode_safe_actions = []  # collect safe actions to measure variance
 
         while not done:
             # 1. ACTION MAPPING: Agent returns (physical_action, latent_z, log_prob)
             action, latent_z, log_prob = agent.select_action(state)
+            episode_safe_actions.append(action)
 
             # 2. STORE EXPERIENCE: Store as numpy — bulk GPU transfer happens in learn()
             # np.ndarray, stays on CPU
@@ -213,6 +237,9 @@ def train():
         # --- NEW LOGIC: CALCULATE PERFECT RUN SUCCESS ---
         # Safe is now 1.0 ONLY if the agent survived the entire duration
         is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
+        # Measure how varied the safe actions were — low std means feasibility net is over-constraining
+        if episode_safe_actions:
+            ep_action_std = float(np.std(np.stack(episode_safe_actions)))
 
         all_rewards.append(ep_reward)
         rewards_window.append(ep_reward)
@@ -235,11 +262,13 @@ def train():
             'Eff':      f'{ep_components["eff"]:.2f}',
             'Smth':     f'{ep_components["smoothing"]:.3f}',
             'SERLShp':  f'{0.001 * ep_components["flow_gate_penalty"]:.3f}',
+            # <0.05 = feasibility net over-constraining
+            'ActStd':   f'{ep_action_std:.3f}',
             'CV': ep_violation_id,  # 0=ok, 1=G1, 2=G2, 3=G3
         })
 
         # Early stopping: per-episode, active after warmup
-        if episode > EARLY_STOP_WARMUP and len(rewards_window) == 100:
+        if episode > EARLY_STOP_WARMUP and len(rewards_window) == window_size:
             avg_reward = np.mean(rewards_window)
 
             if avg_reward > best_avg_reward + min_improvement:

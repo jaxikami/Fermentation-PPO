@@ -525,8 +525,8 @@ class FermentationEnv:
             if self.current_stage[i] == 3:
                 eff_penalty += 0.0005  # was 0.05; episode ~0.18 if always in harvest
 
-        smoothing_penalty = 0.001 * \
-            np.mean(np.square(a_clipped - self.prev_action))  # was 0.01
+        smoothing_penalty = 0.0005 * \
+            np.mean(np.square(a_clipped - self.prev_action)) 
         self.prev_action = a_clipped.copy()
 
         # SERL shaping: penalise actions that SE-RL had to heavily correct.

@@ -115,6 +115,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows, mass_histories
 
 def plot_training_results(rewards, component_history, window=100):
     plt.figure(figsize=(12, 10))
+
+    # --- Top: Total Reward ---
     plt.subplot(3, 1, 1)
     plt.plot(rewards, alpha=0.3, color='gray')
     if len(rewards) >= window:
@@ -122,19 +124,42 @@ def plot_training_results(rewards, component_history, window=100):
         plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
     plt.title("Total Reward")
 
-    plt.subplot(3, 1, 2)
-    for k in ["prod", "eth_harvested"]:
+    # --- Middle: Production Components ---
+    # prod (reward units, ~9/ep) and eth_harvested (kg, ~3e7/ep) are on very
+    # different scales — put eth_harvested on a secondary axis so prod is visible.
+    ax1 = plt.subplot(3, 1, 2)
+    ax2 = ax1.twinx()
+    for k, ax, color, ls in [
+        ("prod",          ax1, "blue",   "-"),
+        ("eth_harvested", ax2, "orange", "--"),
+    ]:
         if k in component_history and len(component_history[k]) >= window:
-            plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
-    plt.legend()
-    plt.title("Production Components")
+            smoothed = np.convolve(component_history[k], np.ones(window)/window, mode='valid')
+            ax.plot(smoothed, label=k, color=color, linestyle=ls)
+    ax1.set_ylabel("prod reward", color="blue")
+    ax2.set_ylabel("eth harvested (kg)", color="orange")
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize="x-small")
+    ax1.set_title("Production Components")
 
+    # --- Bottom: Penalty Components ---
+    # flow_gate_penalty is accumulated raw (sum of per-step values, ~150/ep).
+    # The actual reward penalty applied is 0.001 * per_step_value, so scale
+    # the displayed total by 0.001 to match the other penalties in reward units.
     plt.subplot(3, 1, 3)
-    for k in ["constraint", "eff", "smoothing", "flow_gate_penalty"]:
+    for k in ["constraint", "eff", "smoothing"]:
         if k in component_history and len(component_history[k]) >= window:
-            plt.plot(np.convolve(component_history[k], np.ones(window)/window, mode='valid'), label=k)
-    plt.legend()
-    plt.title("Penalty Components")
+            smoothed = np.convolve(component_history[k], np.ones(window)/window, mode='valid')
+            plt.plot(smoothed, label=k)
+    if "flow_gate_penalty" in component_history and len(component_history["flow_gate_penalty"]) >= window:
+        smoothed = np.convolve(component_history["flow_gate_penalty"],
+                               np.ones(window)/window, mode='valid')
+        plt.plot(smoothed * 0.001, label="serl_shaping (×0.001)")
+    plt.legend(fontsize="x-small")
+    plt.title("Penalty Components (reward-equivalent units)")
+
     plt.tight_layout()
     plt.savefig('training_results.png')
-    plt.close()
+    plt.close()
+

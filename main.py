@@ -23,66 +23,104 @@ LOG_FILE = "training_log.csv"
 n_reactors = 3
 
 
-def run_evaluation(env, agent):
-    """Deterministic evaluation run with Storage Unit tracking."""
-    print(f"--- Evaluating {env.n_reactors}-Reactor Policy ---")
-    state = env.reset()
-    done = False
+def run_evaluation(env, agent, n_eval_episodes=1000):
+    """
+    Evaluation over n_eval_episodes with 5% Gaussian noise on feed-control
+    actions (LF, C5, outflow dims). Plots the trajectory of the best episode.
+    """
+    print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
+          f"({n_eval_episodes} episodes, 5% noise on feed controls) ---")
 
-    reactor_histories = [{name: [] for name in env.species_names}
-                         for _ in range(env.n_reactors)]
-    mass_histories = [[] for _ in range(env.n_reactors)]
-    storage_history = []  # Track global storage mass
+    lagrange_updates_prev = getattr(env, 'lagrange_updates_enabled', True)
+    env.lagrange_updates_enabled = False
+
+    NOISE_STD = 0.05  # 5% Gaussian noise on [-1,1] action scale
+    # Feed-control indices within each reactor's 4-dim block: 1=LF, 2=C5, 3=Out
+    FEED_DIMS = [1, 2, 3]
+
+    best_reward = -float('inf')
+    best_trajectory = None
 
     flow_keys = []
     for i in range(env.n_reactors):
         flow_keys.extend([f'LF_{i+1}', f'C5_{i+1}', f'Out_{i+1}'])
 
-    flows = {key: [] for key in flow_keys}
-    flows['time'] = []
+    for ep in tqdm.trange(n_eval_episodes, desc="Eval episodes"):
+        state = env.reset()
+        done = False
+        ep_reward = 0.0
 
-    def record_step(action_applied=None):
-        current_time = env.time_step_count * env.time_step_duration
-        flows['time'].append(current_time)
-        storage_history.append(env.S_mass)  # Record current storage
+        # Per-episode trajectory buffers
+        reactor_histories = [{name: [] for name in env.species_names}
+                             for _ in range(env.n_reactors)]
+        mass_histories    = [[] for _ in range(env.n_reactors)]
+        storage_history   = []
+        stage_histories   = [[] for _ in range(env.n_reactors)]
+        flows = {key: [] for key in flow_keys}
+        flows['time'] = []
 
-        for i in range(env.n_reactors):
-            mass_histories[i].append(env.M[i])
-            for j, name in enumerate(env.species_names):
-                reactor_histories[i][name].append(env.C[i, j])
-
-        if action_applied is not None:
-            a = (np.clip(action_applied, -1.0, 1.0) + 1.0) / 2.0
-            a_reshaped = a.reshape(env.n_reactors, 4)
+        def record_step(action_applied=None):
+            current_time = env.time_step_count * env.time_step_duration
+            flows['time'].append(current_time)
+            storage_history.append(env.S_mass)
             for i in range(env.n_reactors):
-                flows[f'LF_{i+1}'].append(a_reshaped[i, 1]
-                                          * env.max_flow_LF[i])
-                flows[f'C5_{i+1}'].append(a_reshaped[i, 2]
-                                          * env.max_flow_C5[i])
-                # Include Outflow action
-                flows[f'Out_{i+1}'].append(a_reshaped[i, 3]
-                                           * env.max_flow_out_reac)
-        else:
-            for key in flow_keys:
-                flows[key].append(0)
+                mass_histories[i].append(env.M[i])
+                stage_histories[i].append(int(env.current_stage[i]))
+                for j, name in enumerate(env.species_names):
+                    reactor_histories[i][name].append(env.C[i, j])
+            if action_applied is not None:
+                a = (np.clip(action_applied, -1.0, 1.0) + 1.0) / 2.0
+                a_reshaped = a.reshape(env.n_reactors, 4)
+                for i in range(env.n_reactors):
+                    flows[f'LF_{i+1}'].append(a_reshaped[i, 1] * env.max_flow_LF[i])
+                    flows[f'C5_{i+1}'].append(a_reshaped[i, 2] * env.max_flow_C5[i])
+                    flows[f'Out_{i+1}'].append(a_reshaped[i, 3] * env.max_flow_out_reac)
+            else:
+                for key in flow_keys:
+                    flows[key].append(0)
 
-    record_step()
-    final_info = {}
-    while not done:
-        with torch.no_grad():
-            action, _, _ = agent.select_action(state)
-        state, reward, done, info = env.step(action)
-        record_step(action)
-        final_info = info
+        record_step()  # record initial state before first action
 
-    # Pass storage_history to the plotting utility
-    plot_evaluation_results(
-        np.array(flows['time']) / 3600.0,
-        reactor_histories,
-        flows,
-        mass_histories,
-        storage_history
-    )
+        while not done:
+            with torch.no_grad():
+                action, _, _ = agent.select_action(state)
+
+            # Add 5% Gaussian noise to feed-control dims only
+            noisy_action = action.copy()
+            for i in range(env.n_reactors):
+                base = i * 4
+                for d in FEED_DIMS:
+                    noisy_action[base + d] += np.random.normal(0.0, NOISE_STD)
+            noisy_action = np.clip(noisy_action, -1.0, 1.0)
+
+            state, reward, done, info = env.step(noisy_action)
+            record_step(noisy_action)
+            ep_reward += reward
+
+        if ep_reward > best_reward:
+            best_reward = ep_reward
+            best_trajectory = {
+                'time_hours':       np.array(flows['time']) / 3600.0,
+                'reactor_histories': reactor_histories,
+                'flows':            flows,
+                'mass_histories':   mass_histories,
+                'storage_history':  storage_history,
+                'stage_histories':  stage_histories,
+            }
+
+    try:
+        print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
+        t = best_trajectory
+        plot_evaluation_results(
+            t['time_hours'],
+            t['reactor_histories'],
+            t['flows'],
+            t['mass_histories'],
+            t['storage_history'],
+            t['stage_histories'],
+        )
+    finally:
+        env.lagrange_updates_enabled = lagrange_updates_prev
 
 
 def train():
@@ -105,7 +143,7 @@ def train():
     lr_actor_init = 3e-5
     # was 1e-7; prevents LR freezing at cosine floor (300x drop → 6x drop)
     lr_actor_min = 1e-5
-    lr_critic_init = 1e-4 
+    lr_critic_init = 1e-4
     initial_entropy = 0.05  # was 0.02; wider exploration to escape early local optima
     min_entropy = 1e-5
     # Restart cycle length in episodes (also used for entropy schedule)
@@ -118,7 +156,7 @@ def train():
     # Patience is set to 2*LR_T_0 so the agent gets at least one full restart
     # cycle worth of chances before giving up.
     EARLY_STOP_WARMUP = 5000       # don't check before this episode
-    EARLY_STOP_PATIENCE = LR_T_0 * 2  # = 4000; was 1000, must be >= one full cycle
+    EARLY_STOP_PATIENCE = LR_T_0  # = 2000; was 1000, must be >= one full cycle
     min_improvement = 1e-3       # minimum absolute change in 100-ep avg to count
     best_avg_reward = -float('inf')
     no_improve_count = 0
@@ -174,7 +212,8 @@ def train():
         # so the critic would otherwise drop to the same floor as the actor and lose
         # its learning-rate advantage at the trough.
         # Critic is param_group[3]; enforce its own higher floor here.
-        lr_critic_min = lr_actor_min * 3  # critic floor = 3× actor floor (3e-5)
+        # critic floor = 3× actor floor (3e-5)
+        lr_critic_min = lr_actor_min * 3
         agent.optimizer.param_groups[3]['lr'] = max(
             agent.optimizer.param_groups[3]['lr'], lr_critic_min)
 
@@ -264,7 +303,7 @@ def train():
             'SERLShp':  f'{0.001 * ep_components["flow_gate_penalty"]:.3f}',
             # <0.05 = feasibility net over-constraining
             'ActStd':   f'{ep_action_std:.3f}',
-            'CV': ep_violation_id,  # 0=ok, 1=G1, 2=G2, 3=G3
+            'CV': ep_violation_id,  # 0=ok, 1=G1, 2=G2, 3=G3 underflow, 4=G4 overflow
         })
 
         # Early stopping: per-episode, active after warmup
@@ -280,16 +319,22 @@ def train():
 
             # CSV logging on improvement or every 500 episodes
             if no_improve_count == 0 or episode % 500 == 0:
-                comp_data = [
-                    ep_components.get("prod", 0.0),
-                    0.0, 0.0, 0.0,
-                    ep_components.get("starvation", 0.0),
-                    is_perfect_run
+                reward_data = [
+                    ep_components.get("prod",             0.0),
+                    ep_components.get("constraint",       0.0),
+                    ep_components.get("eff",              0.0),
+                    ep_components.get("smoothing",        0.0),
+                    ep_components.get("flow_gate_penalty", 0.0) *
+                    0.001,  # scale to reward units
+                    ep_components.get("eth_harvested",    0.0),
                 ]
+                # 1 if any G1/G2/G3/G4 hit
+                violated_flag = int(ep_violation_id > 0)
                 for i in range(env.n_reactors):
+                    material_data = [env.M[i]] + list(env.C[i])
                     log_data = (
-                        [episode, ep_reward, avg_reward, agent.entropy_coeff] +
-                        comp_data + [env.M[i]] + list(env.C[i])
+                        [episode, ep_reward, avg_reward] +
+                        material_data + reward_data + [violated_flag]
                     )
                     log_to_csv(log_files[i], log_data)
 
@@ -304,5 +349,51 @@ def train():
     run_evaluation(env, agent)
 
 
+def evaluate_only():
+    print(f"--- Evaluate-Only Mode (Device: {device}) ---")
+
+    cfg = get_main_reactor_config()
+    env = FermentationEnv(
+        n_reactors=n_reactors,
+        Mmax=cfg['Mmax'],
+        max_flow_LF=cfg['max_flow_LF'],
+        max_flow_C5=cfg['max_flow_C5']
+    )
+
+    # Create agent with same architecture/hparams used in training.
+    agent = PPO_Agent(
+        env.stateDim,
+        env.actionDim,
+        lr_actor=3e-5,
+        lr_critic=1e-4,
+        gamma=0.99,
+        K_epochs=10,
+        eps_clip=0.2,
+        entropy_coeff=0.05,
+        latent_dim=env.actionDim
+    )
+
+    if not os.path.exists(MODEL_PATH):
+        raise FileNotFoundError(
+            f"Model file not found: {MODEL_PATH}. "
+            "Set MODEL_PATH to a valid checkpoint before EVAL_ONLY=True."
+        )
+
+    try:
+        state_dict = torch.load(MODEL_PATH, map_location=device, weights_only=True)
+    except TypeError:
+        state_dict = torch.load(MODEL_PATH, map_location=device)
+
+    agent.policy.load_state_dict(state_dict)
+    agent.policy_old.load_state_dict(agent.policy.state_dict())
+    agent.policy.eval()
+    agent.policy_old.eval()
+
+    run_evaluation(env, agent)
+
+
 if __name__ == "__main__":
-    train()
+    if EVAL_ONLY:
+        evaluate_only()
+    else:
+        train()

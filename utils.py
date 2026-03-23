@@ -44,17 +44,15 @@ STAGE_COLORS = {0: '#4E9AF1', 1: '#F1A14E',
 
 
 def plot_evaluation_results(time_hours, reactor_histories, flows,
-                            mass_histories, storage_history, stage_histories):
+                            mass_histories, storage_history, stage_histories,
+                            hard_violation_count=0):
     """
-    Two-figure evaluation plot for the best-reward episode.
-
-    Figure 1 (2×2):  Scheduling | Ethanol
-                     Control Flows | Mass Tracking
-
-    Figure 2 (1×3):  Biomass | Sugar Depletion | Inhibitors
+        Save evaluation plots as:
+            1) One PNG per reactor with reactor-specific trajectories.
+            2) One separate total-system summary PNG laid out as 1x2.
     """
     n_reactors = len(reactor_histories)
-    reactor_colors = plt.cm.tab10(np.linspace(0, 0.5, n_reactors))
+    reactor_colors = plt.cm.tab10(np.linspace(0, 0.9, n_reactors))
 
     def smooth_signal(values, window=7):
         arr = np.asarray(values, dtype=np.float64)
@@ -65,184 +63,159 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         smoothed = np.convolve(arr, kernel, mode='same')
         return smoothed
 
-    # ------------------------------------------------------------------ #
-    # FIGURE 1:  2 × 2 overview                                          #
-    # ------------------------------------------------------------------ #
-    fig1, axes1 = plt.subplots(2, 2, figsize=(18, 11))
-    fig1.suptitle('Evaluation Overview — Best Episode',
-                  fontsize=14, fontweight='bold')
-
-    # ── (0,0)  Reactor Scheduling ─────────────────────────────────────
-    ax_sched = axes1[0, 0]
     t = np.array(time_hours)
+    # Stage colour legend entries
+    from matplotlib.patches import Patch
+    legend_patches = [Patch(color=STAGE_COLORS[s], label=STAGE_NAMES[s])
+                      for s in sorted(STAGE_NAMES)]
+
+    # ------------------------------------------------------------------ #
+    # ONE FIGURE PER REACTOR                                             #
+    # ------------------------------------------------------------------ #
+    stride = max(1, len(t) // 250)
+    t_plot = t[::stride]
 
     for i in range(n_reactors):
-        stages = np.array(stage_histories[i], dtype=int)
-        y_center = n_reactors - 1 - i          # reactor 1 at top
-        bar_height = 0.7
+        fig_r, axes_r = plt.subplots(2, 2, figsize=(14, 9))
+        fig_r.suptitle(f'Evaluation Detail - Reactor {i+1} (Best Episode)',
+                       fontsize=13, fontweight='bold')
 
-        # Draw a filled rectangle for every stage segment
+        # (0,0) Stage schedule for this reactor
+        ax_sched = axes_r[0, 0]
+        stages = np.array(stage_histories[i], dtype=int)
         start_idx = 0
         while start_idx < len(stages):
             current_stage = stages[start_idx]
-            # Find where this stage ends
             end_idx = start_idx + 1
             while end_idx < len(stages) and stages[end_idx] == current_stage:
                 end_idx += 1
             t0 = t[start_idx]
             t1 = t[end_idx] if end_idx < len(t) else t[-1]
             ax_sched.barh(
-                y_center, t1 - t0, left=t0, height=bar_height,
-                color=STAGE_COLORS[current_stage], edgecolor='none', alpha=0.85
+                0, t1 - t0, left=t0, height=0.65,
+                color=STAGE_COLORS[current_stage], edgecolor='none', alpha=0.9
             )
             start_idx = end_idx
+        ax_sched.set_yticks([0])
+        ax_sched.set_yticklabels([f'R{i+1}'])
+        ax_sched.set_xlim(t[0], t[-1])
+        ax_sched.set_xlabel('Time (hours)')
+        ax_sched.set_title('Stage Scheduling')
+        ax_sched.legend(handles=legend_patches, loc='lower right',
+                        fontsize='xx-small', ncol=2)
+        ax_sched.grid(axis='x', linestyle='--', alpha=0.4)
 
-    ax_sched.set_yticks(range(n_reactors))
-    ax_sched.set_yticklabels([f'R{n_reactors - i}' for i in range(n_reactors)])
-    ax_sched.set_xlabel('Time (hours)')
-    ax_sched.set_title('Reactor Stage Scheduling')
-    ax_sched.set_xlim(t[0], t[-1])
+        # (0,1) Reactor concentrations
+        ax_conc = axes_r[0, 1]
+        ax_conc.plot(t, reactor_histories[i]['Eth'],
+                     label='Ethanol', linewidth=1.8)
+        ax_conc.plot(t, reactor_histories[i]['Cell'],
+                     label='Biomass', linewidth=1.5)
+        ax_conc.plot(t, reactor_histories[i]['G'], label='Glucose', alpha=0.85)
+        ax_conc.plot(t, reactor_histories[i]['X'], label='Xylose', alpha=0.85)
+        ax_conc.plot(t, reactor_histories[i]['F'],
+                     label='Furfural', linestyle='--')
+        ax_conc.plot(t, reactor_histories[i]
+                     ['HMF'], label='HMF', linestyle=':')
+        ax_conc.set_title('Species Concentrations')
+        ax_conc.set_xlabel('Time (hours)')
+        ax_conc.set_ylabel('g/kg')
+        ax_conc.legend(fontsize='xx-small', ncol=2)
+        ax_conc.grid(True, linestyle='--', alpha=0.4)
 
-    # Stage colour legend
-    from matplotlib.patches import Patch
-    legend_patches = [Patch(color=STAGE_COLORS[s], label=STAGE_NAMES[s])
-                      for s in sorted(STAGE_NAMES)]
-    ax_sched.legend(handles=legend_patches, loc='lower right',
-                    fontsize='x-small', ncol=2)
-    ax_sched.grid(axis='x', linestyle='--', alpha=0.4)
+        # (1,0) Control flows for this reactor
+        ax_flow = axes_r[1, 0]
+        ax_flow.plot(t_plot, smooth_signal(flows[f'LF_{i+1}'])[::stride],
+                     label='LF', linewidth=1.8)
+        ax_flow.plot(t_plot, smooth_signal(flows[f'C5_{i+1}'])[::stride],
+                     label='C5', linewidth=1.6, linestyle='--')
+        ax_flow.plot(t_plot, smooth_signal(flows[f'Out_{i+1}'])[::stride],
+                     label='Out', linewidth=1.4, linestyle='-.')
+        ax_flow.set_title('Control Flows (Smoothed)')
+        ax_flow.set_xlabel('Time (hours)')
+        ax_flow.set_ylabel('kg/s')
+        ax_flow.set_ylim(bottom=0)
+        ax_flow.legend(fontsize='x-small')
+        ax_flow.grid(True, linestyle='--', alpha=0.4)
 
-    # ── (0,1)  Product (Ethanol) Concentration ───────────────────────
-    ax_eth = axes1[0, 1]
-    ax_eth_mass = ax_eth.twinx()
+        # (1,1) Mass tracking for this reactor
+        ax_mass = axes_r[1, 1]
+        ax_mass.plot(
+            t, mass_histories[i], color=reactor_colors[i], label='Reactor Mass')
+        ax_mass.set_title('Mass Tracking')
+        ax_mass.set_xlabel('Time (hours)')
+        ax_mass.set_ylabel('Reactor Mass (kg)')
+        ax_mass.legend(fontsize='x-small', loc='upper right')
+        ax_mass.grid(True, linestyle='--', alpha=0.4)
 
-    # Compute total ethanol mass (kg) = sum_i [ Eth_i (g/kg) * M_i (kg) / 1000 ]
+        fig_r.tight_layout()
+        fig_r.savefig(f'evaluation_reactor_{i+1}.png', dpi=150)
+        plt.close(fig_r)
+
+    # ------------------------------------------------------------------ #
+    # TOTAL SUMMARY FIGURE: 1 x 3                                        #
+    # ------------------------------------------------------------------ #
+    fig_total, axes_total = plt.subplots(1, 3, figsize=(18, 5.5))
+    fig_total.suptitle('Evaluation Total Summary - Best Episode',
+                       fontsize=13, fontweight='bold')
+
+    # (0) Total ethanol mass + storage mass
+    ax_eth = axes_total[0]
+    ax_storage = ax_eth.twinx()
     eth_mass_total = np.zeros(len(t))
     for i in range(n_reactors):
         eth_conc = np.array(reactor_histories[i]['Eth'])
         reactor_mass = np.array(mass_histories[i])
         eth_mass_total += eth_conc * reactor_mass / 1000.0
-        ax_eth.plot(t, eth_conc,
-                    color=reactor_colors[i], label=f'R{i+1} conc.')
-
-    ax_eth_mass.plot(t, eth_mass_total,
-                     color='black', linestyle='--', linewidth=1.5,
-                     label='Total EtOH (kg)')
-    ax_eth_mass.set_ylabel('Total Ethanol (kg)', color='black')
-    ax_eth_mass.tick_params(axis='y', labelcolor='black')
-    ax_eth_mass.set_ylim(bottom=0)
-
-    ax_eth.set_title('Product (Ethanol) Concentration')
-    ax_eth.set_xlabel('Time (hours)')
-    ax_eth.set_ylabel('Concentration (g/kg)')
-    lines1, lab1 = ax_eth.get_legend_handles_labels()
-    lines2, lab2 = ax_eth_mass.get_legend_handles_labels()
-    ax_eth.legend(lines1 + lines2, lab1 + lab2,
-                  loc='upper left', fontsize='x-small')
-    ax_eth.grid(True, linestyle='--', alpha=0.4)
-
-    # ── (1,0)  Control Flow Rates ─────────────────────────────────────
-    ax_lf = axes1[1, 0]
-    ax_c5 = ax_lf.twinx()
-    stride = max(1, len(t) // 250)  # keep overview readable for long episodes
-    t_plot = t[::stride]
-    for i in range(n_reactors):
-        lf_i = smooth_signal(flows[f'LF_{i+1}'])[::stride]
-        out_i = smooth_signal(flows[f'Out_{i+1}'])[::stride]
-        c5_i = smooth_signal(flows[f'C5_{i+1}'])[::stride]
-        ax_lf.plot(t_plot, lf_i,
-                   color=reactor_colors[i], linewidth=1.8, label=f'R{i+1} LF')
-        ax_lf.plot(t_plot, out_i,
-                   color=reactor_colors[i], linestyle='-.', alpha=0.8,
-                   linewidth=1.4, label=f'R{i+1} Out')
-        ax_c5.plot(t_plot, c5_i,
-                   color=reactor_colors[i], linestyle='--', linewidth=1.6,
-                   alpha=0.9, label=f'R{i+1} C5')
-    ax_lf.set_ylabel('LF & Outflow (kg/s)')
-    ax_c5.set_ylabel('C5 Flow (kg/s)', color='gray')
-    ax_lf.set_ylim(bottom=0)
-    ax_c5.set_ylim(bottom=0)
-    ax_lf.set_title('Control Flow Rates (Smoothed & Decimated)')
-    ax_lf.set_xlabel('Time (hours)')
-    lines1, lab1 = ax_lf.get_legend_handles_labels()
-    lines2, lab2 = ax_c5.get_legend_handles_labels()
-    ax_lf.legend(lines1 + lines2, lab1 + lab2,
-                 loc='upper center', bbox_to_anchor=(0.5, -0.18),
-                 fontsize='xx-small', ncol=3)
-    ax_lf.grid(True, linestyle='--', alpha=0.4)
-
-    # ── (1,1)  Mass Tracking ──────────────────────────────────────────
-    ax_mass = axes1[1, 1]
-    ax_storage = ax_mass.twinx()
-    for i in range(n_reactors):
-        ax_mass.plot(t, mass_histories[i],
-                     color=reactor_colors[i], label=f'R{i+1} Mass')
+    ax_eth.plot(t, eth_mass_total, color='tab:green', linewidth=2.0,
+                label='Total Ethanol (kg)')
     ax_storage.plot(t, storage_history, color='black', linestyle='--',
-                    linewidth=2.0, label='Storage Tank')
-    ax_mass.set_title('Mass Tracking (Reactors & Storage)')
-    ax_mass.set_xlabel('Time (hours)')
-    ax_mass.set_ylabel('Reactor Mass (kg)')
+                    linewidth=1.7, label='Storage Mass (kg)')
+    ax_eth.set_title('Total Product and Storage')
+    ax_eth.set_xlabel('Time (hours)')
+    ax_eth.set_ylabel('Total Ethanol (kg)', color='tab:green')
+    ax_eth.tick_params(axis='y', labelcolor='tab:green')
     ax_storage.set_ylabel('Storage Mass (kg)', color='black')
     ax_storage.tick_params(axis='y', labelcolor='black')
-    lines1, lab1 = ax_mass.get_legend_handles_labels()
+    lines1, lab1 = ax_eth.get_legend_handles_labels()
     lines2, lab2 = ax_storage.get_legend_handles_labels()
-    ax_mass.legend(lines1 + lines2, lab1 + lab2, fontsize='x-small', loc='upper right')
-    ax_mass.grid(True, linestyle='--', alpha=0.4)
+    ax_eth.legend(lines1 + lines2, lab1 + lab2,
+                  fontsize='x-small', loc='upper left')
+    ax_eth.grid(True, linestyle='--', alpha=0.4)
 
-    fig1.tight_layout()
-    fig1.savefig('evaluation_overview.png', dpi=150)
-    plt.close(fig1)
-
-    # ------------------------------------------------------------------ #
-    # FIGURE 2:  1 × 3 biological detail                                 #
-    # ------------------------------------------------------------------ #
-    fig2, axes2 = plt.subplots(1, 3, figsize=(18, 5))
-    fig2.suptitle('Evaluation Detail — Best Episode',
-                  fontsize=14, fontweight='bold')
-
-    # ── Biomass ──────────────────────────────────────────────────────
-    ax_bio = axes2[0]
+    # (1) Total flows across all reactors
+    ax_flow_total = axes_total[1]
+    total_lf = np.zeros(len(t_plot))
+    total_c5 = np.zeros(len(t_plot))
+    total_out = np.zeros(len(t_plot))
     for i in range(n_reactors):
-        ax_bio.plot(t, reactor_histories[i]['Cell'],
-                    color=reactor_colors[i], label=f'R{i+1}')
-    ax_bio.set_title('Biomass Concentration')
-    ax_bio.set_xlabel('Time (hours)')
-    ax_bio.set_ylabel('g/kg')
-    ax_bio.legend(fontsize='x-small')
-    ax_bio.grid(True, linestyle='--', alpha=0.4)
+        total_lf += smooth_signal(flows[f'LF_{i+1}'])[::stride]
+        total_c5 += smooth_signal(flows[f'C5_{i+1}'])[::stride]
+        total_out += smooth_signal(flows[f'Out_{i+1}'])[::stride]
+    ax_flow_total.plot(t_plot, total_lf, label='Total LF', linewidth=1.8)
+    ax_flow_total.plot(t_plot, total_c5, label='Total C5',
+                       linewidth=1.8, linestyle='--')
+    ax_flow_total.plot(t_plot, total_out, label='Total Out',
+                       linewidth=1.6, linestyle='-.')
+    ax_flow_total.set_title('Total Control Flows')
+    ax_flow_total.set_xlabel('Time (hours)')
+    ax_flow_total.set_ylabel('kg/s')
+    ax_flow_total.set_ylim(bottom=0)
+    ax_flow_total.legend(fontsize='x-small')
+    ax_flow_total.grid(True, linestyle='--', alpha=0.4)
 
-    # ── Sugar Depletion ───────────────────────────────────────────────
-    ax_sug = axes2[1]
-    for i in range(n_reactors):
-        ax_sug.plot(t, reactor_histories[i]['G'],
-                    color=reactor_colors[i], alpha=0.85,
-                    label=f'R{i+1} Glu')
-        ax_sug.plot(t, reactor_histories[i]['X'],
-                    color=reactor_colors[i], linestyle=':',
-                    label=f'R{i+1} Xyl')
-    ax_sug.set_title('Sugar Depletion')
-    ax_sug.set_xlabel('Time (hours)')
-    ax_sug.set_ylabel('g/kg')
-    ax_sug.legend(fontsize='xx-small', ncol=2)
-    ax_sug.grid(True, linestyle='--', alpha=0.4)
+    # (2) Total Hard Violations Bar Chart
+    ax_viol = axes_total[2]
+    ax_viol.bar(['Hard\nViolations'], [hard_violation_count],
+                color='maroon', width=0.4)
+    ax_viol.set_title('Constraint Violations')
+    ax_viol.set_ylabel('Count (timesteps)')
+    ax_viol.yaxis.get_major_locator().set_params(integer=True)
+    ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
 
-    # ── Inhibitor Levels ─────────────────────────────────────────────
-    ax_inh = axes2[2]
-    for i in range(n_reactors):
-        ax_inh.plot(t, reactor_histories[i]['F'],
-                    color=reactor_colors[i],
-                    label=f'R{i+1} Furf')
-        ax_inh.plot(t, reactor_histories[i]['HMF'],
-                    color=reactor_colors[i], linestyle='--',
-                    label=f'R{i+1} HMF')
-    ax_inh.set_title('Inhibitor Levels')
-    ax_inh.set_xlabel('Time (hours)')
-    ax_inh.set_ylabel('g/kg')
-    ax_inh.legend(fontsize='xx-small', ncol=2)
-    ax_inh.grid(True, linestyle='--', alpha=0.4)
-
-    fig2.tight_layout()
-    fig2.savefig('evaluation_detail.png', dpi=150)
-    plt.close(fig2)
+    fig_total.tight_layout()
+    fig_total.savefig('evaluation_total.png', dpi=150)
+    plt.close(fig_total)
 
 
 def plot_training_results(rewards, component_history, window=100):
@@ -254,6 +227,10 @@ def plot_training_results(rewards, component_history, window=100):
     if len(rewards) >= window:
         avg_rew = np.convolve(rewards, np.ones(window)/window, mode='valid')
         plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
+
+        # Focus y-axis on the moving average specifically so spikes don't hide progress
+        pad = (max(avg_rew) - min(avg_rew)) * 0.1
+        plt.ylim(min(avg_rew) - max(1.0, pad), max(avg_rew) + max(1.0, pad))
     plt.title("Total Reward")
 
     # --- Middle: Production Components ---

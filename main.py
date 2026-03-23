@@ -49,6 +49,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
         state = env.reset()
         done = False
         ep_reward = 0.0
+        ep_hard_violations = 0
 
         # Per-episode trajectory buffers
         reactor_histories = [{name: [] for name in env.species_names}
@@ -59,7 +60,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
         flows = {key: [] for key in flow_keys}
         flows['time'] = []
 
-        def record_step(action_applied=None):
+        def record_step(a_reshaped=None):
             current_time = env.time_step_count * env.time_step_duration
             flows['time'].append(current_time)
             storage_history.append(env.S_mass)
@@ -68,9 +69,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
                 stage_histories[i].append(int(env.current_stage[i]))
                 for j, name in enumerate(env.species_names):
                     reactor_histories[i][name].append(env.C[i, j])
-            if action_applied is not None:
-                a = (np.clip(action_applied, -1.0, 1.0) + 1.0) / 2.0
-                a_reshaped = a.reshape(env.n_reactors, 4)
+            if a_reshaped is not None:
                 for i in range(env.n_reactors):
                     flows[f'LF_{i+1}'].append(a_reshaped[i, 1] * env.max_flow_LF[i])
                     flows[f'C5_{i+1}'].append(a_reshaped[i, 2] * env.max_flow_C5[i])
@@ -94,8 +93,10 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
             noisy_action = np.clip(noisy_action, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
-            record_step(noisy_action)
+            record_step(info.get("actual_a_reshaped"))
             ep_reward += reward
+            if info.get("hard_violation", False):
+                ep_hard_violations += 1
 
         if ep_reward > best_reward:
             best_reward = ep_reward
@@ -106,6 +107,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
                 'mass_histories':   mass_histories,
                 'storage_history':  storage_history,
                 'stage_histories':  stage_histories,
+                'hard_violation_count': ep_hard_violations,
             }
 
     try:
@@ -118,6 +120,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
             t['mass_histories'],
             t['storage_history'],
             t['stage_histories'],
+            t['hard_violation_count'],
         )
     finally:
         env.lagrange_updates_enabled = lagrange_updates_prev

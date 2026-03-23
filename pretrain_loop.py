@@ -1,8 +1,11 @@
 """
 Pretraining loop for the Fermentation-PPO project.
 
-This script trains an ActionProjectionNetwork (safeguard manifold) to project 
-unsafe actions into safe operational regions for the multi-reactor FermentationEnv.
+This script trains the ActionProjectionNetwork (safeguard manifold), which 
+acts as a specialized, mathematically constrained "steering wheel" intercept. 
+It intercepts dangerous or impossible physical actions outputted by the 
+Primary RL agent and rigidly projects them back inside safe operational 
+space before the Environment simulator executes them.
 """
 
 import os
@@ -16,127 +19,156 @@ from torch.amp import autocast, GradScaler
 from data_gen import get_fresh_batch_dataset
 from env import FermentationEnv, get_main_reactor_config
 
+# Suppress OpenMP library warnings when running deep learning models concurrently
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 
 class ActionProjectionNetwork(nn.Module):
     """
-    A Neural Network that projects unsafe actions back into the safe operational region
-    for the multi-reactor FermentationEnv.
+    A Deep Residual Network acting as a Continuous Feasibility Map for the
+    mutli-reactor system.
+
+    Instead of forcing the PPO agent to iteratively figure out physics boundaries 
+    via penalty rewards (which causes massive exploration failures in multidimensional 
+    systems), this module hard-intercepts all flow intents.
     """
 
     def __init__(self, state_dim, action_dim, latent_dim=256):
         super(ActionProjectionNetwork, self).__init__()
 
+        # Fusion layer merging the current biological/mass state with the requested action flow
         self.input_layer = nn.Linear(state_dim + action_dim, latent_dim)
 
+        # We utilize a Residual Block schema. This allows the network to easily learn 
+        # the "Identity" mapping (where safe actions remain completely untouched) by 
+        # pushing the residual weights near zero, preserving deep gradient flows.
         self.res_block1 = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim),
-            nn.ELU(),
+            nn.ELU(),  # ELU handles negative continuous values smoother than strict ReLU
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim)
         )
 
+        # Output boundary delta mapping
         self.final_layer = nn.Linear(latent_dim, action_dim)
 
+        # We explicitly initialize the final layer weights incredibly close to 0 
+        # so the network intrinsically begins its training life defaulting to an 
+        # Identity mapping (Output = Input) before it learns constraints.
         nn.init.uniform_(self.final_layer.weight, -1e-2, 1e-2)
         nn.init.constant_(self.final_layer.bias, 0)
+        
         self.elu = nn.ELU()
 
     def forward(self, state_norm, nom_act_norm):
         """
-        Forward pass to project nominal actions to safe actions.
-
-        Args:
-            state_norm: Normalized state tensor.
-            nom_act_norm: Normalized nominal action tensor.
+        Forward logic to project nominal unconstrained requests into physical compliance.
 
         Returns:
-            Projected action tensor clamped to valid action space.
+            Projected safe action tensor clamped meticulously to Valid Action limits [-1, 1].
         """
-        # We don't need a static normalization buffer because state_norm
-        # is already flattened and normalized to [0, 1] internally by FermentationEnv
+        # The RL's requested nominal action and the Environment's current physical state
+        # are fused together because "Safeness" is entirely conditionally state-dependent.
         x_in = torch.cat([state_norm, nom_act_norm], dim=1)
         x_proj = self.elu(self.input_layer(x_in))
 
+        # Standard skip-connection addition
         x_res = self.res_block1(x_proj)
         x_combined = self.elu(x_res + x_proj)
 
-        # Delta correction (ReLU assumes we always want to push flow downward to stay safe)
-        # Note: if there's a constraint that requires increasing a value, ReLU would be a problem.
-        # But for mass limit / stock depletion / storage overfill, we always restrict flow.
-        # The exception is Minimum Mass constraint checking...
-        # To handle both up and down shifts, we skip relu on delta to allow negative corrections
-        # and clamp the final output.
+        # Crucial Logic: We ask the network to explicitly output a `delta` (correction vector),
+        # not the raw final action. By subtracting this delta from the `nom_act_norm`, 
+        # we naturally bias the system toward the Agent's original intent as securely as possible.
         delta = self.final_layer(x_combined)
         u_nn = nom_act_norm - delta
 
-        # Ensure it stays within standard action space limits
+        # Ensure the mathematically corrected action fits snugly into the [-1.0, 1.0] scaling space
+        # expected by the Environment step() logic below.
         return torch.clamp(u_nn, min=-1.0, max=1.0)
 
 
 def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refresh_interval=100):
     """
-    Executes the pretraining loop for the safeguard manifold.
-
-    Args:
-        epochs (int): Total number of pretraining epochs.
-        batch_size (int): Batch size for training.
-        buffer_size (int): Size of the dataset buffer.
-        refresh_interval (int): How often (in epochs) to refresh the dataset buffer.
+    Executes the Supervised Neural pretraining loop to crystallize the feasibility constraints.
+    
+    This function spawns massive randomized datasets continuously during training so 
+    the network never memorizes a fixed dataset, but practically generalizes the math 
+    equations generated by the exact Physics engines.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
+    # Spin up an Environment solely to grab physical dimension definitions 
+    # without hard-coding constant floats across multiple files.
     cfg = get_main_reactor_config()
     env = FermentationEnv(
         n_reactors=3, Mmax=cfg['Mmax'],
         max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
     )
+    
     model = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
+        
+    # Standard Adam optimization with default momentum logic
     optimizer = optim.Adam(model.parameters(), lr=1e-3)
 
     steps_per_epoch = buffer_size // batch_size
-    # CosineAnnealingWarmRestarts provides periodic LR spikes.
-    # We align each restart with dataset refresh boundaries so LR is highest
-    # right after a new buffer is generated, then decays until the next refresh.
+    
+    # CosineAnnealingWarmRestarts provides periodic Learning Rate (LR) spikes.
+    # We strategically align each LR restart exactly with `refresh_interval` (dataset generation boundaries).
+    # This guarantees the LR is highest precisely when the model is exposed to completely novel edge-cases,
+    # before decaying downward for fine-tuning that specific new batch.
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         optimizer,
-        T_0=refresh_interval,  # restart period in epochs
+        T_0=refresh_interval,  # The cosine wave period strictly mapped to our batch spawn rate
         T_mult=2,
         eta_min=1e-5
     )
-    # After every 'refresh_interval' (or restart cycle)
-    decay_factor = 0.97  # Reduce peak LR by 3% each time
+    
+    # We institute a global learning-rate decay envelope.
+    # After every refresh cycle concludes, we permanently drop the maximum peak achievable
+    # so the model ultimately crystallizes rather than wildly bouncing forever.
+    decay_factor = 0.97  
     for param_group in optimizer.param_groups:
         param_group['lr'] *= decay_factor
     scheduler.base_lrs = [group['lr'] for group in optimizer.param_groups]
     
+    # Metrics tracking structures
     raw_history = []
     unbiased_history = []
-    early_stop_threshold = 1e-5
-    required_success_per_buffer = 90
-    buffer_success_count = 0
+    
+    # Stopping and Success thresholds
+    early_stop_threshold = 1e-5             # MSE must cross underneath this specific precision value to be considered "Solved"
+    required_success_per_buffer = 90        # Requires sustained success over 90 epochs to prove it wasn't a fluke
+    buffer_success_count = 0                
 
+    # Anti-Stall plateau tracking 
     best_moving_avg = float('inf')
-    plateau_counter = 0
-    patience = 2000
-    window_size = 200
+    plateau_counter = 0                     # How many epochs since we saw measurable improvement
+    patience = 2000                         # Give it 2000 epochs of plateaued sliding before killing the job
+    window_size = 200                       # Evaluation averaging window to smooth noise
     improvement_threshold = 1e-3
-    min_training = 10000
+    min_training = 10000                    # Prevent early killing due to volatile initialization
 
     pbar = tqdm(range(epochs), desc="Training Safeguard Manifold")
-    # Using Automatic Mixed Precision (AMP) to speed up large batch training
+    
+    # Implement NVIDIA AMP (Automatic Mixed Precision) to execute certain matrix 
+    # multiplications in float16 rather than float32, vastly boosting throughput on GPUs.
     if device.type == 'cuda':
         scaler = GradScaler('cuda')
     else:
         scaler = None
 
     for epoch in pbar:
+        # ---------------------------------------------------------------------
+        # Dynamic Dataset Replacement Phase
+        # When remainder is 0, obliterate the existing dataset buffer and generate
+        # a totally fresh simulated environment containing randomized failure states.
+        # ---------------------------------------------------------------------
         if epoch % refresh_interval == 0:
             buffer_success_count = 0
+            # Ask data_gen.py to execute the actual projection mathematics natively on the CPU/GPU logic
             b_s_raw, b_a_norm, b_y_target = get_fresh_batch_dataset(
                 buffer_size, bias=0.7)
 
@@ -144,57 +176,64 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
         epoch_raw_loss = 0
         epoch_unbiased_loss = 0
 
+        # Randomize the traversal indices of the huge buffer before batching for smooth stochastic drops.
         indices = torch.randperm(buffer_size, device=device)
 
         for i in range(0, buffer_size, batch_size):
+            # Formulate the localized batch structures in memory.
             batch_idx = indices[i: i + batch_size]
-            b_s = b_s_raw[batch_idx]
-            b_a = b_a_norm[batch_idx]
-            b_y = b_y_target[batch_idx]
+            b_s = b_s_raw[batch_idx]       # State Input
+            b_a = b_a_norm[batch_idx]      # Unsafe Intent Input
+            b_y = b_y_target[batch_idx]    # True Mathematically Projected target Output
 
             optimizer.zero_grad()
 
             def calculate_loss():
-                # 1. Get predictions and internal delta
-                # To be truly precise, we want to penalize the 'delta' output directly
-                # so the network learns that Safe Zone == Zero Correction.
-                
-                # We'll modify the forward pass slightly or access the delta if possible.
-                # For now, we'll use (pred_y - b_a) as the proxy for delta.
+                """
+                Multi-faceted Loss Formulation Function.
+                Because the Action Projection Network needs to have dual-personalities 
+                (Aggressive intervention on dangerous flows, but pristine invisibility on safe flows),
+                we split the loss mathematical pressure into heavily weighted segmented concepts.
+                """
                 pred_y = model(b_s, b_a)
                 
-                # 2. Define the "Hard" Safe Zone Mask
-                # Samples where the supervisor says the action is already 100% safe.
-                # We use a tiny epsilon for float comparison.
+                # ---------------------------------------------------------------------
+                # Loss Factor 1: The "Identity" / "Safe Zone" Pass-through
+                # We identify sample actions that the native physics generator deemed perfectly safe 
+                # (Meaning intent == target output constraint). 
                 is_safe_mask = (torch.abs(b_y - b_a) < 1e-6).float() 
                 
-                # 3. Standard Regression Loss (Global)
-                # This ensures the network follows the supervisor everywhere.
-                unbiased_mse_batch = torch.mean((pred_y - b_y)**2)
-
-                # 4. High-Precision Identity Loss (Targeted)
-                # We only penalize deviations from 'b_a' on samples that are actually safe.
-                # Multiplying by the mask and then taking the mean of the whole batch
-                # keeps the gradient scale stable compared to the global MSE.
+                # We harshly penalize the neural network if it attempts to warp, reshape, or alter
+                # these actions in anyway. It must learn strict identity passthrough.
                 identity_loss = torch.mean(((pred_y - b_a)**2) * is_safe_mask)
                 
-                # 5. Flow-Specific Safety Penalty
-                # Emphasis on the 3 flow dimensions (LF, C5, Out)
+                # ---------------------------------------------------------------------
+                # Loss Factor 2: The Priority Flow-Physics constraints
+                # While the general MSE regression works, our actual flow control limits (LF, C5, Outflow) 
+                # reside in index slots [1, 2, 3] underneath each reactor. We slice this dimension out specifically.
                 prediction_error = pred_y - b_y
                 flow_err = prediction_error.view(-1, env.n_reactors, 4)[:, :, 1:4]
-                loss_safety = torch.mean(flow_err**2)
+                loss_safety = torch.mean(flow_err**2) # Specialized penalty scaling
 
-                # 6. Combined Total Loss (Fixed double-counting)
-                # We increase the weight of identity_loss because the mask 
-                # naturally zeros out many samples, lowering the raw value.
+                # ---------------------------------------------------------------------
+                # Loss Factor 3: Standard Regression Baseline
+                # Makes sure everywhere else broadly trends toward the physical ground truth equations.
+                unbiased_mse_batch = torch.mean((pred_y - b_y)**2)
+
+
+                # ---------------------------------------------------------------------
+                # Final loss accumulation with targeted scaling parameters.
+                # Notice we enforce extreme gravity to `identity_loss` (15.0x) to ensure
+                # the network absolutely never interferes with valid RL intent, which ruins training clarity.
                 total_loss_batch = (
-                    1.0 * unbiased_mse_batch + 
-                    8.0 * loss_safety + 
+                    1.0 *  unbiased_mse_batch + 
+                    8.0 *  loss_safety + 
                     15.0 * identity_loss
                 )
                 
                 return total_loss_batch, unbiased_mse_batch
 
+            # Execute backward accumulation relying on FP16 scaler limits where hardware-available.
             if scaler is not None:
                 with autocast(device_type='cuda'):
                     total_loss, unbiased_mse = calculate_loss()
@@ -206,17 +245,19 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 total_loss.backward()
                 optimizer.step()
 
-            # Step with fractional epoch so warm restarts occur exactly at
-            # epoch multiples of refresh_interval.
+            # The learning rate scheduler expects stepwise fraction updates so that
+            # warm restarts perfectly snap back into place exactly when 'refresh_interval' wraps.
             scheduler.step(epoch + i / steps_per_epoch)
 
             epoch_raw_loss += total_loss.item()
             epoch_unbiased_loss += unbiased_mse.item()
 
+        # Finalize and log epoch metrics locally
         avg_unbiased = epoch_unbiased_loss / (buffer_size / batch_size)
         raw_history.append(epoch_raw_loss / (buffer_size / batch_size))
         unbiased_history.append(avg_unbiased)
 
+        # Plateau Logic: Only check this after minimum warmup phase
         if len(raw_history) >= window_size and epoch >= min_training:
             current_moving_avg = np.mean(raw_history[-window_size:])
 
@@ -226,6 +267,7 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
             else:
                 plateau_counter += 1
 
+        # Convergence Logic check (Count must persist cleanly upwards unbothered)
         if epoch >= min_training and avg_unbiased < early_stop_threshold:
             buffer_success_count += 1
         else:
@@ -247,8 +289,12 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 f"\n[Plateau] No 0.1% improvement for {patience} epochs. Terminating.")
             break
 
+    # Dump the fully crystallized neural constraint mapping to disk.
     torch.save(model.state_dict(), "action_projection_network.pth")
 
+    # ---------------------------------------------------------------------
+    # Verification and Validation Diagnostic Plotting Code
+    # ---------------------------------------------------------------------
     fig, ax1 = plt.subplots(figsize=(10, 6))
     ax2 = ax1.twinx()
 
@@ -280,6 +326,8 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     ax1.set_ylabel("Total Loss", color='blue')
     ax2.set_ylabel("Unbiased MSE", color='red')
 
+    # Utilizing logarithmic scaling makes it infinitely easier to read 
+    # the 1e-4 and 1e-5 asymptotic convergence floor trajectories on standard plotings.
     ax1.set_yscale('log')
     ax2.set_yscale('log')
 
@@ -292,3 +340,4 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
 
 if __name__ == "__main__":
     run_pretraining()
+

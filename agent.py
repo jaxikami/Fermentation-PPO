@@ -216,20 +216,26 @@ class PPO_Agent:
             logprobs, state_values, dist_entropy = self.policy.evaluate(
                 old_states, old_latents)
 
+            # --- ADDING MAPPING PENALTY ---
+            # Penalize the distance between the proposed intent and the corrected action
+            # to reduce the aliasing bottleneck and clarify the gradient.
+            unsafe_action_squashed = torch.tanh(old_latents)
+            safe_action = self.feasibility_net(
+                old_states, unsafe_action_squashed)
+            mapping_penalty = self.valueLoss(
+                unsafe_action_squashed, safe_action.detach())
+
             # 2. Standard PPO Loss Components
             ratios = torch.exp(logprobs - old_logprobs.detach())
             surr1 = ratios * advantages
             surr2 = torch.clamp(ratios, 1 - self.eps_clip,
                                 1 + self.eps_clip) * advantages
 
-            # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy
-            # Mapping penalty removed: it conflicted with SERL shaping in Stage 2/4
-            # by pushing actions toward the feasibility net's stage-unaware manifold.
-            # SERL shaping in the reward now provides the stage-aware correction signal.
+            # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy + mapping penalty
             loss = -torch.min(surr1, surr2) + \
                 0.5 * self.valueLoss(torch.squeeze(state_values), rewards_tensor) - \
-                self.entropy_coeff * dist_entropy
-
+                self.entropy_coeff * dist_entropy + \
+                2.0 * mapping_penalty  # Coefficient to strictly enforce mapping clarity
 
             self.optimizer.zero_grad()
             loss.mean().backward()
@@ -237,4 +243,3 @@ class PPO_Agent:
             self.optimizer.step()
 
         self.policy_old.load_state_dict(self.policy.state_dict())
-

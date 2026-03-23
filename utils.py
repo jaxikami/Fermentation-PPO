@@ -2,16 +2,21 @@ import numpy as np
 import matplotlib.pyplot as plt
 import csv
 
-# --- LOGGING UTILS ---
+"""Utility functions for CSV logging and training/evaluation plotting."""
+
+
+# ---------------- Logging ----------------
 
 
 def initialize_csv(base_name, n_reactors, species_names):
     """
-    Initializes one CSV log file per reactor with a clean column schema:
-      - Identity:   Episode, Total_Reward, Avg_Reward
-      - Material:   Mass, <species × 15>
-      - Reward:     prod, constraint, eff, smoothing, serl_shaping, eth_harvested
-      - Flag:       constraint_violated  (0/1, 1 = any G1/G2/G3 hit this episode)
+        Create one CSV log file per reactor.
+
+        Column groups:
+        - Episode metrics: Episode, Total_Reward, Avg_Reward
+        - Material state: Mass and species concentrations
+        - Reward parts: prod, constraint, eff, smoothing, serl_shaping, eth_harvested
+        - Episode flag: constraint_violated (0/1)
     """
     file_names = [f"reactor_{i+1}_{base_name}" for i in range(n_reactors)]
 
@@ -30,11 +35,13 @@ def initialize_csv(base_name, n_reactors, species_names):
 
 
 def log_to_csv(file_name, data_row):
+    """Append a single row to a reactor CSV file."""
     with open(file_name, mode='a', newline='') as file:
         writer = csv.writer(file)
         writer.writerow(data_row)
 
-# --- PLOTTING UTILS ---
+
+# ---------------- Plotting ----------------
 
 
 STAGE_NAMES = {0: 'C5 Feed', 1: 'LF+C5 Feed',
@@ -43,35 +50,34 @@ STAGE_COLORS = {0: '#4E9AF1', 1: '#F1A14E',
                 2: '#6DBF67', 3: '#E05C5C', 4: '#9B59B6'}
 
 
+def smooth_signal(values, window=7):
+    """Return a simple moving-average smoothed signal."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size < 3 or window <= 1:
+        return arr
+    w = min(window, arr.size)
+    kernel = np.ones(w, dtype=np.float64) / float(w)
+    smoothed = np.convolve(arr, kernel, mode='same')
+    return smoothed
+
+
 def plot_evaluation_results(time_hours, reactor_histories, flows,
                             mass_histories, storage_history, stage_histories,
                             hard_violation_count=0):
     """
-        Save evaluation plots as:
-            1) One PNG per reactor with reactor-specific trajectories.
-            2) One separate total-system summary PNG laid out as 1x2.
+    Save evaluation plots as:
+    1. One PNG per reactor with reactor-specific trajectories.
+    2. One total-system summary PNG.
     """
     n_reactors = len(reactor_histories)
     reactor_colors = plt.cm.tab10(np.linspace(0, 0.9, n_reactors))
 
-    def smooth_signal(values, window=7):
-        arr = np.asarray(values, dtype=np.float64)
-        if arr.size < 3 or window <= 1:
-            return arr
-        w = min(window, arr.size)
-        kernel = np.ones(w, dtype=np.float64) / float(w)
-        smoothed = np.convolve(arr, kernel, mode='same')
-        return smoothed
-
     t = np.array(time_hours)
-    # Stage colour legend entries
     from matplotlib.patches import Patch
     legend_patches = [Patch(color=STAGE_COLORS[s], label=STAGE_NAMES[s])
                       for s in sorted(STAGE_NAMES)]
 
-    # ------------------------------------------------------------------ #
-    # ONE FIGURE PER REACTOR                                             #
-    # ------------------------------------------------------------------ #
+    # One figure per reactor.
     stride = max(1, len(t) // 250)
     t_plot = t[::stride]
 
@@ -80,7 +86,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         fig_r.suptitle(f'Evaluation Detail - Reactor {i+1} (Best Episode)',
                        fontsize=13, fontweight='bold')
 
-        # (0,0) Stage schedule for this reactor
+        # (0,0) Stage schedule
         ax_sched = axes_r[0, 0]
         stages = np.array(stage_histories[i], dtype=int)
         start_idx = 0
@@ -105,7 +111,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                         fontsize='xx-small', ncol=2)
         ax_sched.grid(axis='x', linestyle='--', alpha=0.4)
 
-        # (0,1) Reactor concentrations
+        # (0,1) Concentrations
         ax_conc = axes_r[0, 1]
         ax_conc.plot(t, reactor_histories[i]['Eth'],
                      label='Ethanol', linewidth=1.8)
@@ -123,7 +129,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_conc.legend(fontsize='xx-small', ncol=2)
         ax_conc.grid(True, linestyle='--', alpha=0.4)
 
-        # (1,0) Control flows for this reactor
+        # (1,0) Control flows
         ax_flow = axes_r[1, 0]
         ax_flow.plot(t_plot, smooth_signal(flows[f'LF_{i+1}'])[::stride],
                      label='LF', linewidth=1.8)
@@ -138,7 +144,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_flow.legend(fontsize='x-small')
         ax_flow.grid(True, linestyle='--', alpha=0.4)
 
-        # (1,1) Mass tracking for this reactor
+        # (1,1) Mass tracking
         ax_mass = axes_r[1, 1]
         ax_mass.plot(
             t, mass_histories[i], color=reactor_colors[i], label='Reactor Mass')
@@ -152,14 +158,12 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         fig_r.savefig(f'evaluation_reactor_{i+1}.png', dpi=150)
         plt.close(fig_r)
 
-    # ------------------------------------------------------------------ #
-    # TOTAL SUMMARY FIGURE: 1 x 3                                        #
-    # ------------------------------------------------------------------ #
+    # Total summary figure: 1 x 3.
     fig_total, axes_total = plt.subplots(1, 3, figsize=(18, 5.5))
     fig_total.suptitle('Evaluation Total Summary - Best Episode',
                        fontsize=13, fontweight='bold')
 
-    # (0) Total ethanol mass + storage mass
+    # (0) Total ethanol mass and storage mass
     ax_eth = axes_total[0]
     ax_storage = ax_eth.twinx()
     eth_mass_total = np.zeros(len(t))
@@ -204,7 +208,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_flow_total.legend(fontsize='x-small')
     ax_flow_total.grid(True, linestyle='--', alpha=0.4)
 
-    # (2) Total Hard Violations Bar Chart
+    # (2) Total hard violations
     ax_viol = axes_total[2]
     ax_viol.bar(['Hard\nViolations'], [hard_violation_count],
                 color='maroon', width=0.4)
@@ -219,23 +223,22 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
 
 def plot_training_results(rewards, component_history, window=100):
+    """Save a 3-panel training summary plot."""
     plt.figure(figsize=(12, 10))
 
-    # --- Top: Total Reward ---
+    # Top: total reward
     plt.subplot(3, 1, 1)
     plt.plot(rewards, alpha=0.3, color='gray')
     if len(rewards) >= window:
         avg_rew = np.convolve(rewards, np.ones(window)/window, mode='valid')
         plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
 
-        # Focus y-axis on the moving average specifically so spikes don't hide progress
+        # Keep y-axis focused on trend so spikes do not hide progress.
         pad = (max(avg_rew) - min(avg_rew)) * 0.1
         plt.ylim(min(avg_rew) - max(1.0, pad), max(avg_rew) + max(1.0, pad))
     plt.title("Total Reward")
 
-    # --- Middle: Production Components ---
-    # prod (reward units, ~9/ep) and eth_harvested (kg, ~3e7/ep) are on very
-    # different scales — put eth_harvested on a secondary axis so prod is visible.
+    # Middle: production components on dual axes
     ax1 = plt.subplot(3, 1, 2)
     ax2 = ax1.twinx()
     for k, ax, color, ls in [
@@ -254,10 +257,7 @@ def plot_training_results(rewards, component_history, window=100):
                loc="upper left", fontsize="x-small")
     ax1.set_title("Production Components")
 
-    # --- Bottom: Penalty Components ---
-    # flow_gate_penalty is accumulated raw (sum of per-step values, ~150/ep).
-    # The actual reward penalty applied is 0.001 * per_step_value, so scale
-    # the displayed total by 0.001 to match the other penalties in reward units.
+    # Bottom: penalty components (reward-equivalent scale)
     plt.subplot(3, 1, 3)
     for k in ["constraint", "eff", "smoothing"]:
         if k in component_history and len(component_history[k]) >= window:

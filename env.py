@@ -4,9 +4,10 @@ from tqdm import tqdm
 
 # =============================================================================
 # KINETIC SIMULATION ENGINE
-# This section contains the accelerated numerical integration methods that 
+# This section contains the accelerated numerical integration methods that
 # govern the biological state changes of the reactors across each timestep.
 # =============================================================================
+
 
 def get_main_reactor_config():
     """
@@ -22,27 +23,29 @@ def get_main_reactor_config():
             [(628/3600), (628/3600) * 4, (628/3600) / 2], dtype=np.float64),
     }
 
+
 @njit
 def calculate_rates_numba(C, params):
     """
     Computes the instantaneous biological reaction rates based on current concentrations.
-    
+
     Args:
         C (ndarray): The concentration array for 15 tracking channels.
         params (ndarray): Additional physical parameters (placeholder).
-        
+
     Returns:
         R (ndarray): The rate of change for each respective dimension.
     """
     # Channel indices mapped to physical species
-    i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(15)
+    i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(
+        15)
     eps = 1e-8
 
     # Operating Environment setup
     pH = 5.39
     eta_T = 0.3
     eta_severity = 1.0
-    
+
     # pH decay penalty
     eta_pH = np.exp(-((pH - 5.178044612)**2) / (2 * (1.088854751**2)))
     eta = eta_severity * eta_T * eta_pH
@@ -68,10 +71,14 @@ def calculate_rates_numba(C, params):
     CebX3 = Ceb[2] * (C[i_XS] / C_solid)
 
     # Reaction progression rates
-    r1 = (0.00034 * eta * CebC1 * C[i_CS]) / (1 + (C[i_C]/0.0014) + (C[i_X]/0.1007) + (C[i_G]/0.073) + (C[i_F]/10.0) + (C[i_Eth]/0.15) + eps)
-    r2 = (0.0023 * eta * (CebC1 + CebC2) * C[i_CS]) / (1 + (C[i_C]/132.0) + (C[i_X]/0.029) + (C[i_G]/0.34) + (C[i_F]/10.0) + eps)
-    r3 = (0.07 * eta * Cef[1] * C[i_C]) / (24.3 * (1 + (C[i_X]/201.0) + (C[i_G]/3.9) + (C[i_F]/10.0)) + C[i_C] + eps)
-    r4 = (0.0087 * eta * CebX3 * C[i_XS]) / (1 + (C[i_C]/24.3) + (C[i_X]/201.0) + (C[i_G]/2.34) + (C[i_F]/10.0) + eps)
+    r1 = (0.00034 * eta * CebC1 * C[i_CS]) / (1 + (C[i_C]/0.0014) + (
+        C[i_X]/0.1007) + (C[i_G]/0.073) + (C[i_F]/10.0) + (C[i_Eth]/0.15) + eps)
+    r2 = (0.0023 * eta * (CebC1 + CebC2) * C[i_CS]) / (
+        1 + (C[i_C]/132.0) + (C[i_X]/0.029) + (C[i_G]/0.34) + (C[i_F]/10.0) + eps)
+    r3 = (0.07 * eta * Cef[1] * C[i_C]) / (24.3 * (1 +
+                                                   (C[i_X]/201.0) + (C[i_G]/3.9) + (C[i_F]/10.0)) + C[i_C] + eps)
+    r4 = (0.0087 * eta * CebX3 * C[i_XS]) / (1 + (C[i_C]/24.3) +
+                                             (C[i_X]/201.0) + (C[i_G]/2.34) + (C[i_F]/10.0) + eps)
     r5 = 0.5 * r4
 
     # Biological pH multipliers
@@ -81,17 +88,22 @@ def calculate_rates_numba(C, params):
     # Monod continuous biological limits
     monod_G = C[i_G] / (1.342 + C[i_G] + (C[i_G]**2)/4890.0 + eps)
     eth_inh_G = max(0.0, 1 - (C[i_Eth]/103.0)**1.42)
-    tox_inh_G = (0.75/(0.75+C[i_F])) * (2.74/(2.74+C[i_ACT])) * (2.0/(2.0+C[i_HMF]))
-    qG = (1/0.47) * (0.000318 * pH_G_factor) * C[i_Cell] * monod_G * eth_inh_G * tox_inh_G
+    tox_inh_G = (0.75/(0.75+C[i_F])) * \
+        (2.74/(2.74+C[i_ACT])) * (2.0/(2.0+C[i_HMF]))
+    qG = (1/0.47) * (0.000318 * pH_G_factor) * \
+        C[i_Cell] * monod_G * eth_inh_G * tox_inh_G
 
     monod_X = C[i_X] / (3.4 + C[i_X] + (C[i_X]**2)/81.3 + eps)
     eth_inh_X = max(0.0, 1 - (C[i_Eth]/100.2)**0.608)
-    tox_inh_X = (0.35/(0.35+C[i_F])) * (0.2/(0.2+C[i_ACT])) * (10.0/(10.0+C[i_HMF]))
-    qX = (1/0.4) * (0.00083444 * pH_X_factor) * C[i_Cell] * monod_X * eth_inh_X * tox_inh_X
+    tox_inh_X = (0.35/(0.35+C[i_F])) * \
+        (0.2/(0.2+C[i_ACT])) * (10.0/(10.0+C[i_HMF]))
+    qX = (1/0.4) * (0.00083444 * pH_X_factor) * \
+        C[i_Cell] * monod_X * eth_inh_X * tox_inh_X
 
     # Toxin breakdown rates
     qF = 4.6706E-5 * C[i_Cell] * (C[i_F] / (0.05 + C[i_F] + eps))
-    qHMF = (8.7576E-5 * C[i_Cell] * (C[i_HMF] / (C[i_HMF] + 0.5 + eps))) * (0.25 / (0.25 + C[i_F] + eps))
+    qHMF = (8.7576E-5 * C[i_Cell] * (C[i_HMF] /
+            (C[i_HMF] + 0.5 + eps))) * (0.25 / (0.25 + C[i_F] + eps))
     qACT = 1.2292E-5 * C[i_Cell] * (C[i_ACT] / (C[i_ACT] + 2.5 + eps))
 
     # Compile the 15-channel matrix
@@ -99,12 +111,15 @@ def calculate_rates_numba(C, params):
     R[i_CS], R[i_XS], R[i_LS] = -r1-r2, -r4-r5, 0.0
     R[i_C], R[i_G], R[i_X] = r1-r3, r2+r3-qG, r4-qX
     R[i_F], R[i_Eth], R[i_HMF] = -qF, qG*0.47 + qX*0.4, -qHMF
-    R[i_ACT], R[i_CO2], R[i_AC] = qHMF*0.23392 - qACT, qG*0.47 + qX*0.4 + qACT*0.1, r5
+    R[i_ACT], R[i_CO2], R[i_AC] = qHMF*0.23392 - \
+        qACT, qG*0.47 + qX*0.4 + qACT*0.1, r5
 
     # Yeast cell reproduction/death
     sugar_sum = C[i_G] + C[i_X] + eps
-    R[i_Cell] = ((C[i_G]/sugar_sum)*(qG - 2.6944E-5*C[i_Cell])*0.115 + (C[i_X]/sugar_sum)*(qX - 1.8611E-5*C[i_Cell])*0.162)
+    R[i_Cell] = ((C[i_G]/sugar_sum)*(qG - 2.6944E-5*C[i_Cell]) *
+                 0.115 + (C[i_X]/sugar_sum)*(qX - 1.8611E-5*C[i_Cell])*0.162)
     return R
+
 
 @njit
 def ode_system(C, M, F_in, F_out, Cin, params):
@@ -113,14 +128,15 @@ def ode_system(C, M, F_in, F_out, Cin, params):
     into a single step equation system.
     """
     R = calculate_rates_numba(C, params)
-    
+
     # Concentration changes due to inflow dilution + biological reactions.
     # Outflow strictly removes fluid and mass equally, maintaining identical concentration.
     dCdt = (F_in * (Cin - C)) / (M + 1e-8) + R
-    
+
     # Total mass change
     dMdt = F_in - F_out
     return dCdt, dMdt
+
 
 @njit
 def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
@@ -132,16 +148,19 @@ def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
     m = m_init
     for _ in range(n_steps):
         dc1, dm1 = ode_system(c, m, F_in, F_out, Cin, params)
-        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m + 0.5 * dt * dm1, F_in, F_out, Cin, params)
-        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m + 0.5 * dt * dm2, F_in, F_out, Cin, params)
-        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3, F_in, F_out, Cin, params)
+        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m +
+                              0.5 * dt * dm1, F_in, F_out, Cin, params)
+        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m +
+                              0.5 * dt * dm2, F_in, F_out, Cin, params)
+        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3,
+                              F_in, F_out, Cin, params)
 
         c += (dt / 6.0) * (dc1 + 2.0*dc2 + 2.0*dc3 + dc4)
         m += (dt / 6.0) * (dm1 + 2.0*dm2 + 2.0*dm3 + dm4)
 
         # Enforce strict zero-boundaries
         c = np.maximum(c, 1e-8)
-        m = np.maximum(m, 1.0) 
+        m = np.maximum(m, 1.0)
 
         # Halt upon finding impossible divergence mathematically
         if np.any(np.isnan(c)) or np.max(c) > 3000.0:
@@ -165,7 +184,8 @@ class FermentationEnv:
             return np.full(size, default_value, dtype=np.float64)
         arr = np.array(arr, dtype=np.float64)
         if arr.size > size:
-            raise ValueError(f"Array length {arr.size} exceeds number of reactors {size}.")
+            raise ValueError(
+                f"Array length {arr.size} exceeds number of reactors {size}.")
         if arr.size < size:
             padding = np.full(size - arr.size, default_value, dtype=np.float64)
             arr = np.concatenate([arr, padding])
@@ -188,39 +208,44 @@ class FermentationEnv:
         self.max_flow_out_reac = 5000.0 / 3600.0
 
         # ---------------- Global Resource Pool ----------------
-        self.initial_lf = 300000.0
-        self.initial_c5 = 300000.0
+        self.initial_lf = 2000000.0
+        self.initial_c5 = 600000.0
 
         # Central Storage Hardware Specifications
-        self.S_max = 400000.0        
-        self.S_min = 5000.0          
+        self.S_max = 400000.0
+        self.S_min = 5000.0
         self.S_out_rate = 1500.0 / 3600.0
-        self.S_initial = 350000.0    
+        self.S_initial = 350000.0
 
         # ---------------- Reactor Limits ----------------
         self.Mmax = self._array_expand(Mmax, 220000.0, self.n_reactors)
-        self.max_flow_LF = self._array_expand(max_flow_LF, (2487/3600), self.n_reactors)
-        self.max_flow_C5 = self._array_expand(max_flow_C5, (628/3600), self.n_reactors)
+        self.max_flow_LF = self._array_expand(
+            max_flow_LF, (2487/3600), self.n_reactors)
+        self.max_flow_C5 = self._array_expand(
+            max_flow_C5, (628/3600), self.n_reactors)
 
         # ---------------- Tracked Species Definition ----------------
-        self.species_names = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F', 'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
+        self.species_names = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F',
+                              'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
         self.idx = {name: i for i, name in enumerate(self.species_names)}
 
         # ---------------- Feed Flow Properties ----------------
         self.C_C5 = np.zeros(15)
-        _C5_vals = {'CS': 1.2, 'XS': 0.5, 'LS': 0.7, 'G': 10.0, 'X': 29.7, 'F': 0.5, 'AC': 4.1, 'ACT': 0.1, 'HMF': 0.3}
+        _C5_vals = {'CS': 1.2, 'XS': 0.5, 'LS': 0.7, 'G': 10.0,
+                    'X': 29.7, 'F': 0.5, 'AC': 4.1, 'ACT': 0.1, 'HMF': 0.3}
         for k, v in _C5_vals.items():
             self.C_C5[self.idx[k]] = v
 
         self.C_LF = np.zeros(15)
-        _LF_vals = {'CS': 50.0, 'XS': 1.0, 'LS': 78.0, 'G': 98.0, 'X': 59.0, 'F': 0.2, 'E': 4.9, 'AC': 16.0, 'ACT': 0.1, 'HMF': 0.1, 'Base': 8.6}
+        _LF_vals = {'CS': 50.0, 'XS': 1.0, 'LS': 78.0, 'G': 98.0, 'X': 59.0,
+                    'F': 0.2, 'E': 4.9, 'AC': 16.0, 'ACT': 0.1, 'HMF': 0.1, 'Base': 8.6}
         for k, v in _LF_vals.items():
             self.C_LF[self.idx[k]] = v
 
         # ---------------- Time Credit and Flow Integration ----------------
         self.base_credits = np.array([10.0, 60.0, 120.0, 70.0, 2.0])
         self.time_step_duration = 3600.0
-        
+
         # Integration fidelity based on system stability
         self.n_inner_steps_unstable = 60
         self.n_inner_steps_stable = 40
@@ -245,7 +270,7 @@ class FermentationEnv:
 
         self.max_steps = 600
         self.params = np.zeros(1)
-        
+
         self.reset()
 
     def reset(self):
@@ -300,8 +325,10 @@ class FermentationEnv:
 
         # 4. Normalize Stage Credits
         # Calculates the percentage of credit remaining relative to the base credit for the CURRENT stage.
-        current_base_credits = self.base_credits[self.current_stage].reshape(-1, 1)
-        norm_credit_rem = (self.stage_credits.reshape(-1, 1) / current_base_credits)
+        current_base_credits = self.base_credits[self.current_stage].reshape(
+            -1, 1)
+        norm_credit_rem = (
+            self.stage_credits.reshape(-1, 1) / current_base_credits)
 
         # 5. Normalize Central Storage Mass
         norm_S = np.array([self.S_mass / self.S_max])
@@ -311,7 +338,8 @@ class FermentationEnv:
         norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
 
         # --- Grouping Per Reactor ---
-        reactor_states = np.hstack([norm_C, norm_M, norm_stage, norm_credit_rem])
+        reactor_states = np.hstack(
+            [norm_C, norm_M, norm_stage, norm_credit_rem])
 
         # Flatten reactor states and append global storage + resource states
         state = np.concatenate([
@@ -399,7 +427,7 @@ class FermentationEnv:
                 a_reshaped[i, 1] = 0.0
                 a_reshaped[i, 2] = 0.0
                 a_reshaped[i, 3] = 0.0
-                multipliers[i] = 1.0 
+                multipliers[i] = 1.0
 
         # Master Stock Constraint check
         if self.total_lf <= 0:
@@ -410,7 +438,8 @@ class FermentationEnv:
         # Assess awareness gap between intent and logical reality
         original_mults = (original_a_reshaped[:, 0] * 1.5) + 0.5
         mults_penalty = np.mean((original_mults - multipliers)**2)
-        flow_penalty = np.mean((original_a_reshaped[:, 1:] - a_reshaped[:, 1:])**2)
+        flow_penalty = np.mean(
+            (original_a_reshaped[:, 1:] - a_reshaped[:, 1:])**2)
         flow_gate_penalty = mults_penalty + flow_penalty
 
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
@@ -444,10 +473,13 @@ class FermentationEnv:
             f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
             f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
 
-            max_possible_f = max(0.0, (self.M[i] - 10.0) / self.time_step_duration)
-            f_out_reac = min(a_reshaped[i, 3] * self.max_flow_out_reac, max_possible_f)
+            max_possible_f = max(
+                0.0, (self.M[i] - 10.0) / self.time_step_duration)
+            f_out_reac = min(a_reshaped[i, 3] *
+                             self.max_flow_out_reac, max_possible_f)
 
-            total_harvested_eth += (f_out_reac * self.C[i, self.idx['Eth']]) * self.time_step_duration
+            total_harvested_eth += (f_out_reac *
+                                    self.C[i, self.idx['Eth']]) * self.time_step_duration
             total_reactor_outflow += f_out_reac
 
             act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
@@ -458,22 +490,25 @@ class FermentationEnv:
             f_lf_act = act_lf_mass / self.time_step_duration
             f_c5_act = act_c5_mass / self.time_step_duration
 
-            Cin = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / (f_lf_act + f_c5_act) if (f_lf_act + f_c5_act) > 0 else np.zeros(15)
+            Cin = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / (f_lf_act +
+                                                                   f_c5_act) if (f_lf_act + f_c5_act) > 0 else np.zeros(15)
 
-            c_new, m_new, unstable = integrate_rk4(self.C[i], self.M[i], (f_lf_act + f_c5_act), f_out_reac, Cin, self.params, simulation_dt, current_n_steps)
+            c_new, m_new, unstable = integrate_rk4(self.C[i], self.M[i], (
+                f_lf_act + f_c5_act), f_out_reac, Cin, self.params, simulation_dt, current_n_steps)
             self.C[i], self.M[i] = c_new, m_new
             if unstable:
                 instability_detected = True
 
         # ==================== Phase 4: Tank Storage Update ====================
-        self.S_mass += (total_reactor_outflow * self.time_step_duration - self.S_out_rate * self.time_step_duration)
+        self.S_mass += (total_reactor_outflow * self.time_step_duration -
+                        self.S_out_rate * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
-        prod_reward = 0.5 * (total_harvested_eth / 1e6)
+        prod_reward = 0.1 * (total_harvested_eth / 1e6)
 
         barrier_coef = 0.005
-        spike_coef = 0.1   
+        spike_coef = 0.1
         barrier_sum = 0.0
         spike_sum = 0.0
         constraint_violated = False
@@ -482,7 +517,7 @@ class FermentationEnv:
         # Physical capacity barriers
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
-            
+
             # Prevent overflow edge-crashes
             if 0.95 < m_ratio < 1.0:
                 barrier_sum += barrier_coef * (-np.log(1.0 - m_ratio + 1e-6))
@@ -494,22 +529,28 @@ class FermentationEnv:
             # Prevent drawing dead-dry
             kg_above_floor = self.M[i] - 10.0
             if 0.0 < kg_above_floor < 500.0:
-                barrier_sum += barrier_coef * (-np.log(kg_above_floor / 500.0 + 1e-6))
+                barrier_sum += barrier_coef * \
+                    (-np.log(kg_above_floor / 500.0 + 1e-6))
             elif self.M[i] < 9.99:
-                spike_sum += spike_coef * (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
+                spike_sum += spike_coef * \
+                    (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
                 violation_id = 2
 
         # Central Hub Boundaries
         storage_warning_band = 0.05 * self.S_max
-        storage_underflow_violation = max(0.0, (self.S_min - self.S_mass) / self.S_max)
-        storage_overflow_violation = max(0.0, (self.S_mass - self.S_max) / self.S_max)
+        storage_underflow_violation = max(
+            0.0, (self.S_min - self.S_mass) / self.S_max)
+        storage_overflow_violation = max(
+            0.0, (self.S_mass - self.S_max) / self.S_max)
 
         kg_above_smin = self.S_mass - self.S_min
         if 0.0 < kg_above_smin < storage_warning_band:
-            barrier_sum += barrier_coef * (-np.log(kg_above_smin / storage_warning_band + 1e-6))
+            barrier_sum += barrier_coef * \
+                (-np.log(kg_above_smin / storage_warning_band + 1e-6))
         elif self.S_mass < self.S_min:
-            spike_sum += spike_coef * (1.0 + (self.S_min - self.S_mass) / self.S_max)
+            spike_sum += spike_coef * \
+                (1.0 + (self.S_min - self.S_mass) / self.S_max)
             constraint_violated = True
             violation_id = 3
 
@@ -517,13 +558,16 @@ class FermentationEnv:
         if 0.95 < s_ratio < 1.0:
             barrier_sum += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
         elif self.S_mass >= self.S_max:
-            spike_sum += spike_coef * (1.0 + (self.S_mass - self.S_max) / self.S_max)
+            spike_sum += spike_coef * \
+                (1.0 + (self.S_mass - self.S_max) / self.S_max)
             constraint_violated = True
             violation_id = 4
 
-        # Continuous Lagrangian dual spaces shaping 
-        lagrange_underflow = max(0.0, storage_underflow_violation - self.storage_lambda_target_slack)
-        lagrange_overflow = max(0.0, storage_overflow_violation - self.storage_lambda_target_slack)
+        # Continuous Lagrangian dual spaces shaping
+        lagrange_underflow = max(
+            0.0, storage_underflow_violation - self.storage_lambda_target_slack)
+        lagrange_overflow = max(
+            0.0, storage_overflow_violation - self.storage_lambda_target_slack)
 
         storage_lagrange_penalty = (
             self.storage_underflow_lambda * lagrange_underflow +
@@ -533,16 +577,22 @@ class FermentationEnv:
         if self.lagrange_updates_enabled:
             # Shift Lagrangian weights depending on if we are exceeding slack levels
             if lagrange_underflow > 0.0:
-                new_u = (self.storage_underflow_lambda + self.storage_underflow_lambda_lr * lagrange_underflow)
+                new_u = (self.storage_underflow_lambda +
+                         self.storage_underflow_lambda_lr * lagrange_underflow)
             else:
-                new_u = self.storage_underflow_lambda * (1.0 - self.storage_lambda_decay)
-            self.storage_underflow_lambda = min(self.storage_lambda_max, max(0.0, new_u))
+                new_u = self.storage_underflow_lambda * (
+                    1.0 - self.storage_lambda_decay)
+            self.storage_underflow_lambda = min(
+                self.storage_lambda_max, max(0.0, new_u))
 
             if lagrange_overflow > 0.0:
-                new_o = (self.storage_overflow_lambda + self.storage_overflow_lambda_lr * lagrange_overflow)
+                new_o = (self.storage_overflow_lambda +
+                         self.storage_overflow_lambda_lr * lagrange_overflow)
             else:
-                new_o = self.storage_overflow_lambda * (1.0 - self.storage_lambda_decay)
-            self.storage_overflow_lambda = min(self.storage_lambda_max, max(0.0, new_o))
+                new_o = self.storage_overflow_lambda * (
+                    1.0 - self.storage_lambda_decay)
+            self.storage_overflow_lambda = min(
+                self.storage_lambda_max, max(0.0, new_o))
 
         # Soft boundary on feedstock
         lf_ratio = self.total_lf / self.initial_lf
@@ -553,24 +603,27 @@ class FermentationEnv:
             barrier_sum += barrier_coef * (-np.log(c5_ratio + 0.001))
 
         constraint_penalty = barrier_sum * 0.25 + spike_sum + storage_lagrange_penalty
-        
+
         # Penalize lazy harvesting
         eff_penalty = 0.0
         for i in range(self.n_reactors):
             if self.current_stage[i] == 3:
-                eff_penalty += 0.0005 
+                eff_penalty += 0.0005
 
         # Smooth erratic control actions
-        current_flow_action = a_clipped.reshape(self.n_reactors, 4)[:, 1:4].reshape(-1)
-        smoothing_penalty = self.smoothing_coef * np.mean(np.square(current_flow_action - self.prev_flow_action))
+        current_flow_action = a_clipped.reshape(self.n_reactors, 4)[
+            :, 1:4].reshape(-1)
+        smoothing_penalty = self.smoothing_coef * \
+            np.mean(np.square(current_flow_action - self.prev_flow_action))
         self.prev_flow_action = current_flow_action.copy()
 
         # Fold in logical SE-RL penalty
         serl_shaping = 0.001 * flow_gate_penalty
 
-        total_reward = prod_reward - (smoothing_penalty + eff_penalty + constraint_penalty + serl_shaping)
+        total_reward = prod_reward - \
+            (smoothing_penalty + eff_penalty + constraint_penalty + serl_shaping)
         self.time_step_count += 1
-        
+
         # Episode completion logic
         done = (self.time_step_count >= self.max_steps or instability_detected)
         hard_violation = instability_detected or constraint_violated

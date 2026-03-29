@@ -289,8 +289,8 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 f"\n[Plateau] No 0.1% improvement for {patience} epochs. Terminating.")
             break
 
-    # Dump the fully crystallized neural constraint mapping to disk.
-    torch.save(model.state_dict(), "action_projection_network.pth")
+    os.makedirs("policy", exist_ok=True)
+    torch.save(model.state_dict(), os.path.join("policy", "action_projection_network.pth"))
 
     # ---------------------------------------------------------------------
     # Verification and Validation Diagnostic Plotting Code
@@ -334,7 +334,8 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     plt.title("Safeguard Convergence: 500-Epoch Moving Averages")
     ax1.grid(True, which="both", linestyle="--", alpha=0.5)
     plt.tight_layout()
-    plt.savefig("manifold_convergence.png")
+    os.makedirs("image", exist_ok=True)
+    plt.savefig(os.path.join("image", "manifold_convergence.png"))
     plt.close()
 
 

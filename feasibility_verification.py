@@ -33,13 +33,14 @@ def run_synchronized_stress_test(num_test_samples=5000):
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
         
     # Standard safety check: ensure the pretrain loop has actually been executed
-    if not os.path.exists("action_projection_network.pth"):
+    model_path = os.path.join("policy", "action_projection_network.pth")
+    if not os.path.exists(model_path):
         print("❌ Error: Missing weights. Run pretrain_loop.py first.")
         return
 
     # Load previously crystallized boundary weights
     safeguard.load_state_dict(torch.load(
-        "action_projection_network.pth", map_location=device, weights_only=True))
+        model_path, map_location=device, weights_only=True))
         
     # CRITICAL: Put model into eval mode to disable any residual dropout/batchnorm artifacts
     safeguard.eval()

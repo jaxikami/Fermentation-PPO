@@ -20,7 +20,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # ---------------- Run configuration ----------------
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
-MODEL_PATH = 'fermentation_multi_ppo.pth'
+MODEL_PATH = os.path.join('policy', 'fermentation_multi_ppo.pth')
 LOG_FILE = "training_log.csv"
 n_reactors = 3
 
@@ -295,7 +295,9 @@ def train():
             if avg_reward > best_avg_reward + min_improvement:
                 best_avg_reward = avg_reward
                 no_improve_count = 0
-                torch.save(agent.policy.state_dict(), f"best_{MODEL_PATH}")
+                os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), f"best_{os.path.basename(MODEL_PATH)}")
+                torch.save(agent.policy.state_dict(), best_model_path)
             else:
                 no_improve_count += 1
 
@@ -324,6 +326,7 @@ def train():
                       f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
+    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     torch.save(agent.policy.state_dict(), MODEL_PATH)
     plot_training_results(all_rewards, full_comp_history)
     run_evaluation(env, agent)

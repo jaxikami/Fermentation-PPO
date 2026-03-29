@@ -1,6 +1,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import csv
+import os
 
 """Utility functions for CSV logging and training/evaluation plotting."""
 
@@ -18,7 +19,10 @@ def initialize_csv(base_name, n_reactors, species_names):
         - Reward parts: prod, constraint, eff, smoothing, serl_shaping, eth_harvested
         - Episode flag: constraint_violated (0/1)
     """
-    file_names = [f"reactor_{i+1}_{base_name}" for i in range(n_reactors)]
+    file_names = [os.path.join(
+        "csv", f"reactor_{i+1}_{base_name}") for i in range(n_reactors)]
+
+    os.makedirs("csv", exist_ok=True)
 
     material_headers = ['Mass'] + list(species_names)
     reward_headers = ['prod', 'constraint', 'eff', 'smoothing',
@@ -70,6 +74,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     2. One total-system summary PNG.
     """
     n_reactors = len(reactor_histories)
+    os.makedirs("image", exist_ok=True)
     reactor_colors = plt.cm.tab10(np.linspace(0, 0.9, n_reactors))
 
     t = np.array(time_hours)
@@ -155,7 +160,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_mass.grid(True, linestyle='--', alpha=0.4)
 
         fig_r.tight_layout()
-        fig_r.savefig(f'evaluation_reactor_{i+1}.png', dpi=150)
+        fig_r.savefig(os.path.join(
+            "image", f'evaluation_reactor_{i+1}.png'), dpi=150)
         plt.close(fig_r)
 
     # Total summary figure: 1 x 3.
@@ -218,7 +224,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
 
     fig_total.tight_layout()
-    fig_total.savefig('evaluation_total.png', dpi=150)
+    fig_total.savefig(os.path.join("image", 'evaluation_total.png'), dpi=150)
     plt.close(fig_total)
 
 
@@ -272,5 +278,6 @@ def plot_training_results(rewards, component_history, window=100):
     plt.title("Penalty Components (reward-equivalent units)")
 
     plt.tight_layout()
-    plt.savefig('training_results.png')
+    os.makedirs("image", exist_ok=True)
+    plt.savefig(os.path.join("image", 'training_results.png'))
     plt.close()

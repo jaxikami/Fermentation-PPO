@@ -154,14 +154,14 @@ class PPO_Agent:
         self.feasibility_net = ActionProjectionNetwork(
             state_dim, action_dim).to(device)
 
-        if os.path.exists("action_projection_network.pth"):
+        if os.path.exists(os.path.join("policy", "action_projection_network.pth")):
             self.feasibility_net.load_state_dict(torch.load(
-                "action_projection_network.pth", map_location=device, weights_only=True))
+                os.path.join("policy", "action_projection_network.pth"), map_location=device, weights_only=True))
             self.feasibility_net.eval()
             print("Successfully loaded Action Projection Network.")
         else:
             print(
-                "WARNING: action_projection_network.pth not found. Actions will be unmapped.")
+                "WARNING: action_projection_network.pth not found in policy folder. Actions will be unmapped.")
 
         self.valueLoss = nn.SmoothL1Loss()
 

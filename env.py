@@ -191,8 +191,9 @@ class FermentationEnv:
             arr = np.concatenate([arr, padding])
         return arr
 
-    def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None):
+    def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None, control_action_interval=5):
         # ---------------- Core dimensions ----------------
+        self.control_action_interval = control_action_interval
         self.n_reactors = n_reactors
         self.max_stage_time = 150.0
         self.n_stage = 5
@@ -394,7 +395,7 @@ class FermentationEnv:
         self.storage_underflow_lambda = state_dict['storage_underflow_lambda']
         self.storage_overflow_lambda = state_dict['storage_overflow_lambda']
 
-    def step(self, action):
+    def _step_internal(self, action, is_first=True):
         """
         Executes a 1-hour interval simulation given an Agent Flow Request.
         Integrates biology, time credits, penalty scaling, and Lagrangian constraints.
@@ -611,11 +612,14 @@ class FermentationEnv:
                 eff_penalty += 0.0005
 
         # Smooth erratic control actions
-        current_flow_action = a_clipped.reshape(self.n_reactors, 4)[
-            :, 1:4].reshape(-1)
-        smoothing_penalty = self.smoothing_coef * \
-            np.mean(np.square(current_flow_action - self.prev_flow_action))
-        self.prev_flow_action = current_flow_action.copy()
+        if is_first:
+            current_flow_action = a_clipped.reshape(self.n_reactors, 4)[
+                :, 1:4].reshape(-1)
+            smoothing_penalty = self.smoothing_coef * \
+                np.mean(np.square(current_flow_action - self.prev_flow_action))
+            self.prev_flow_action = current_flow_action.copy()
+        else:
+            smoothing_penalty = 0.0
 
         # Fold in logical SE-RL penalty
         serl_shaping = 0.001 * flow_gate_penalty
@@ -646,3 +650,91 @@ class FermentationEnv:
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), total_reward, done, info
+
+    def step(self, action):
+        """
+        Outer step function that repeats the agent's action for 'control_action_interval' hours.
+        """
+        total_prod = 0.0
+        total_constraint = 0.0
+        total_smoothing = 0.0
+        total_eff = 0.0
+        total_reward = 0.0
+        
+        total_harvested_eth_accum = 0.0
+        
+        max_storage_overflow = 0.0
+        max_storage_underflow = 0.0
+        
+        lagrange_penalty_accum = 0.0
+        flow_gate_penalty_accum = 0.0
+        
+        hard_violation_accum = False
+        constraint_violated_accum = False
+        violation_id_accum = 0
+        
+        actual_a_reshaped_first = None
+        lf_remaining_last = 0.0
+        c5_remaining_last = 0.0
+
+        steps_completed = 0  # Track actual ticks executed (may be < interval if done fires early)
+        for idx in range(self.control_action_interval):
+            state, reward, done, info = self._step_internal(action, is_first=(idx == 0))
+            steps_completed += 1
+
+            total_prod += info.get("prod", 0.0)
+            total_constraint += info.get("constraint", 0.0)
+            total_smoothing += info.get("smoothing", 0.0)
+            total_eff += info.get("eff", 0.0)
+            total_reward += reward
+
+            total_harvested_eth_accum += info.get("eth_harvested", 0.0)
+
+            # Track worst-case violation magnitude seen across any sub-step
+            max_storage_overflow = max(max_storage_overflow, info.get("storage_overflow_violation", 0.0))
+            max_storage_underflow = max(max_storage_underflow, info.get("storage_underflow_violation", 0.0))
+
+            # Accumulate penalties — will be normalised below
+            lagrange_penalty_accum += info.get("storage_lagrange_penalty", 0.0)
+            flow_gate_penalty_accum += info.get("flow_gate_penalty", 0.0)
+
+            hard_violation_accum = hard_violation_accum or info.get("hard_violation", False)
+            constraint_violated_accum = constraint_violated_accum or info.get("constraint_violated", False)
+            if info.get("violation_id", 0) > 0:
+                violation_id_accum = max(violation_id_accum, info["violation_id"])
+
+            lf_remaining_last = info.get("lf_remaining", 0.0)
+            c5_remaining_last = info.get("c5_remaining", 0.0)
+
+            if idx == 0:
+                actual_a_reshaped_first = info.get("actual_a_reshaped")
+
+            if done:
+                break
+
+        # Normalise additive penalty terms by the number of completed inner steps.
+        # The Lagrangian dual updates fire every 1-hour tick, so without this division
+        # the constraint pressure seen by the PPO gradient would grow ~5x versus the
+        # original 1-hour control regime, destabilising learning.
+        norm = max(steps_completed, 1)
+        info_out = {
+            "prod": total_prod,
+            "constraint": total_constraint,
+            "smoothing": total_smoothing,
+            "eff": total_eff,
+            "eth_harvested": total_harvested_eth_accum,
+            "lf_remaining": lf_remaining_last,
+            "c5_remaining": c5_remaining_last,
+            "storage_overflow_violation": float(max_storage_overflow),
+            "storage_underflow_violation": float(max_storage_underflow),
+            "hard_violation": hard_violation_accum,
+            "constraint_violated": constraint_violated_accum,
+            "violation_id": violation_id_accum,
+            "actual_a_reshaped": actual_a_reshaped_first,
+            # Divide by steps_completed so per-decision magnitude stays consistent
+            # with the original 1-hour control regime regardless of interval length.
+            "flow_gate_penalty": float(flow_gate_penalty_accum / norm),
+            "storage_lagrange_penalty": float(lagrange_penalty_accum / norm),
+        }
+
+        return state, total_reward, done, info_out

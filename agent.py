@@ -12,25 +12,36 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 class ActionProjectionNetwork(nn.Module):
     """
-    A Neural Network that projects unsafe actions back into the safe operational region
-    for the multi-reactor FermentationEnv.
+    A Neural Network that acts as a deterministic safety mapping layer (Safe RL).
+    Instead of forcing the RL agent to discover hard physical constraints through trial and error
+    (which can be disastrous in high-stakes bioreactors), this network intercepts 
+    an unsafe 'intent' action, fuses it with the current physical state, and mathematically 
+    projects it back to the nearest safe operational boundary.
     """
 
     def __init__(self, state_dim, action_dim, latent_dim=256):
         super(ActionProjectionNetwork, self).__init__()
 
+        # Fusion layer: The agent's raw requested nominal action and the Environment's current physical state
+        # are concatenated because "Safeness" is entirely conditionally state-dependent.
         self.input_layer = nn.Linear(state_dim + action_dim, latent_dim)
 
+        # Residual Block: We utilize a skip-connection mapping. This allows the network to easily 
+        # learn the "Identity" mapping (where safe actions remain completely untouched) by 
+        # pushing the residual weights near zero, preserving uncorrupted gradients.
         self.res_block1 = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim),
-            nn.ELU(),
+            nn.ELU(),  # ELU handles negative continuous values smoother than strict ReLU
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim)
         )
 
+        # Output boundary correction delta map
         self.final_layer = nn.Linear(latent_dim, action_dim)
 
+        # Explicitly initialize the final layer weights incredibly close to 0 so the network 
+        # intrinsically begins its lifetime defaulting to an Identity mapping before learning limits.
         nn.init.uniform_(self.final_layer.weight, -1e-2, 1e-2)
         nn.init.constant_(self.final_layer.bias, 0)
         self.elu = nn.ELU()
@@ -67,21 +78,28 @@ class PPOMemory:
 
 
 class ActorCritic(nn.Module):
+    """
+    Continuous Multi-Agent Actor-Critic network architecture.
+    Unlike standard PPO actors that output an executable action directly, this SP-RL 
+    (Safely Projected RL) variant outputs a raw, unconstrained Latent Intent (z). 
+    This abstract intent is passed to the Projection network downstream.
+    """
     def __init__(self, state_dim, action_dim, latent_dim):
         super(ActorCritic, self).__init__()
         self.current_log_std_max = 0.0
         self.LOG_STD_MIN = -2.0
         self.latent_dim = latent_dim
 
-        # Actor: Shared layers
+        # Actor: Shared layers extracting generalized kinematic state features
         self.actor_base = nn.Sequential(
             nn.Linear(state_dim, 512), nn.ReLU(),
             nn.Linear(512, 256), nn.ReLU(),
             nn.Linear(256, 128), nn.ReLU()
         )
 
-        # Mean of the latent intent (z)
+        # Generates the Mean (Mu) of the unconstrained Gaussian latent intent space
         self.actor_latent_mean = nn.Linear(128, latent_dim)
+        # Trainable log standard deviation defining exploratory noise boundaries (sigma)
         self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
         # Critic: Estimating Value
@@ -127,6 +145,11 @@ class ActorCritic(nn.Module):
 
 
 class PPO_Agent:
+    """
+    Advanced Proximal Policy Optimization (PPO) agent fused with Action Projection.
+    Manages identical memory rollout collection, GAE advantage updates, and orchestrates 
+    surrogate clipping, whilst uniquely mapping latent intents into safe real-world flows.
+    """
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff, latent_dim=12):
         self.gamma = gamma
         self.eps_clip = eps_clip

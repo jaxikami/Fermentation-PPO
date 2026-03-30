@@ -7,7 +7,11 @@ from tqdm import tqdm
 # =============================================================================
 
 def get_main_reactor_config():
-    """Defines the structural capacities for the heterogeneous 3-reactor setup."""
+    """
+    Defines the structural capacities for the heterogeneous 3-reactor setup.
+    Returns:
+        Dictionary containing arrays for maximum mass and flow limits.
+    """
     return {
         'Mmax': np.array([220000.0, 220000.0, 220000.0], dtype=np.float64),
         'max_flow_LF': np.array(
@@ -18,16 +22,30 @@ def get_main_reactor_config():
 
 @njit
 def calculate_rates_numba(C, params):
+    """
+    Computes the instantaneous biological reaction rates based on current concentrations.
+
+    Args:
+        C (ndarray): The concentration array for 15 tracking channels.
+        params (ndarray): Additional physical parameters (placeholder).
+
+    Returns:
+        R (ndarray): The rate of change for each respective dimension.
+    """
+    # Channel indices mapped to physical species
     i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(15)
     eps = 1e-8
 
+    # Operating Environment setup
     pH = 5.39
     eta_T = 0.3
     eta_severity = 1.0
 
+    # pH decay penalty
     eta_pH = np.exp(-((pH - 5.178044612)**2) / (2 * (1.088854751**2)))
     eta = eta_severity * eta_T * eta_pH
 
+    # Solid dissolution interactions
     C_E_total = C[i_E]
     C_solid = C[i_CS] + C[i_XS] + C[i_LS] + eps
     Ce = np.array([0.5 * C_E_total, 0.3 * C_E_total, 0.2 * C_E_total])
@@ -57,9 +75,11 @@ def calculate_rates_numba(C, params):
                                              (C[i_X]/201.0) + (C[i_G]/2.34) + (C[i_F]/10.0) + eps)
     r5 = 0.5 * r4
 
+    # Biological pH multipliers
     pH_G_factor = np.exp(-((pH - 5.3887586428)**2) / (2 * (0.0096983961**2)))
     pH_X_factor = np.exp(-((pH - 5.3752378194)**2) / (2 * (0.0093149827**2)))
 
+    # Monod continuous biological limits
     monod_G = C[i_G] / (1.342 + C[i_G] + (C[i_G]**2)/4890.0 + eps)
     eth_inh_G = max(0.0, 1 - (C[i_Eth]/103.0)**1.42)
     tox_inh_G = (0.75/(0.75+C[i_F])) * \
@@ -74,11 +94,13 @@ def calculate_rates_numba(C, params):
     qX = (1/0.4) * (0.00083444 * pH_X_factor) * \
         C[i_Cell] * monod_X * eth_inh_X * tox_inh_X
 
+    # Toxin breakdown rates
     qF = 4.6706E-5 * C[i_Cell] * (C[i_F] / (0.05 + C[i_F] + eps))
     qHMF = (8.7576E-5 * C[i_Cell] * (C[i_HMF] /
             (C[i_HMF] + 0.5 + eps))) * (0.25 / (0.25 + C[i_F] + eps))
     qACT = 1.2292E-5 * C[i_Cell] * (C[i_ACT] / (C[i_ACT] + 2.5 + eps))
 
+    # Compile the 15-channel matrix
     R = np.zeros(15)
     R[i_CS], R[i_XS], R[i_LS] = -r1-r2, -r4-r5, 0.0
     R[i_C], R[i_G], R[i_X] = r1-r3, r2+r3-qG, r4-qX
@@ -86,6 +108,7 @@ def calculate_rates_numba(C, params):
     R[i_ACT], R[i_CO2], R[i_AC] = qHMF*0.23392 - \
         qACT, qG*0.47 + qX*0.4 + qACT*0.1, r5
 
+    # Yeast cell reproduction/death
     sugar_sum = C[i_G] + C[i_X] + eps
     R[i_Cell] = ((C[i_G]/sugar_sum)*(qG - 2.6944E-5*C[i_Cell]) *
                  0.115 + (C[i_X]/sugar_sum)*(qX - 1.8611E-5*C[i_Cell])*0.162)
@@ -93,13 +116,26 @@ def calculate_rates_numba(C, params):
 
 @njit
 def ode_system(C, M, F_in, F_out, Cin, params):
+    """
+    Combines the biological reactions and the fluid dynamics (inflow dilution)
+    into a single step equation system.
+    """
     R = calculate_rates_numba(C, params)
+
+    # Concentration changes due to inflow dilution + biological reactions.
+    # Outflow strictly removes fluid and mass equally, maintaining identical concentration.
     dCdt = (F_in * (Cin - C)) / (M + 1e-8) + R
+
+    # Total mass change
     dMdt = F_in - F_out
     return dCdt, dMdt
 
 @njit
 def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
+    """
+    Runge-Kutta 4th Order numerical integrator.
+    Steps through continuous time mathematically to output final states.
+    """
     c = c_init.copy()
     m = m_init
     for _ in range(n_steps):
@@ -114,9 +150,11 @@ def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
         c += (dt / 6.0) * (dc1 + 2.0*dc2 + 2.0*dc3 + dc4)
         m += (dt / 6.0) * (dm1 + 2.0*dm2 + 2.0*dm3 + dm4)
 
+        # Enforce strict zero-boundaries
         c = np.maximum(c, 1e-8)
         m = np.maximum(m, 1.0)
 
+        # Halt upon finding impossible divergence mathematically
         if np.any(np.isnan(c)) or np.max(c) > 3000.0:
             return c, m, True
 
@@ -129,8 +167,10 @@ def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
 
 class FermentationEnvBench:
     """
-    Standard RL baseline environment stripping out all rule-based logical limits and 
-    soft heuristic shaping (like Lagrangian multipliers).
+    Standard RL baseline environment for benchmarking against the Safe RL setup.
+    Manages state framing, observation generation, and reward shaping with
+    soft numerical penalties only — no rule-based stage overrides (SE-RL) and
+    no Lagrangian dual-space constraint shaping.
     """
     @staticmethod
     def _array_expand(arr, default_value, size):
@@ -145,33 +185,46 @@ class FermentationEnvBench:
             arr = np.concatenate([arr, padding])
         return arr
 
-    def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None):
+    def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None, control_action_interval=5):
+        # ---------------- Core dimensions ----------------
+        self.control_action_interval = control_action_interval
         self.n_reactors = n_reactors
         self.max_stage_time = 150.0
         self.n_stage = 5
 
+        # RL Agent Input Dimensionality Layout:
+        # [15 Chemical Channels + 1 Mass + 1 Stage Identifier + 1 Time Credit] = 18 per reactor.
+        # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
         self.stateDim = (18 * self.n_reactors) + 3
+
+        # RL Agent Output Dimensionality:
+        # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Drain]
         self.actionDim = 4 * self.n_reactors
         self.max_flow_out_reac = 5000.0 / 3600.0
 
+        # ---------------- Global Resource Pool ----------------
         self.initial_lf = 2000000.0
         self.initial_c5 = 600000.0
 
+        # Central Storage Hardware Specifications
         self.S_max = 400000.0
         self.S_min = 5000.0
         self.S_out_rate = 1500.0 / 3600.0
         self.S_initial = 350000.0
 
+        # ---------------- Reactor Limits ----------------
         self.Mmax = self._array_expand(Mmax, 220000.0, self.n_reactors)
         self.max_flow_LF = self._array_expand(
             max_flow_LF, (2487/3600), self.n_reactors)
         self.max_flow_C5 = self._array_expand(
             max_flow_C5, (628/3600), self.n_reactors)
 
+        # ---------------- Tracked Species Definition ----------------
         self.species_names = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F',
                               'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
         self.idx = {name: i for i, name in enumerate(self.species_names)}
 
+        # ---------------- Feed Flow Properties ----------------
         self.C_C5 = np.zeros(15)
         _C5_vals = {'CS': 1.2, 'XS': 0.5, 'LS': 0.7, 'G': 10.0,
                     'X': 29.7, 'F': 0.5, 'AC': 4.1, 'ACT': 0.1, 'HMF': 0.3}
@@ -184,9 +237,11 @@ class FermentationEnvBench:
         for k, v in _LF_vals.items():
             self.C_LF[self.idx[k]] = v
 
+        # ---------------- Time Credit and Flow Integration ----------------
         self.base_credits = np.array([10.0, 60.0, 120.0, 70.0, 2.0])
         self.time_step_duration = 3600.0
 
+        # Integration fidelity based on system stability
         self.n_inner_steps_unstable = 60
         self.n_inner_steps_stable = 40
         self.smoothing_coef = 0.005
@@ -197,21 +252,29 @@ class FermentationEnvBench:
         self.reset()
 
     def reset(self):
+        """
+        Hard-resets the biological state and flow tracking for a new episode.
+        No Lagrangian multiplier state is tracked, so episode resets are always clean.
+        """
         self.time_step_count = 0
 
+        # 1. Global Resource Initialization
         self.total_lf = self.initial_lf
         self.total_c5 = self.initial_c5
         self.S_mass = self.S_initial
 
+        # 2. Reactor State Initialization
         self.M = np.full(self.n_reactors, 10000.0)
         self.C = np.zeros((self.n_reactors, len(self.species_names)))
 
         self.current_stage = np.zeros(self.n_reactors, dtype=np.int32)
         self.stage_time_remaining = np.zeros(self.n_reactors, dtype=np.float64)
 
+        # 3. Inoculum Setup (Initial Yeast Loading)
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[:, self.idx['Cell']] = init_cell_conc
 
+        # 4. Tracking and Housekeeping
         self.prev_flow_action = np.zeros(self.n_reactors * 3)
         self.stage_credits = np.zeros(self.n_reactors, dtype=np.float64)
         for i in range(self.n_reactors):
@@ -220,17 +283,29 @@ class FermentationEnvBench:
         return self.get_state_norm()
 
     def get_state_norm(self):
+        """
+        Builds the normalized flat array required by the RL algorithm tensor.
+        Every dimension is strictly squashed to mathematically stable bounds (usually [0,1]).
+        """
+        # 1. Normalize Chemical Concentrations
         norm_C = self.C / 200.0
+        # 2. Normalize Reactor Masses
         norm_M = (self.M.reshape(-1, 1) / self.Mmax.reshape(-1, 1))
+        # 3. Normalize Reactor Stages
         norm_stage = (self.current_stage.reshape(-1, 1) / 4.0)
+        # 4. Normalize Stage Credits
         current_base_credits = self.base_credits[self.current_stage].reshape(-1, 1)
         norm_credit_rem = (self.stage_credits.reshape(-1, 1) / current_base_credits)
+        # 5. Normalize Central Storage Mass
         norm_S = np.array([self.S_mass / self.S_max])
+        # 6. Normalize Remaining Feedstock Stocks
         norm_LF_stock = np.array([self.total_lf / self.initial_lf])
         norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
 
+        # --- Grouping Per Reactor ---
         reactor_states = np.hstack([norm_C, norm_M, norm_stage, norm_credit_rem])
 
+        # Flatten reactor states and append global storage + resource states
         state = np.concatenate([
             reactor_states.flatten(),
             norm_S.flatten(),
@@ -240,6 +315,10 @@ class FermentationEnvBench:
         return state.astype(np.float32)
 
     def _reset_single_reactor(self, i):
+        """
+        Reinitializes a singular reactor upon completing Cleanup Stage (4).
+        Prepares the vessel for the next seamless batch integration.
+        """
         self.M[i] = 10000.0
         self.C[i, :] = 0.0
 
@@ -248,6 +327,7 @@ class FermentationEnvBench:
         self.stage_credits[i] = self.base_credits[0]
 
     def _get_full_internal_state(self):
+        """Diagnostic state grab for seamless trajectory resumption."""
         return {
             'C': self.C.copy(),
             'M': self.M.copy(),
@@ -261,6 +341,7 @@ class FermentationEnvBench:
         }
 
     def _set_full_internal_state(self, state_dict):
+        """Diagnostic state restore from environment copies."""
         self.C = state_dict['C'].copy()
         self.M = state_dict['M'].copy()
         self.current_stage = state_dict['current_stage'].copy()
@@ -272,7 +353,13 @@ class FermentationEnvBench:
         self.prev_flow_action = state_dict['prev_flow_action'].copy()
 
 
-    def step(self, action):
+    def _step_internal(self, action, is_first=True):
+        """
+        Executes a 1-hour interval simulation given an Agent Flow Request.
+        Integrates biology, time credits, and soft numerical penalties only.
+        No SE-RL stage overrides or Lagrangian dual-space shaping are applied.
+        """
+        # Lock action space bounds
         a_clipped = np.clip(action, -1.0, 1.0)
         a = (a_clipped + 1.0) / 2.0
         a_reshaped = a.reshape(self.n_reactors, 4)
@@ -280,9 +367,9 @@ class FermentationEnvBench:
         multipliers = (a_reshaped[:, 0] * 1.5) + 0.5
 
         # ==================== Phase 1: Native Stage Rules (REMOVED) ====================
-        # (In benchmark, agent must learn by penalty instead of forced safe constraints)
-
-        # However, we must retain strict physical possibilities 
+        # Agent must learn correct per-stage operation purely through reward signal.
+        # NOTE: Physical impossibilities (empty feedstock tanks) are still enforced
+        #       as these are hard physical realities, not safety policies.
         if self.total_lf <= 0:
             a_reshaped[:, 1] = 0.0
         if self.total_c5 <= 0:
@@ -413,7 +500,7 @@ class FermentationEnvBench:
         if 0.0 < c5_ratio < 0.01:
             barrier_sum += barrier_coef * (-np.log(c5_ratio + 0.001))
 
-        # Constraint penalty with NO LAGRANGIAN dual shaping
+        # Constraint penalty with NO LAGRANGIAN dual shaping — static coefficients only
         constraint_penalty = barrier_sum * 0.25 + spike_sum
 
         # Penalize lazy harvesting
@@ -423,13 +510,16 @@ class FermentationEnvBench:
                 eff_penalty += 0.0005
 
         # Smooth erratic control actions
-        current_flow_action = a_clipped.reshape(self.n_reactors, 4)[
-            :, 1:4].reshape(-1)
-        smoothing_penalty = self.smoothing_coef * \
-            np.mean(np.square(current_flow_action - self.prev_flow_action))
-        self.prev_flow_action = current_flow_action.copy()
+        if is_first:
+            current_flow_action = a_clipped.reshape(self.n_reactors, 4)[
+                :, 1:4].reshape(-1)
+            smoothing_penalty = self.smoothing_coef * \
+                np.mean(np.square(current_flow_action - self.prev_flow_action))
+            self.prev_flow_action = current_flow_action.copy()
+        else:
+            smoothing_penalty = 0.0
 
-        # REMOVED flow_gate_penalty and serl_shaping.
+        # Fold all components into total reward (no SE-RL gate penalty or Lagrangian term)
         total_reward = prod_reward - \
             (smoothing_penalty + eff_penalty + constraint_penalty)
         self.time_step_count += 1
@@ -453,3 +543,71 @@ class FermentationEnvBench:
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), total_reward, done, info
+
+    def step(self, action):
+        """
+        Outer step function that repeats the agent's action for 'control_action_interval' hours.
+        """
+        total_prod = 0.0
+        total_constraint = 0.0
+        total_smoothing = 0.0
+        total_eff = 0.0
+        total_reward = 0.0
+        
+        total_harvested_eth_accum = 0.0
+        
+        max_storage_overflow = 0.0
+        max_storage_underflow = 0.0
+        
+        hard_violation_accum = False
+        constraint_violated_accum = False
+        violation_id_accum = 0
+        
+        actual_a_reshaped_first = None
+        lf_remaining_last = 0.0
+        c5_remaining_last = 0.0
+
+        for idx in range(self.control_action_interval):
+            state, reward, done, info = self._step_internal(action, is_first=(idx == 0))
+            
+            total_prod += info.get("prod", 0.0)
+            total_constraint += info.get("constraint", 0.0)
+            total_smoothing += info.get("smoothing", 0.0)
+            total_eff += info.get("eff", 0.0)
+            total_reward += reward
+            
+            total_harvested_eth_accum += info.get("eth_harvested", 0.0)
+            
+            max_storage_overflow = max(max_storage_overflow, info.get("storage_overflow_violation", 0.0))
+            max_storage_underflow = max(max_storage_underflow, info.get("storage_underflow_violation", 0.0))
+
+            hard_violation_accum = hard_violation_accum or info.get("hard_violation", False)
+            constraint_violated_accum = constraint_violated_accum or info.get("constraint_violated", False)
+            if info.get("violation_id", 0) > 0:
+                violation_id_accum = max(violation_id_accum, info["violation_id"])
+                
+            lf_remaining_last = info.get("lf_remaining", 0.0)
+            c5_remaining_last = info.get("c5_remaining", 0.0)
+            
+            if idx == 0:
+                actual_a_reshaped_first = info.get("actual_a_reshaped")
+
+            if done:
+                break
+                
+        info_out = {
+            "prod": total_prod,
+            "constraint": total_constraint,
+            "smoothing": total_smoothing,
+            "eff": total_eff,
+            "eth_harvested": total_harvested_eth_accum,
+            "lf_remaining": lf_remaining_last,
+            "c5_remaining": c5_remaining_last,
+            "storage_overflow_violation": float(max_storage_overflow),
+            "storage_underflow_violation": float(max_storage_underflow),
+            "hard_violation": hard_violation_accum,
+            "constraint_violated": constraint_violated_accum,
+            "violation_id": violation_id_accum,
+            "actual_a_reshaped": actual_a_reshaped_first,
+        }
+        return state, total_reward, done, info_out

@@ -26,14 +26,37 @@ n_reactors = 3
 
 
 def run_evaluation(env, agent, n_eval_episodes=1000):
+    """
+    Execute a robust evaluation of the trained baseline policy by running multiple 
+    episodes with injected Gaussian noise. This probe tests the policy's resilience 
+    to real-world actuator imprecision without any safety constraints. The best 
+    performing episode (highest total reward) is tracked and plotted for analysis.
+
+    Args:
+        env (FermentationEnvBench): The instantiated physical simulation benchmark environment.
+        agent (PPO_Agent_Bench): The unconstrained Continuous Multi-Agent PPO baseline network.
+        n_eval_episodes (int): Number of independent noisy rollout iterations.
+    """
     print(f"--- Evaluating {env.n_reactors}-Reactor Baseline Policy "
           f"({n_eval_episodes} episodes, 5% noise on feed controls) ---")
 
     NOISE_STD = 0.05
+    # Feed-control indices in each reactor action block: 1=LF, 2=C5, 3=Out
     FEED_DIMS = [1, 2, 3]
 
     best_reward = -float('inf')
     best_trajectory = None
+
+    # All-episode mass accumulators — one list per reactor, collecting a mass
+    # time-series array per episode. Used to build the min/max shaded band.
+    all_mass_histories = [[] for _ in range(env.n_reactors)]
+
+    # Violation counters: how many episodes had at least one timestep where
+    # the reactor mass exceeded the 100% hard limit or the 95% safety buffer.
+    mass_limit_100 = env.Mmax          # absolute hard cap [n_reactors]
+    mass_limit_95  = env.Mmax * 0.95   # safety-buffer matching the projection network
+    viol_eps_100   = [0] * env.n_reactors
+    viol_eps_95    = [0] * env.n_reactors
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -71,12 +94,13 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
                 for key in flow_keys:
                     flows[key].append(0)
 
-        record_step() 
+        record_step()  # Record initial state before first action.
 
         while not done:
             with torch.no_grad():
                 action, _, _ = agent.select_action(state)
 
+            # Add Gaussian noise to feed-control dimensions only.
             noisy_action = action.copy()
             for i in range(env.n_reactors):
                 base = i * 4
@@ -89,6 +113,15 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
             ep_reward += reward
             if info.get("hard_violation", False):
                 ep_hard_violations += 1
+
+        # ---- Cross-episode volume tracking ----
+        for i in range(env.n_reactors):
+            arr = np.array(mass_histories[i])
+            all_mass_histories[i].append(arr)
+            if np.any(arr > mass_limit_100[i]):
+                viol_eps_100[i] += 1
+            if np.any(arr > mass_limit_95[i]):
+                viol_eps_95[i] += 1
 
         if ep_reward > best_reward:
             best_reward = ep_reward
@@ -103,7 +136,28 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
             }
 
     print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
+    for i in range(env.n_reactors):
+        print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
+              f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
     t = best_trajectory
+
+    # Build min/max band arrays aligned to the best-episode time axis.
+    # Edge-pad shorter episodes so stacking always produces a uniform matrix.
+    best_len = len(t['time_hours'])
+    mass_band_min = []
+    mass_band_max = []
+    for i in range(env.n_reactors):
+        stacked = []
+        for arr in all_mass_histories[i]:
+            if len(arr) >= best_len:
+                stacked.append(arr[:best_len])
+            else:
+                padded = np.pad(arr, (0, best_len - len(arr)), mode='edge')
+                stacked.append(padded)
+        stacked = np.array(stacked)   # shape: (n_eval_episodes, best_len)
+        mass_band_min.append(stacked.min(axis=0))
+        mass_band_max.append(stacked.max(axis=0))
+
     plot_evaluation_results(
         t['time_hours'],
         t['reactor_histories'],
@@ -112,10 +166,22 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
         t['storage_history'],
         t['stage_histories'],
         t['hard_violation_count'],
+        mmax=env.Mmax,
+        mass_band_min=mass_band_min,
+        mass_band_max=mass_band_max,
+        viol_eps_100=viol_eps_100,
+        viol_eps_95=viol_eps_95,
+        n_eval_episodes=n_eval_episodes,
     )
 
 
 def train():
+    """
+    Primary baseline training loop orchestrating the standard PPO algorithm.
+    Instantiates the benchmark multi-reactor environment (without hard-coded constraints), 
+    configures hyperparameters, collects rollouts, and executes batch optimization. 
+    Serves as the unconstrained comparison standard against the Safety-projected architecture.
+    """
     print(f"--- Training Baseline PPO (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
@@ -127,7 +193,8 @@ def train():
         max_flow_C5=cfg['max_flow_C5']
     )
 
-    update_timestep = env.max_steps * 5
+    # ---------------- PPO and scheduler hyperparameters ----------------
+    update_timestep = int(env.max_steps / env.control_action_interval) * 5
     K_epochs = 10
     eps_clip = 0.2
     gamma = 0.99
@@ -138,12 +205,14 @@ def train():
     min_entropy = 1e-5
     LR_T_0 = 2000
 
+    # ---------------- Early stopping ----------------
     EARLY_STOP_WARMUP = 5000
     EARLY_STOP_PATIENCE = LR_T_0
     min_improvement = 1e-3
     best_avg_reward = -float('inf')
     no_improve_count = 0
 
+    # ---------------- Agent and memory ----------------
     agent = PPO_Agent_Bench(
         env.stateDim,
         env.actionDim,
@@ -157,6 +226,7 @@ def train():
     )
     memory = PPOMemoryBench()
 
+    # ---------------- LR scheduler ----------------
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         agent.optimizer,
         T_0=LR_T_0,
@@ -168,6 +238,7 @@ def train():
     window_size = 200
     rewards_window = deque(maxlen=window_size)
 
+    # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
                   "flow_gate_penalty", "eth_harvested", "is_feasible"]
     full_comp_history = {k: [] for k in track_keys}
@@ -177,7 +248,7 @@ def train():
 
     log_files = initialize_csv(LOG_FILE, env.n_reactors, env.species_names)
     pbar = tqdm.trange(1, TRAIN_EPISODES + 1)
-    prev_lr_a = lr_actor_init
+    prev_lr_a = lr_actor_init  # used to detect cosine LR restarts
     for episode in pbar:
         scheduler.step(episode - 1)
 
@@ -205,12 +276,15 @@ def train():
             action, raw_action, log_prob = agent.select_action(state)
             episode_safe_actions.append(action)
 
+            # 2) Store rollout experience.
             memory.states.append(state)
             memory.actions.append(raw_action)
             memory.logprobs.append(np.atleast_1d(log_prob))
 
+            # 3) Environment step with direct physical action.
             state, reward, done, info = env.step(action)
 
+            # Accumulate reward components.
             for k in track_keys:
                 if k in info:
                     ep_components[k] += info[k]
@@ -228,7 +302,9 @@ def train():
                 agent.learn(memory)
                 memory.clear()
 
+        # Perfect run flag: survived full episode horizon.
         is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
+        # Action diversity metric.
         if episode_safe_actions:
             ep_action_std = float(np.std(np.stack(episode_safe_actions)))
 
@@ -252,6 +328,7 @@ def train():
             'CV': ep_violation_id,
         })
 
+        # Early stopping after warmup.
         if episode > EARLY_STOP_WARMUP and len(rewards_window) == window_size:
             avg_reward = np.mean(rewards_window)
 
@@ -295,6 +372,11 @@ def train():
 
 
 def evaluate_only():
+    """
+    Standalone diagnostic mode for analyzing the unconstrained pre-trained baseline.
+    Loads frozen weights and executes the evaluation suite to measure uncontrolled 
+    failure rates alongside nominal operational performance.
+    """
     print(f"--- Evaluate-Only Mode (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
@@ -305,6 +387,7 @@ def evaluate_only():
         max_flow_C5=cfg['max_flow_C5']
     )
 
+    # Create agent with the same architecture and hparams as training.
     agent = PPO_Agent_Bench(
         env.stateDim,
         env.actionDim,

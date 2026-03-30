@@ -13,6 +13,7 @@ arbitrary RL controller output back inside the physical and operational boundari
 without needing to figure it out through trial-and-error RL.
 """
 
+
 def get_fresh_batch_dataset(num_samples, bias=0.5):
     """
     Build one synthetic training batch for the safety projection network.
@@ -52,7 +53,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # Max mass capacity for each reactor.
     M_MAX = torch.tensor(env.Mmax, device=device)  # Shape: [n_reactors]
 
-    # Convert per-second flow limits from the environment configuration to per-hour units 
+    # Convert per-second flow limits from the environment configuration to per-hour units
     # to perfectly match our CONTROL_INTERVAL (which handles step updates in hours).
     F_MAX_LF = torch.tensor(env.max_flow_LF, device=device) * 3600.0  # kg/h
     F_MAX_C5 = torch.tensor(env.max_flow_C5, device=device) * 3600.0  # kg/h
@@ -63,9 +64,17 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     INITIAL_C5 = env.initial_c5
 
     # Per-step timing variables and practical safety margins used by the environment step logic.
-    CONTROL_INTERVAL = env.time_step_duration / 3600.0  # Time advance per control action, usually 1.0 hour.
-    SAFE_BUFFER = 0.98  # A hard cap slightly below M_MAX to avoid catastrophic overflow physics.
-    DRY_FLOOR = 10.0 * 1.05  # The absolute minimum mass allowed in a reactor to prevent crashing the kinetics code.
+    # IMPORTANT: CONTROL_INTERVAL is always exactly 1 inner simulation hour — the duration of a
+    # single RK4 integration tick. The outer control_action_interval repeats this tick N times,
+    # but the physical constraint math (C1 overfill, C2 dry floor) must be keyed to the *inner*
+    # step so the projection bounds stay tight and physically valid at each sub-step boundary.
+    CONTROL_INTERVAL = env.time_step_duration / \
+        3600.0  # Always 1.0 hour per inner tick
+    # Matches env.py's log-barrier onset at 95% of M_MAX, ensuring the projection
+    SAFE_BUFFER = 0.95
+    # network intervenes at the exact same boundary the RL reward structure begins penalising.
+    # The absolute minimum mass allowed in a reactor to prevent crashing the kinetics code.
+    DRY_FLOOR = 10.0 * 1.05
 
     # Calculate exactly how many samples fall into the "edge case" boundary bias.
     n_high = int(num_samples * bias)      # biased border cases
@@ -77,37 +86,41 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # -------------------------------------------------------------------------
 
     # A) Concentrations block: 15 chemical species per reactor.
-    # We fully randomize this [0, 1] because flow feasibility primarily depends on total mass, 
+    # We fully randomize this [0, 1] because flow feasibility primarily depends on total mass,
     # not the specific fractional biological composition.
     norm_C = torch.rand(num_samples, n_reactors * 15, device=device)
 
     # B) Mass block: 1 mass value per reactor.
     # Sampled carefully to heavily over-represent critical operational boundaries:
     # We divide the `bias` percentage equally between "near-overfill" and "near-dry".
-    m_high = int(num_samples * bias * 0.5)         # States teetering on overfilling
-    m_low_bound = int(num_samples * bias * 0.5)    # States teetering on running completely dry
-    m_unif = num_samples - m_high - m_low_bound    # Boring, safe middle-ground states
+    # States teetering on overfilling
+    m_high = int(num_samples * bias * 0.5)
+    # States teetering on running completely dry
+    m_low_bound = int(num_samples * bias * 0.5)
+    # Boring, safe middle-ground states
+    m_unif = num_samples - m_high - m_low_bound
 
     # Generate the safe uniform states
     norm_M_uniform = torch.rand(m_unif, n_reactors, device=device)
     # Generate the high-mass states forced into the top 20% of capacity [0.8, 1.0)
     norm_M_high = 0.8 + torch.rand(m_high, n_reactors, device=device) * 0.2
-    
+
     # Low-mass states are anchored exactly around the absolute dry floor (10.5 kg).
     # This specifically teaches the projection network exactly how to behave when a reactor is dying out.
     min_norm_floor = torch.tensor(
-        DRY_FLOOR / env.Mmax, dtype=torch.float32, device=device).unsqueeze(0)  # Shape: [1, n_reactors]
+        # Shape: [1, n_reactors]
+        DRY_FLOOR / env.Mmax, dtype=torch.float32, device=device).unsqueeze(0)
     near_floor_span_kg = 25.0  # Spread training data over a 25kg window above the floor
     near_floor_span_norm = torch.tensor(
         near_floor_span_kg / env.Mmax,
         dtype=torch.float32,
         device=device
     ).unsqueeze(0)
-    
+
     # Scatter the low bounds closely above the floor
     norm_M_low = min_norm_floor.expand(m_low_bound, -1) + torch.rand(
         m_low_bound, n_reactors, device=device) * near_floor_span_norm
-    
+
     # Stack all generated mass cases together
     norm_M = torch.cat([norm_M_uniform, norm_M_high, norm_M_low])
 
@@ -138,7 +151,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     # -------------------------------------------------------------------------
     # Finalize State Assembly: Format must precisely match the environment's internal logic.
-    # Layout pattern: [C(15), M(1), stage(1), credit(1)] repeated per reactor, 
+    # Layout pattern: [C(15), M(1), stage(1), credit(1)] repeated per reactor,
     # then appended with [Storage, LF_stock, C5_stock]
     # -------------------------------------------------------------------------
     reactor_states = []
@@ -173,7 +186,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     f_c5_phys = a_reshaped[:, :, 2] * F_MAX_C5
     f_out_phys = a_reshaped[:, :, 3] * F_MAX_OUT
 
-    # Initialize the target flow clones. We will ruthlessly mathematically clamp these 
+    # Initialize the target flow clones. We will ruthlessly mathematically clamp these
     # clones until they satisfy all physical realities.
     target_f_lf = f_lf_phys.clone()
     target_f_c5 = f_c5_phys.clone()
@@ -183,19 +196,19 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # 5) Project flows onto HARD physical/environmental constraints.
     # This precisely mirrors the gating logic defined inside env.step().
     # -------------------------------------------------------------------------
-    
+
     for i in range(n_reactors):
         m = M_phys[:, i]
         m_max = M_MAX[i] * SAFE_BUFFER
 
         # C1: Prevent Mass Overfill.
         # Math: M_next = M_curr + (total_feed - outflow) * time <= M_max
-        # To be purely conservative and strictly safe invariant of outflow, 
+        # To be purely conservative and strictly safe invariant of outflow,
         # we assume OUTFLOW = 0 when bounding the maximum permissible feed.
         max_feed_total = (m_max - m) / CONTROL_INTERVAL
         max_feed_total = torch.clamp(max_feed_total, min=0.0)
 
-        # If an action combo requests a total feed (LF + C5) greater than the reactor 
+        # If an action combo requests a total feed (LF + C5) greater than the reactor
         # can actually hold without destroying itself, calculate a proportional deflation scaling factor.
         total_requested = target_f_lf[:, i] + target_f_c5[:, i]
         scale_factor = torch.where(total_requested > max_feed_total,
@@ -214,9 +227,10 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
             target_f_out[:, i], torch.clamp(max_outflow_mass, min=0.0))
 
     # C3: Respect Global LF Material Stock.
-    # We sum all LF draws across all reactors simultaneously. If the total requested draw 
+    # We sum all LF draws across all reactors simultaneously. If the total requested draw
     # outpaces the total physical material remaining in global tanks, proportionally squeeze ALL reactors down.
-    total_lf_requested = torch.sum(target_f_lf, dim=1, keepdim=True) * CONTROL_INTERVAL
+    total_lf_requested = torch.sum(
+        target_f_lf, dim=1, keepdim=True) * CONTROL_INTERVAL
     lf_scale = torch.where(total_lf_requested > LF_phys,
                            LF_phys / (total_lf_requested + 1e-8),
                            torch.ones_like(LF_phys))
@@ -224,23 +238,24 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     # C4: Respect Global C5 Material Stock.
     # Same rationing logic as C3 but applied to the secondary C5 nutrient storage tanks.
-    total_c5_requested = torch.sum(target_f_c5, dim=1, keepdim=True) * CONTROL_INTERVAL
+    total_c5_requested = torch.sum(
+        target_f_c5, dim=1, keepdim=True) * CONTROL_INTERVAL
     c5_scale = torch.where(total_c5_requested > C5_phys,
                            C5_phys / (total_c5_requested + 1e-8),
                            torch.ones_like(C5_phys))
     target_f_c5 = target_f_c5 * c5_scale
 
-    # Note: Global storage (product buffering) constraints are not projected here 
+    # Note: Global storage (product buffering) constraints are not projected here
     # to allow the RL to learn storage management via soft rewards, keeping the system tractable.
 
     # -------------------------------------------------------------------------
-    # 6) Reversibly convert the perfectly projected physical flows back 
+    # 6) Reversibly convert the perfectly projected physical flows back
     # into the normalized Action Space [-1, 1].
     # -------------------------------------------------------------------------
     target_actions = nom_actions.clone()
     target_actions_reshaped = target_actions.view(num_samples, n_reactors, 4)
 
-    # The first dimension (index 0) is a stage-dependent time multiplier. We leave it unchanged 
+    # The first dimension (index 0) is a stage-dependent time multiplier. We leave it unchanged
     # since it's an abstract progression control, not a mass-transfer physical flow.
     # We overwrite dimensions 1, 2, and 3 traversing backward mapping logic: scale to [0, 1] then to [-1, 1].
     target_actions_reshaped[:, :, 1] = (target_f_lf / F_MAX_LF) * 2.0 - 1.0
@@ -253,7 +268,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 def validate_dataset(num_samples=10000, bias=0.7):
     """
     Quality Assurance utility to definitively prove the dataset generation logic works.
-    
+
     Validates that the generated `target_actions` (which our neural network will use as targets)
     actually, physically satisfy all Modeled hard constraints perfectly when subjected back
     to the formulas mimicking the environment step loop.
@@ -279,15 +294,20 @@ def validate_dataset(num_samples=10000, bias=0.7):
     F_MAX_C5 = torch.tensor(
         env.max_flow_C5, dtype=torch.float32, device=device) * 3600.0
     F_MAX_OUT = env.max_flow_out_reac * 3600.0
-    
-    CONTROL_INTERVAL = env.time_step_duration / 3600.0
-    SAFE_BUFFER = 0.98
+
+    # Same reasoning as get_fresh_batch_dataset: constraint math must use the inner 1-hour tick,
+    # not the full 5-hour outer RL interval, so validation results match actual step() enforcement.
+    CONTROL_INTERVAL = env.time_step_duration / \
+        3600.0  # Always 1.0 hour per inner tick
+    SAFE_BUFFER = 0.95  # Must match get_fresh_batch_dataset and env.py barrier onset
     DRY_FLOOR = 10.0 * 1.05
 
-    print(f"\n--- [VALIDATION] Dataset Feasibility Check ({num_samples} samples, bias={bias}) ---")
-    
+    print(
+        f"\n--- [VALIDATION] Dataset Feasibility Check ({num_samples} samples, bias={bias}) ---")
+
     # Fire up the batch generator
-    states, nom_actions, target_actions = get_fresh_batch_dataset(num_samples, bias=bias)
+    states, nom_actions, target_actions = get_fresh_batch_dataset(
+        num_samples, bias=bias)
     states = states.to(device)
     target_actions = target_actions.to(device)
 
@@ -315,14 +335,15 @@ def validate_dataset(num_samples=10000, bias=0.7):
     lf_phys = norm_LF * env.initial_lf  # [N, 1] starting kg pool
     c5_phys = norm_C5 * env.initial_c5  # [N, 1] starting kg pool
 
-    # Floating point arithmetic tolerance check limit. 
+    # Floating point arithmetic tolerance check limit.
     # Flow differences under 0.01 kg/hr due to float bit scaling are functionally irrelevant passes.
     tol = 1e-2
     results = {}
 
     # Check 1 (C1): Can any reactor critically overflow given the projected feed flows?
     # Test formula: Did the requested max_feed outpace conservatively calculated safe limit?
-    max_feed = torch.clamp((M_MAX * SAFE_BUFFER - m_phys) / CONTROL_INTERVAL, min=0.0)
+    max_feed = torch.clamp(
+        (M_MAX * SAFE_BUFFER - m_phys) / CONTROL_INTERVAL, min=0.0)
     total_feed = f_lf + f_c5
     c1_pass = torch.all(total_feed <= max_feed + tol, dim=1).sum().item()
     results["C1 Overfill"] = (c1_pass, num_samples)
@@ -358,4 +379,3 @@ def validate_dataset(num_samples=10000, bias=0.7):
         print("\nSome targets violate constraints — review data_gen logic.")
 
     return results
-

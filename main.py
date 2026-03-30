@@ -27,9 +27,16 @@ n_reactors = 3
 
 def run_evaluation(env, agent, n_eval_episodes=1000):
     """
-    Run noisy-policy evaluation and plot the best episode trajectory.
+    Execute a robust evaluation of the trained policy by running multiple episodes 
+    with injected Gaussian noise. This empirical test probes the policy's resilience 
+    to real-world actuator imprecision. The single best performing episode exactly 
+    (highest total reward) is tracked, stored, and its comprehensive operational 
+    trajectory is plotted for rigorous diagnostic analysis.
 
-    Noise is applied to feed-control action dimensions only (LF, C5, outflow).
+    Args:
+        env (FermentationEnv): The instantiated physical simulation environment.
+        agent (PPO_Agent): The trained Continuous Multi-Agent PPO policy network.
+        n_eval_episodes (int): Number of independent noisy rollout iterations.
     """
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
           f"({n_eval_episodes} episodes, 5% noise on feed controls) ---")
@@ -43,6 +50,18 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
 
     best_reward = -float('inf')
     best_trajectory = None
+
+    # All-episode mass accumulators: list of lists (one per reactor),
+    # each holding shape-(n_steps,) arrays from every episode.
+    # Used to compute the min/max shaded band on the volume plot.
+    all_mass_histories = [[] for _ in range(env.n_reactors)]
+
+    # Separate violation counters for 100% (hard physical limit) and
+    # 95% (safety-buffer limit matching the projection network boundary).
+    mass_limit_100 = env.Mmax                  # absolute cap [n_reactors]
+    mass_limit_95  = env.Mmax * 0.95           # manifold / RL barrier cap
+    viol_eps_100   = [0] * env.n_reactors      # episodes that breached 100% in reactor i
+    viol_eps_95    = [0] * env.n_reactors      # episodes that breached  95% in reactor i
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -74,9 +93,12 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
                     reactor_histories[i][name].append(env.C[i, j])
             if a_reshaped is not None:
                 for i in range(env.n_reactors):
-                    flows[f'LF_{i+1}'].append(a_reshaped[i, 1] * env.max_flow_LF[i])
-                    flows[f'C5_{i+1}'].append(a_reshaped[i, 2] * env.max_flow_C5[i])
-                    flows[f'Out_{i+1}'].append(a_reshaped[i, 3] * env.max_flow_out_reac)
+                    flows[f'LF_{i+1}'].append(a_reshaped[i, 1]
+                                              * env.max_flow_LF[i])
+                    flows[f'C5_{i+1}'].append(a_reshaped[i, 2]
+                                              * env.max_flow_C5[i])
+                    flows[f'Out_{i+1}'].append(a_reshaped[i, 3]
+                                               * env.max_flow_out_reac)
             else:
                 for key in flow_keys:
                     flows[key].append(0)
@@ -101,6 +123,16 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
             if info.get("hard_violation", False):
                 ep_hard_violations += 1
 
+        # ---- cross-episode volume tracking ----
+        for i in range(env.n_reactors):
+            arr = np.array(mass_histories[i])
+            all_mass_histories[i].append(arr)
+            # A single timestep breach is enough to flag the episode.
+            if np.any(arr > mass_limit_100[i]):
+                viol_eps_100[i] += 1
+            if np.any(arr > mass_limit_95[i]):
+                viol_eps_95[i] += 1
+
         if ep_reward > best_reward:
             best_reward = ep_reward
             best_trajectory = {
@@ -115,7 +147,28 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
 
     try:
         print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
+        for i in range(env.n_reactors):
+            print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
+                  f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
         t = best_trajectory
+
+        # Build min/max band arrays aligned to the best-episode time axis.
+        # Pad shorter episodes to the length of the best episode so stacking works.
+        best_len = len(t['time_hours'])
+        mass_band_min = []
+        mass_band_max = []
+        for i in range(env.n_reactors):
+            stacked = []
+            for arr in all_mass_histories[i]:
+                if len(arr) >= best_len:
+                    stacked.append(arr[:best_len])
+                else:
+                    # Pad with the last known value so shorter episodes don't drag the band to 0.
+                    padded = np.pad(arr, (0, best_len - len(arr)), mode='edge')
+                    stacked.append(padded)
+            stacked = np.array(stacked)   # shape: (n_eval_episodes, best_len)
+            mass_band_min.append(stacked.min(axis=0))
+            mass_band_max.append(stacked.max(axis=0))
         plot_evaluation_results(
             t['time_hours'],
             t['reactor_histories'],
@@ -124,12 +177,25 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
             t['storage_history'],
             t['stage_histories'],
             t['hard_violation_count'],
+            mmax=env.Mmax,
+            mass_band_min=mass_band_min,
+            mass_band_max=mass_band_max,
+            viol_eps_100=viol_eps_100,
+            viol_eps_95=viol_eps_95,
+            n_eval_episodes=n_eval_episodes,
         )
     finally:
         env.lagrange_updates_enabled = lagrange_updates_prev
 
 
 def train():
+    """
+    Primary training loop orchestrating the PPO Reinforcement Learning algorithm.
+    Instantiates the heterogeneous multi-reactor environment, configures the strictly 
+    tuned RL hyperparameters and Learning Rate schedules, runs continuous trajectory 
+    collection rollouts, and executes batch gradient descent optimization. 
+    Performance is tracked and recorded to CSV, automatically saving the best actor models.
+    """
     print(f"--- Training AM-PPO (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
@@ -142,7 +208,7 @@ def train():
     )
 
     # ---------------- PPO and scheduler hyperparameters ----------------
-    update_timestep = env.max_steps * 5
+    update_timestep = int(env.max_steps / env.control_action_interval) * 5
     K_epochs = 10
     eps_clip = 0.2
     gamma = 0.99
@@ -296,7 +362,8 @@ def train():
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
-                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), f"best_{os.path.basename(MODEL_PATH)}")
+                best_model_path = os.path.join(os.path.dirname(
+                    MODEL_PATH), f"best_{os.path.basename(MODEL_PATH)}")
                 torch.save(agent.policy.state_dict(), best_model_path)
             else:
                 no_improve_count += 1
@@ -333,6 +400,12 @@ def train():
 
 
 def evaluate_only():
+    """
+    Standalone diagnostic mode for analyzing pre-trained models.
+    Instantiates the evaluation environment, strictly loads the frozen weights 
+    from the target model file, completely bypasses the training routines, 
+    and directly executes the rigorous `run_evaluation` noise-testing procedure.
+    """
     print(f"--- Evaluate-Only Mode (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
@@ -363,7 +436,8 @@ def evaluate_only():
         )
 
     try:
-        state_dict = torch.load(MODEL_PATH, map_location=device, weights_only=True)
+        state_dict = torch.load(
+            MODEL_PATH, map_location=device, weights_only=True)
     except TypeError:
         state_dict = torch.load(MODEL_PATH, map_location=device)
 

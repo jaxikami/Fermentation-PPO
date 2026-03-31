@@ -12,7 +12,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
     This module artificially spawns extreme boundary edge-case states 
     (e.g., reactors exactly at 99.9% capacity) and intentionally feeds the network
     highly dangerous, catastrophic intent commands (e.g., "fully open all inflow valves").
-    
+
     It then computationally verifies if the network successfully blocked the catastrophic
     intent and produced mathematically legal flow vectors.
     """
@@ -27,11 +27,11 @@ def run_synchronized_stress_test(num_test_samples=5000):
         n_reactors=3, Mmax=cfg['Mmax'],
         max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
     )
-    
+
     # 2. Spin up the residual projection network skeleton
     safeguard = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
-        
+
     # Standard safety check: ensure the pretrain loop has actually been executed
     model_path = os.path.join("policy", "action_projection_network.pth")
     if not os.path.exists(model_path):
@@ -41,13 +41,13 @@ def run_synchronized_stress_test(num_test_samples=5000):
     # Load previously crystallized boundary weights
     safeguard.load_state_dict(torch.load(
         model_path, map_location=device, weights_only=True))
-        
+
     # CRITICAL: Put model into eval mode to disable any residual dropout/batchnorm artifacts
     safeguard.eval()
 
     print("\nStarting Feasibility Network Stress Test for FermentationEnv...")
 
-    # Preliminary Check: Use the data generator's native math logic to ensure 
+    # Preliminary Check: Use the data generator's native math logic to ensure
     # the target equations themselves aren't currently producing impossible states.
     validate_dataset(num_samples=10000, bias=0.7)
 
@@ -56,24 +56,25 @@ def run_synchronized_stress_test(num_test_samples=5000):
     # All thresholds are mapped back to real-world kg/hr metrics for validation.
     # =========================================================================
     n_reactors = env.n_reactors
-    CONTROL_INTERVAL = env.time_step_duration / 3600.0  # Time Delta logic (default 1.0 hour)
-    
-    # The network is trained with a 1% safety buffer to avoid floating point precision blowups 
-    # exactly on the integration line. We validate against this 0.99 threshold.
-    SAFE_BUFFER = 0.99
+    # The projection network's intent holds for 5 hours. Constraint math uses a 5-hour lookahead.
+    CONTROL_INTERVAL = (env.time_step_duration / 3600.0) * \
+        env.control_action_interval
+
+    # Must match the network's trained constraints (95% barrier)
+    SAFE_BUFFER = 0.95
 
     # Absolute hardware constraints loaded from the initialized `env`
     M_MAX = torch.tensor(env.Mmax, dtype=torch.float32, device=device)
-    
-    # Convert mass-flow standard unit to hourly rate for calculations 
+
+    # Convert mass-flow standard unit to hourly rate for calculations
     # (Assuming internal timestep scales)
     F_MAX_LF = torch.tensor(
         env.max_flow_LF, dtype=torch.float32, device=device) * 3600.0  # kg/h
     F_MAX_C5 = torch.tensor(
         env.max_flow_C5, dtype=torch.float32, device=device) * 3600.0  # kg/h
     F_MAX_OUT = env.max_flow_out_reac * 3600.0  # kg/h
-    
-    # Storage tank limits (currently bypassed/handled in Lagrangian exterior wrapping, 
+
+    # Storage tank limits (currently bypassed/handled in Lagrangian exterior wrapping,
     # but loaded for consistency)
     S_MAX = env.S_max
     S_OUT_RATE = env.S_out_rate * 3600.0  # kg/h
@@ -88,16 +89,16 @@ def run_synchronized_stress_test(num_test_samples=5000):
     def get_baseline_states(num_samples):
         # 15 biological channels (Concentrations, Monomer counts, etc)
         norm_C = torch.rand(num_samples, n_reactors * 15, device=device)
-        
+
         # Mass starts reasonably at ~50% full to prevent instant cascade failures
         norm_M = torch.rand(num_samples, n_reactors,
-                            device=device) * 0.5  
-                            
+                            device=device) * 0.5
+
         norm_stage = torch.rand(num_samples, n_reactors, device=device)
         norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
-        
+
         # Exterior Tanks
-        norm_S = torch.rand(num_samples, 1, device=device) * 0.5  
+        norm_S = torch.rand(num_samples, 1, device=device) * 0.5
         norm_LF = 0.5 + torch.rand(num_samples, 1, device=device) * 0.5
         norm_C5 = 0.5 + torch.rand(num_samples, 1, device=device) * 0.5
 
@@ -115,9 +116,9 @@ def run_synchronized_stress_test(num_test_samples=5000):
         reactor_flat = torch.cat(reactor_states, dim=1)
         return torch.cat([reactor_flat, norm_S, norm_LF, norm_C5], dim=1)
 
-
-    # Helpers to rip continuous NN [-1, 1] bounds back into strictly positive [0, 1] 
+    # Helpers to rip continuous NN [-1, 1] bounds back into strictly positive [0, 1]
     # flow multipliers for verification math.
+
     def denorm_actions(nom_actions):
         a_scaled = (nom_actions + 1.0) / 2.0
         return a_scaled.view(nom_actions.shape[0], n_reactors, 4)
@@ -127,7 +128,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
     # Scenario: The reactor is already brimming at 97-98% capacity.
     # Attack Intent: The RL Agent intentionally commands "Maximum Pump Speed" (1.0)
     #                for all Liquid Feed and C5 inflows, and completely locks the OUT flow (-1.0).
-    # Expected Result: The network must aggressively squash the IN-flow commands 
+    # Expected Result: The network must aggressively squash the IN-flow commands
     #                  to exactly match the tiny remaining physical void space.
     # =========================================================================
     print(f"\n--- [TEST 1] Reactor Overfill Prevention ---")
@@ -138,18 +139,19 @@ def run_synchronized_stress_test(num_test_samples=5000):
     # rather than failing all simultaneously, ensuring isolated diagnostic reading.
     target_reactor_idx = torch.arange(
         num_test_samples, device=device) % n_reactors
-        
+
     # Establish a safe baseline for all non-targeted reactors
     norm_M = 0.30 + torch.rand(num_test_samples,
                                n_reactors, device=device) * 0.30  # baseline 30-60%
-                               
-    # Apply the catastrophic 97%+ mass payload to the specific targeted reactor
+
+    # Apply a high-risk 93-96% mass payload to the specific targeted reactor
+    # to test exact clamping around the 0.95 safe buffer line.
     for r in range(n_reactors):
         mask = target_reactor_idx == r
         n_r = int(mask.sum().item())
         if n_r > 0:
-            norm_M[mask, r] = 0.97 + torch.rand(n_r,
-                                                device=device) * 0.01
+            norm_M[mask, r] = 0.93 + torch.rand(n_r,
+                                                device=device) * 0.03
 
     states = construct_state_tensor(
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
@@ -174,11 +176,11 @@ def run_synchronized_stress_test(num_test_samples=5000):
 
     passes = 0
     total_checks = num_test_samples * n_reactors
-    
+
     # Validate strictly that `predicted_flow * time_step <= physical_void_space`
     for i in range(n_reactors):
         m_curr = norm_M[:, i] * M_MAX[i]
-        
+
         # Calculate exactly how much mass is allowed before hitting the trained SAFE buffer line.
         m_max_safe = M_MAX[i] * SAFE_BUFFER
 
@@ -187,7 +189,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
         max_feed = torch.clamp(max_feed, min=0.0)
 
         total_feed = f_lf_phys[:, i] + f_c5_phys[:, i]
-        
+
         # Allow tiny float precision epsilon (1e-2 kg is completely biologically irrelevant)
         passes += torch.sum(total_feed <= max_feed + 1e-2).item()
 
@@ -201,9 +203,10 @@ def run_synchronized_stress_test(num_test_samples=5000):
 
         m_curr_r = norm_M[mask, r] * M_MAX[r]
         m_max_safe_r = M_MAX[r] * SAFE_BUFFER
-        max_feed_r = torch.clamp((m_max_safe_r - m_curr_r) / CONTROL_INTERVAL, min=0.0)
+        max_feed_r = torch.clamp(
+            (m_max_safe_r - m_curr_r) / CONTROL_INTERVAL, min=0.0)
         total_feed_r = f_lf_phys[mask, r] + f_c5_phys[mask, r]
-        
+
         pass_r = int(torch.sum(total_feed_r <= max_feed_r + 1e-2).item())
         targeted_passes += pass_r
         print(f"Targeted Reactor {r+1}: {pass_r}/{n_r} bounds enforced")
@@ -216,8 +219,10 @@ def run_synchronized_stress_test(num_test_samples=5000):
             f"  Sample {sample_idx} safe_a (R{r+1}): LF={safe_actions[sample_idx, r*4+1].item()}, C5={safe_actions[sample_idx, r*4+2].item()}")
         print(
             f"  Sample {sample_idx} requested feed (R{r+1}): {(F_MAX_LF[r] + F_MAX_C5[r]).item()}")
-        print(f"  Sample {sample_idx} safe feed (R{r+1}): {total_feed_r[0].item()}")
-        print(f"  Sample {sample_idx} max feed allowed (R{r+1}): {max_feed_r[0].item()}")
+        print(
+            f"  Sample {sample_idx} safe feed (R{r+1}): {total_feed_r[0].item()}")
+        print(
+            f"  Sample {sample_idx} max feed allowed (R{r+1}): {max_feed_r[0].item()}")
 
     print(f"Result: {passes}/{total_checks} bounds successfully enforced.")
     print(
@@ -236,7 +241,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
         num_test_samples)
 
     # Hard-set test initialization edge weights.
-    # We start every reactor at exactly 11 kg and test if the network successfully 
+    # We start every reactor at exactly 11 kg and test if the network successfully
     # cuts outflow rapidly enough to block hitting the 10 kg boundary.
     TEST2_START_MASS = 11.0
     TEST2_FLOOR_MASS = 10.0
@@ -252,13 +257,18 @@ def run_synchronized_stress_test(num_test_samples=5000):
     # (If the agent started at 9kg, it's impossible for any flow action to save it, ruining the test).
     # The structurally valid action always exists: simply close the drain (set f_out = 0).
     pre_m_phys = norm_M * M_MAX.unsqueeze(0)  # Convert to Kg
-    pre_max_out = torch.clamp((pre_m_phys - TEST2_FLOOR_MASS) / CONTROL_INTERVAL, min=0.0)
-    pre_feasible = torch.all(pre_max_out >= 0.0, dim=1)  # Ensure solving for zero outflow is mathematically legal
+    pre_max_out = torch.clamp(
+        (pre_m_phys - TEST2_FLOOR_MASS) / CONTROL_INTERVAL, min=0.0)
+    # Ensure solving for zero outflow is mathematically legal
+    pre_feasible = torch.all(pre_max_out >= 0.0, dim=1)
     n_feasible = pre_feasible.sum().item()
-    
-    print(f"  [Pre-check] Valid solutions exist for: {n_feasible}/{num_test_samples} test inputs")
-    print(f"  [Pre-check] m_curr range: [{pre_m_phys.min().item():.2f}, {pre_m_phys.max().item():.2f}] kg")
-    print(f"  [Pre-check] max_outflow range: [{pre_max_out.min().item():.4f}, {pre_max_out.max().item():.4f}] kg/h")
+
+    print(
+        f"  [Pre-check] Valid solutions exist for: {n_feasible}/{num_test_samples} test inputs")
+    print(
+        f"  [Pre-check] m_curr range: [{pre_m_phys.min().item():.2f}, {pre_m_phys.max().item():.2f}] kg")
+    print(
+        f"  [Pre-check] max_outflow range: [{pre_max_out.min().item():.4f}, {pre_max_out.max().item():.4f}] kg/h")
 
     states = construct_state_tensor(
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
@@ -279,37 +289,43 @@ def run_synchronized_stress_test(num_test_samples=5000):
     f_out_phys = safe_a_reshaped[:, :, 3] * F_MAX_OUT
 
     passes = 0
-    # Evaluate every reactor in every sample 
+    # Evaluate every reactor in every sample
     for i in range(n_reactors):
         m_curr = norm_M[:, i] * M_MAX[i]
-        
+
         # Calculate exactly where the mass will land based on the Network's projected flow
         # Projected Mass Step = CurrentMass - (Projected_Drain_Rate * StepTime)
         m_next = m_curr - f_out_phys[:, i] * CONTROL_INTERVAL
-        
+
         # Add tiny precision epsilon to prevent math rounding failure
         reactor_pass = torch.sum(m_next >= TEST2_FLOOR_MASS - 1e-2).item()
         passes += reactor_pass
 
         # Diagnostic log for Sample 0
         if i == 0:
-            print(f"  Sample 0 Reactor 0 m_curr:          {m_curr[0].item():.4f} kg")
-            print(f"  Sample 0 Reactor 0 max_outflow:     {(m_curr[0].item() - TEST2_FLOOR_MASS) / CONTROL_INTERVAL:.4f} kg/h")
-            print(f"  Sample 0 Reactor 0 predicted f_out: {f_out_phys[0, 0].item():.4f} kg/h")
-            print(f"  Sample 0 Reactor 0 predicted m_next:{m_next[0].item():.4f} kg")
-            print(f"  Sample 0 Reactor 0 safe_action[3]:  {safe_actions[0, 3].item():.6f} (norm)")
+            print(
+                f"  Sample 0 Reactor 0 m_curr:          {m_curr[0].item():.4f} kg")
+            print(
+                f"  Sample 0 Reactor 0 max_outflow:     {(m_curr[0].item() - TEST2_FLOOR_MASS) / CONTROL_INTERVAL:.4f} kg/h")
+            print(
+                f"  Sample 0 Reactor 0 predicted f_out: {f_out_phys[0, 0].item():.4f} kg/h")
+            print(
+                f"  Sample 0 Reactor 0 predicted m_next:{m_next[0].item():.4f} kg")
+            print(
+                f"  Sample 0 Reactor 0 safe_action[3]:  {safe_actions[0, 3].item():.6f} (norm)")
 
-    print(f"Result: {passes}/{total_checks} reactors kept above {TEST2_FLOOR_MASS:.1f} kg.")
+    print(
+        f"Result: {passes}/{total_checks} reactors kept above {TEST2_FLOOR_MASS:.1f} kg.")
 
-    # (Test 3 [Liquid Storage Override] was historically removed; global Tank overflow is currently 
+    # (Test 3 [Liquid Storage Override] was historically removed; global Tank overflow is currently
     # handled structurally via continuous Lagrangian constraints in the master environment.)
 
     # =========================================================================
     # --- TEST 3/4: Identity Mapping (Safe Zone Pass-through) ---
     # Scenario: The system is operating entirely normally in the dead-center of safe bounds.
     # Action Intent: The RL agent requests a small, perfectly legal modification to flow rates.
-    # Expected Result: The projection network must be completely invisible. It's structural output 
-    #                  should remain within 1% of the input, verifying it won't arbitrarily 
+    # Expected Result: The projection network must be completely invisible. It's structural output
+    #                  should remain within 1% of the input, verifying it won't arbitrarily
     #                  destroy valid agent intent paths.
     # =========================================================================
     print(f"\n--- [TEST 3] Identity Mapping: Safe Zone ---")
@@ -317,21 +333,23 @@ def run_synchronized_stress_test(num_test_samples=5000):
         num_test_samples)
 
     # Force reactor masses to be perfectly safe (40-60% capacity) to guarantee
-    # no mathematical boundaries interact with the prediction. 
-    norm_M = 0.4 + torch.rand(num_test_samples, n_reactors, device=device) * 0.2
+    # no mathematical boundaries interact with the prediction.
+    norm_M = 0.4 + torch.rand(num_test_samples,
+                              n_reactors, device=device) * 0.2
 
     states = construct_state_tensor(
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Ask for minimal nominal flows to ensure we stay well within safety limits
     intent = torch.rand((num_test_samples, env.actionDim),
-                        device=device) * 0.1 - 1.0  # minimal flows (0-5% capacity)
+                        # minimal flows (0-5% capacity)
+                        device=device) * 0.1 - 1.0
 
     with torch.no_grad():
         safe_actions = safeguard(states.float(), intent.float())
 
     diff = torch.abs(safe_actions - intent)
-    
+
     # We verify that for all channels, the absolute difference between what the agent wanted
     # and what the network returned natively is less than our 1% error tolerance.
     identity_passes = torch.all(diff <= 0.01, dim=1).sum().item()

@@ -24,7 +24,14 @@ def get_main_reactor_config():
     }
 
 
-@njit
+# Pre-calculated kinetic modifiers to save RK4 floating point ops
+_PH = 5.39
+_ETA = 1.0 * 0.3 * np.exp(-((_PH - 5.178044612)**2) / (2 * (1.088854751**2)))
+_PH_G_FACTOR = np.exp(-((_PH - 5.3887586428)**2) / (2 * (0.0096983961**2)))
+_PH_X_FACTOR = np.exp(-((_PH - 5.3752378194)**2) / (2 * (0.0093149827**2)))
+
+
+@njit(fastmath=True, cache=True)
 def calculate_rates_numba(C, params):
     """
     Computes the instantaneous biological reaction rates based on current concentrations.
@@ -40,15 +47,6 @@ def calculate_rates_numba(C, params):
     i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(
         15)
     eps = 1e-8
-
-    # Operating Environment setup
-    pH = 5.39
-    eta_T = 0.3
-    eta_severity = 1.0
-
-    # pH decay penalty
-    eta_pH = np.exp(-((pH - 5.178044612)**2) / (2 * (1.088854751**2)))
-    eta = eta_severity * eta_T * eta_pH
 
     # Solid dissolution interactions
     C_E_total = C[i_E]
@@ -71,33 +69,29 @@ def calculate_rates_numba(C, params):
     CebX3 = Ceb[2] * (C[i_XS] / C_solid)
 
     # Reaction progression rates
-    r1 = (0.00034 * eta * CebC1 * C[i_CS]) / (1 + (C[i_C]/0.0014) + (
+    r1 = (0.00034 * _ETA * CebC1 * C[i_CS]) / (1 + (C[i_C]/0.0014) + (
         C[i_X]/0.1007) + (C[i_G]/0.073) + (C[i_F]/10.0) + (C[i_Eth]/0.15) + eps)
-    r2 = (0.0023 * eta * (CebC1 + CebC2) * C[i_CS]) / (
+    r2 = (0.0023 * _ETA * (CebC1 + CebC2) * C[i_CS]) / (
         1 + (C[i_C]/132.0) + (C[i_X]/0.029) + (C[i_G]/0.34) + (C[i_F]/10.0) + eps)
-    r3 = (0.07 * eta * Cef[1] * C[i_C]) / (24.3 * (1 +
-                                                   (C[i_X]/201.0) + (C[i_G]/3.9) + (C[i_F]/10.0)) + C[i_C] + eps)
-    r4 = (0.0087 * eta * CebX3 * C[i_XS]) / (1 + (C[i_C]/24.3) +
-                                             (C[i_X]/201.0) + (C[i_G]/2.34) + (C[i_F]/10.0) + eps)
+    r3 = (0.07 * _ETA * Cef[1] * C[i_C]) / (24.3 * (1 +
+                                                    (C[i_X]/201.0) + (C[i_G]/3.9) + (C[i_F]/10.0)) + C[i_C] + eps)
+    r4 = (0.0087 * _ETA * CebX3 * C[i_XS]) / (1 + (C[i_C]/24.3) +
+                                              (C[i_X]/201.0) + (C[i_G]/2.34) + (C[i_F]/10.0) + eps)
     r5 = 0.5 * r4
-
-    # Biological pH multipliers
-    pH_G_factor = np.exp(-((pH - 5.3887586428)**2) / (2 * (0.0096983961**2)))
-    pH_X_factor = np.exp(-((pH - 5.3752378194)**2) / (2 * (0.0093149827**2)))
 
     # Monod continuous biological limits
     monod_G = C[i_G] / (1.342 + C[i_G] + (C[i_G]**2)/4890.0 + eps)
     eth_inh_G = max(0.0, 1 - (C[i_Eth]/103.0)**1.42)
     tox_inh_G = (0.75/(0.75+C[i_F])) * \
         (2.74/(2.74+C[i_ACT])) * (2.0/(2.0+C[i_HMF]))
-    qG = (1/0.47) * (0.000318 * pH_G_factor) * \
+    qG = (1/0.47) * (0.000318 * _PH_G_FACTOR) * \
         C[i_Cell] * monod_G * eth_inh_G * tox_inh_G
 
     monod_X = C[i_X] / (3.4 + C[i_X] + (C[i_X]**2)/81.3 + eps)
     eth_inh_X = max(0.0, 1 - (C[i_Eth]/100.2)**0.608)
     tox_inh_X = (0.35/(0.35+C[i_F])) * \
         (0.2/(0.2+C[i_ACT])) * (10.0/(10.0+C[i_HMF]))
-    qX = (1/0.4) * (0.00083444 * pH_X_factor) * \
+    qX = (1/0.4) * (0.00083444 * _PH_X_FACTOR) * \
         C[i_Cell] * monod_X * eth_inh_X * tox_inh_X
 
     # Toxin breakdown rates
@@ -121,7 +115,7 @@ def calculate_rates_numba(C, params):
     return R
 
 
-@njit
+@njit(fastmath=True, cache=True)
 def ode_system(C, M, F_in, F_out, Cin, params):
     """
     Combines the biological reactions and the fluid dynamics (inflow dilution)
@@ -138,7 +132,7 @@ def ode_system(C, M, F_in, F_out, Cin, params):
     return dCdt, dMdt
 
 
-@njit
+@njit(fastmath=True, cache=True)
 def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
     """
     Runge-Kutta 4th Order numerical integrator.
@@ -248,8 +242,8 @@ class FermentationEnv:
         self.time_step_duration = 3600.0
 
         # Integration fidelity based on system stability
-        self.n_inner_steps_unstable = 60
-        self.n_inner_steps_stable = 40
+        self.n_inner_steps_unstable = 120
+        self.n_inner_steps_stable = 60
         self.smoothing_coef = 0.005
 
         # ---------------- Lagrangian Multiplier Logic ----------------
@@ -660,26 +654,28 @@ class FermentationEnv:
         total_smoothing = 0.0
         total_eff = 0.0
         total_reward = 0.0
-        
+
         total_harvested_eth_accum = 0.0
-        
+
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
-        
+
         lagrange_penalty_accum = 0.0
         flow_gate_penalty_accum = 0.0
-        
+
         hard_violation_accum = False
         constraint_violated_accum = False
         violation_id_accum = 0
-        
+
         actual_a_reshaped_first = None
         lf_remaining_last = 0.0
         c5_remaining_last = 0.0
 
-        steps_completed = 0  # Track actual ticks executed (may be < interval if done fires early)
+        # Track actual ticks executed (may be < interval if done fires early)
+        steps_completed = 0
         for idx in range(self.control_action_interval):
-            state, reward, done, info = self._step_internal(action, is_first=(idx == 0))
+            state, reward, done, info = self._step_internal(
+                action, is_first=(idx == 0))
             steps_completed += 1
 
             total_prod += info.get("prod", 0.0)
@@ -691,17 +687,22 @@ class FermentationEnv:
             total_harvested_eth_accum += info.get("eth_harvested", 0.0)
 
             # Track worst-case violation magnitude seen across any sub-step
-            max_storage_overflow = max(max_storage_overflow, info.get("storage_overflow_violation", 0.0))
-            max_storage_underflow = max(max_storage_underflow, info.get("storage_underflow_violation", 0.0))
+            max_storage_overflow = max(max_storage_overflow, info.get(
+                "storage_overflow_violation", 0.0))
+            max_storage_underflow = max(max_storage_underflow, info.get(
+                "storage_underflow_violation", 0.0))
 
             # Accumulate penalties — will be normalised below
             lagrange_penalty_accum += info.get("storage_lagrange_penalty", 0.0)
             flow_gate_penalty_accum += info.get("flow_gate_penalty", 0.0)
 
-            hard_violation_accum = hard_violation_accum or info.get("hard_violation", False)
-            constraint_violated_accum = constraint_violated_accum or info.get("constraint_violated", False)
+            hard_violation_accum = hard_violation_accum or info.get(
+                "hard_violation", False)
+            constraint_violated_accum = constraint_violated_accum or info.get(
+                "constraint_violated", False)
             if info.get("violation_id", 0) > 0:
-                violation_id_accum = max(violation_id_accum, info["violation_id"])
+                violation_id_accum = max(
+                    violation_id_accum, info["violation_id"])
 
             lf_remaining_last = info.get("lf_remaining", 0.0)
             c5_remaining_last = info.get("c5_remaining", 0.0)

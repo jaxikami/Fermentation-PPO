@@ -40,13 +40,14 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         n_eval_episodes (int): Number of independent noisy rollout iterations.
         noise_mode (str): Injection mode 'action', 'state', 'all', or 'none'.
     """
+    NOISE_STD = 0.05
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
-          f"({n_eval_episodes} episodes, noise_mode='{noise_mode}', 5% std) ---")
+          f"({n_eval_episodes} episodes, noise_mode='{noise_mode}', {NOISE_STD*100:.0f}% std) ---")
 
     lagrange_updates_prev = getattr(env, 'lagrange_updates_enabled', True)
     env.lagrange_updates_enabled = False
 
-    NOISE_STD = 0.05
+    
     # Feed-control indices in each reactor action block: 1=LF, 2=C5, 3=Out
     FEED_DIMS = [1, 2, 3]
     

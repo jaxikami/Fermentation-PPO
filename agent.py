@@ -204,65 +204,79 @@ class PPO_Agent:
 
         return safe_action.cpu().numpy().flatten(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
-    def learn(self, memory):
+    def learn(self, memory, batch_size=64, lam=0.95):
         """Standard PPO learning, but optimized over the Latent Space."""
-        # --- FIX 1: Per-batch advantage normalization ---
-        # Build discounted returns (raw, no running-stat scaling)
-        rewards = []
-        discounted_reward = 0
-        for reward, is_terminal in zip(reversed(memory.rewards), reversed(memory.is_terminals)):
-            if is_terminal:
-                discounted_reward = 0
-            discounted_reward = reward + (self.gamma * discounted_reward)
-            rewards.insert(0, discounted_reward)
+        old_states = torch.tensor(np.array(memory.states), dtype=torch.float32).to(device)
+        old_latents = torch.tensor(np.array(memory.actions), dtype=torch.float32).to(device)
+        old_logprobs = torch.tensor(np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
+        rewards = memory.rewards
+        is_terminals = memory.is_terminals
 
-        # Raw returns are used as the value target — no cumulative variance shrinkage
-        rewards_tensor = torch.tensor(rewards, dtype=torch.float32).to(device)
-
-        # Bulk numpy → GPU in one shot (much faster than stacking individual tensors)
-        old_states = torch.tensor(
-            np.array(memory.states), dtype=torch.float32).to(device)
-        old_latents = torch.tensor(
-            np.array(memory.actions), dtype=torch.float32).to(device)
-        old_logprobs = torch.tensor(
-            np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
-
+        # --- FIX 1: Generalized Advantage Estimation (GAE) ---
         with torch.no_grad():
-            state_values_old = self.policy.critic(old_states).squeeze()
-            # Advantages = return - baseline, then z-scored across this batch only
-            advantages = rewards_tensor - state_values_old
-            advantages = (advantages - advantages.mean()) / \
-                (advantages.std() + 1e-8)
+            values = self.policy.critic(old_states).squeeze().cpu().numpy()
+            
+            # To handle next-state bootstrap for the very last step, we append a 0
+            # Ideally we query the network for the absolute final state, but for episode rollouts 
+            # where the terminal state is fully done, value is 0.
+            values = np.append(values, 0.0)
+            
+            advantages = np.zeros(len(rewards), dtype=np.float32)
+            gae = 0.0
+            
+            for t in reversed(range(len(rewards))):
+                mask = 1.0 - is_terminals[t]
+                delta = rewards[t] + self.gamma * values[t + 1] * mask - values[t]
+                gae = delta + self.gamma * lam * mask * gae
+                advantages[t] = gae
+                
+            returns = advantages + values[:-1]
+            
+            advantages_tensor = torch.tensor(advantages).to(device)
+            returns_tensor = torch.tensor(returns).to(device)
+            
+            # Normalize batch advantages globally before slicing to mini-batches
+            advantages_tensor = (advantages_tensor - advantages_tensor.mean()) / (advantages_tensor.std() + 1e-8)
+
+        dataset_size = len(old_states)
+        indices = np.arange(dataset_size)
 
         for _ in range(self.K_epochs):
-            # 1. Evaluate the stored LATENTS
-            logprobs, state_values, dist_entropy = self.policy.evaluate(
-                old_states, old_latents)
+            # Shuffle indices for decorrelated Mini-Batches
+            np.random.shuffle(indices)
 
-            # --- ADDING MAPPING PENALTY ---
-            # Penalize the distance between the proposed intent and the corrected action
-            # to reduce the aliasing bottleneck and clarify the gradient.
-            unsafe_action_squashed = torch.tanh(old_latents)
-            safe_action = self.feasibility_net(
-                old_states, unsafe_action_squashed)
-            mapping_penalty = self.valueLoss(
-                unsafe_action_squashed, safe_action.detach())
+            for start in range(0, dataset_size, batch_size):
+                end = start + batch_size
+                batch_idx = indices[start:end]
+                
+                b_states = old_states[batch_idx]
+                b_latents = old_latents[batch_idx]
+                b_logprobs = old_logprobs[batch_idx]
+                b_advs = advantages_tensor[batch_idx]
+                b_returns = returns_tensor[batch_idx]
 
-            # 2. Standard PPO Loss Components
-            ratios = torch.exp(logprobs - old_logprobs.detach())
-            surr1 = ratios * advantages
-            surr2 = torch.clamp(ratios, 1 - self.eps_clip,
-                                1 + self.eps_clip) * advantages
+                # 1. Evaluate the stored LATENTS
+                logprobs, state_values, dist_entropy = self.policy.evaluate(b_states, b_latents)
 
-            # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy + mapping penalty
-            loss = -torch.min(surr1, surr2) + \
-                0.5 * self.valueLoss(torch.squeeze(state_values), rewards_tensor) - \
-                self.entropy_coeff * dist_entropy + \
-                2.0 * mapping_penalty  # Coefficient to strictly enforce mapping clarity
+                # --- ADDING MAPPING PENALTY ---
+                unsafe_action_squashed = torch.tanh(b_latents)
+                safe_action = self.feasibility_net(b_states, unsafe_action_squashed)
+                mapping_penalty = self.valueLoss(unsafe_action_squashed, safe_action.detach())
 
-            self.optimizer.zero_grad()
-            loss.mean().backward()
-            torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
-            self.optimizer.step()
+                # 2. Standard PPO Loss Components
+                ratios = torch.exp(logprobs - b_logprobs.detach())
+                surr1 = ratios * b_advs
+                surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * b_advs
+
+                # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy + mapping penalty
+                loss = -torch.min(surr1, surr2) + \
+                    0.5 * self.valueLoss(torch.squeeze(state_values), b_returns) - \
+                    self.entropy_coeff * dist_entropy + \
+                    2.0 * mapping_penalty  # Coefficient to strictly enforce mapping clarity
+
+                self.optimizer.zero_grad()
+                loss.mean().backward()
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
+                self.optimizer.step()
 
         self.policy_old.load_state_dict(self.policy.state_dict())

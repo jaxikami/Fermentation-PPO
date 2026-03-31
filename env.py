@@ -34,84 +34,80 @@ _PH_X_FACTOR = np.exp(-((_PH - 5.3752378194)**2) / (2 * (0.0093149827**2)))
 @njit(fastmath=True, cache=True)
 def calculate_rates_numba(C, params):
     """
-    Computes the instantaneous biological reaction rates based on current concentrations.
-
-    Args:
-        C (ndarray): The concentration array for 15 tracking channels.
-        params (ndarray): Additional physical parameters (placeholder).
-
-    Returns:
-        R (ndarray): The rate of change for each respective dimension.
+    Computes the instantaneous biological reaction rates based on current concentrations (Vectorized).
     """
-    # Channel indices mapped to physical species
-    i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(
-        15)
+    i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(15)
     eps = 1e-8
+    
+    n_reactors = C.shape[0]
+    R = np.zeros((n_reactors, 15))
+    
+    _ETA_param = params[0]
+    _PH_G_param = params[1]
+    _PH_X_param = params[2]
 
-    # Solid dissolution interactions
-    C_E_total = C[i_E]
-    C_solid = C[i_CS] + C[i_XS] + C[i_LS] + eps
-    Ce = np.array([0.5 * C_E_total, 0.3 * C_E_total, 0.2 * C_E_total])
-    max_ads = np.array([0.015, 0.01, 0.01])
-    k_ads = np.array([0.84, 0.1, 0.1])
+    for i in range(n_reactors):
+        C_E_total = C[i, i_E]
+        C_solid = C[i, i_CS] + C[i, i_XS] + C[i, i_LS] + eps
+        Ce = np.array([0.5 * C_E_total, 0.3 * C_E_total, 0.2 * C_E_total])
+        max_ads = np.array([0.015, 0.01, 0.01])
+        k_ads = np.array([0.84, 0.1, 0.1])
 
-    Cef = np.zeros(3)
-    Ceb = np.zeros(3)
-    for i in range(3):
-        a = k_ads[i]
-        b = 1 + k_ads[i] * C_solid * max_ads[i] - k_ads[i] * Ce[i]
-        c = -Ce[i]
-        Cef[i] = (-b + np.sqrt(b**2 - 4*a*c)) / (2*a + eps)
-        Ceb[i] = Ce[i] - Cef[i]
+        Cef = np.zeros(3)
+        Ceb = np.zeros(3)
+        for j in range(3):
+            a = k_ads[j]
+            b = 1 + k_ads[j] * C_solid * max_ads[j] - k_ads[j] * Ce[j]
+            c = -Ce[j]
+            Cef[j] = (-b + np.sqrt(b**2 - 4*a*c)) / (2*a + eps)
+            Ceb[j] = Ce[j] - Cef[j]
 
-    CebC1 = Ceb[0] * (C[i_CS] / C_solid)
-    CebC2 = Ceb[1] * (C[i_CS] / C_solid)
-    CebX3 = Ceb[2] * (C[i_XS] / C_solid)
+        CebC1 = Ceb[0] * (C[i, i_CS] / C_solid)
+        CebC2 = Ceb[1] * (C[i, i_CS] / C_solid)
+        CebX3 = Ceb[2] * (C[i, i_XS] / C_solid)
 
-    # Reaction progression rates
-    r1 = (0.00034 * _ETA * CebC1 * C[i_CS]) / (1 + (C[i_C]/0.0014) + (
-        C[i_X]/0.1007) + (C[i_G]/0.073) + (C[i_F]/10.0) + (C[i_Eth]/0.15) + eps)
-    r2 = (0.0023 * _ETA * (CebC1 + CebC2) * C[i_CS]) / (
-        1 + (C[i_C]/132.0) + (C[i_X]/0.029) + (C[i_G]/0.34) + (C[i_F]/10.0) + eps)
-    r3 = (0.07 * _ETA * Cef[1] * C[i_C]) / (24.3 * (1 +
-                                                    (C[i_X]/201.0) + (C[i_G]/3.9) + (C[i_F]/10.0)) + C[i_C] + eps)
-    r4 = (0.0087 * _ETA * CebX3 * C[i_XS]) / (1 + (C[i_C]/24.3) +
-                                              (C[i_X]/201.0) + (C[i_G]/2.34) + (C[i_F]/10.0) + eps)
-    r5 = 0.5 * r4
+        # Reaction progression rates
+        r1 = (0.00034 * _ETA_param * CebC1 * C[i, i_CS]) / (1 + (C[i, i_C]/0.0014) + (
+            C[i, i_X]/0.1007) + (C[i, i_G]/0.073) + (C[i, i_F]/10.0) + (C[i, i_Eth]/0.15) + eps)
+        r2 = (0.0023 * _ETA_param * (CebC1 + CebC2) * C[i, i_CS]) / (
+            1 + (C[i, i_C]/132.0) + (C[i, i_X]/0.029) + (C[i, i_G]/0.34) + (C[i, i_F]/10.0) + eps)
+        r3 = (0.07 * _ETA_param * Cef[1] * C[i, i_C]) / (24.3 * (1 +
+                                                        (C[i, i_X]/201.0) + (C[i, i_G]/3.9) + (C[i, i_F]/10.0)) + C[i, i_C] + eps)
+        r4 = (0.0087 * _ETA_param * CebX3 * C[i, i_XS]) / (1 + (C[i, i_C]/24.3) +
+                                                  (C[i, i_X]/201.0) + (C[i, i_G]/2.34) + (C[i, i_F]/10.0) + eps)
+        r5 = 0.5 * r4
 
-    # Monod continuous biological limits
-    monod_G = C[i_G] / (1.342 + C[i_G] + (C[i_G]**2)/4890.0 + eps)
-    eth_inh_G = max(0.0, 1 - (C[i_Eth]/103.0)**1.42)
-    tox_inh_G = (0.75/(0.75+C[i_F])) * \
-        (2.74/(2.74+C[i_ACT])) * (2.0/(2.0+C[i_HMF]))
-    qG = (1/0.47) * (0.000318 * _PH_G_FACTOR) * \
-        C[i_Cell] * monod_G * eth_inh_G * tox_inh_G
+        # Monod continuous biological limits
+        monod_G = C[i, i_G] / (1.342 + C[i, i_G] + (C[i, i_G]**2)/4890.0 + eps)
+        eth_inh_G = max(0.0, 1 - (C[i, i_Eth]/103.0)**1.42)
+        tox_inh_G = (0.75/(0.75+C[i, i_F])) * \
+            (2.74/(2.74+C[i, i_ACT])) * (2.0/(2.0+C[i, i_HMF]))
+        qG = (1/0.47) * (0.000318 * _PH_G_param) * \
+            C[i, i_Cell] * monod_G * eth_inh_G * tox_inh_G
 
-    monod_X = C[i_X] / (3.4 + C[i_X] + (C[i_X]**2)/81.3 + eps)
-    eth_inh_X = max(0.0, 1 - (C[i_Eth]/100.2)**0.608)
-    tox_inh_X = (0.35/(0.35+C[i_F])) * \
-        (0.2/(0.2+C[i_ACT])) * (10.0/(10.0+C[i_HMF]))
-    qX = (1/0.4) * (0.00083444 * _PH_X_FACTOR) * \
-        C[i_Cell] * monod_X * eth_inh_X * tox_inh_X
+        monod_X = C[i, i_X] / (3.4 + C[i, i_X] + (C[i, i_X]**2)/81.3 + eps)
+        eth_inh_X = max(0.0, 1 - (C[i, i_Eth]/100.2)**0.608)
+        tox_inh_X = (0.35/(0.35+C[i, i_F])) * \
+            (0.2/(0.2+C[i, i_ACT])) * (10.0/(10.0+C[i, i_HMF]))
+        qX = (1/0.4) * (0.00083444 * _PH_X_param) * \
+            C[i, i_Cell] * monod_X * eth_inh_X * tox_inh_X
 
-    # Toxin breakdown rates
-    qF = 4.6706E-5 * C[i_Cell] * (C[i_F] / (0.05 + C[i_F] + eps))
-    qHMF = (8.7576E-5 * C[i_Cell] * (C[i_HMF] /
-            (C[i_HMF] + 0.5 + eps))) * (0.25 / (0.25 + C[i_F] + eps))
-    qACT = 1.2292E-5 * C[i_Cell] * (C[i_ACT] / (C[i_ACT] + 2.5 + eps))
+        # Toxin breakdown rates
+        qF = 4.6706E-5 * C[i, i_Cell] * (C[i, i_F] / (0.05 + C[i, i_F] + eps))
+        qHMF = (8.7576E-5 * C[i, i_Cell] * (C[i, i_HMF] /
+                (C[i, i_HMF] + 0.5 + eps))) * (0.25 / (0.25 + C[i, i_F] + eps))
+        qACT = 1.2292E-5 * C[i, i_Cell] * (C[i, i_ACT] / (C[i, i_ACT] + 2.5 + eps))
 
-    # Compile the 15-channel matrix
-    R = np.zeros(15)
-    R[i_CS], R[i_XS], R[i_LS] = -r1-r2, -r4-r5, 0.0
-    R[i_C], R[i_G], R[i_X] = r1-r3, r2+r3-qG, r4-qX
-    R[i_F], R[i_Eth], R[i_HMF] = -qF, qG*0.47 + qX*0.4, -qHMF
-    R[i_ACT], R[i_CO2], R[i_AC] = qHMF*0.23392 - \
-        qACT, qG*0.47 + qX*0.4 + qACT*0.1, r5
+        R[i, i_CS], R[i, i_XS], R[i, i_LS] = -r1-r2, -r4-r5, 0.0
+        R[i, i_C], R[i, i_G], R[i, i_X] = r1-r3, r2+r3-qG, r4-qX
+        R[i, i_F], R[i, i_Eth], R[i, i_HMF] = -qF, qG*0.47 + qX*0.4, -qHMF
+        R[i, i_ACT], R[i, i_CO2], R[i, i_AC] = qHMF*0.23392 - \
+            qACT, qG*0.47 + qX*0.4 + qACT*0.1, r5
 
-    # Yeast cell reproduction/death
-    sugar_sum = C[i_G] + C[i_X] + eps
-    R[i_Cell] = ((C[i_G]/sugar_sum)*(qG - 2.6944E-5*C[i_Cell]) *
-                 0.115 + (C[i_X]/sugar_sum)*(qX - 1.8611E-5*C[i_Cell])*0.162)
+        # Yeast cell reproduction/death
+        sugar_sum = C[i, i_G] + C[i, i_X] + eps
+        R[i, i_Cell] = ((C[i, i_G]/sugar_sum)*(qG - 2.6944E-5*C[i, i_Cell]) *
+                     0.115 + (C[i, i_X]/sugar_sum)*(qX - 1.8611E-5*C[i, i_Cell])*0.162)
     return R
 
 
@@ -119,44 +115,43 @@ def calculate_rates_numba(C, params):
 def ode_system(C, M, F_in, F_out, Cin, params):
     """
     Combines the biological reactions and the fluid dynamics (inflow dilution)
-    into a single step equation system.
+    into a single step equation system (Vectorized).
     """
     R = calculate_rates_numba(C, params)
-
-    # Concentration changes due to inflow dilution + biological reactions.
-    # Outflow strictly removes fluid and mass equally, maintaining identical concentration.
-    dCdt = (F_in * (Cin - C)) / (M + 1e-8) + R
-
-    # Total mass change
+    dCdt = np.zeros_like(C)
     dMdt = F_in - F_out
+    for i in range(C.shape[0]):
+        for j in range(15):
+             dCdt[i, j] = (F_in[i] * (Cin[i, j] - C[i, j])) / (M[i] + 1e-8) + R[i, j]
     return dCdt, dMdt
 
 
 @njit(fastmath=True, cache=True)
 def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
     """
-    Runge-Kutta 4th Order numerical integrator.
-    Steps through continuous time mathematically to output final states.
+    Runge-Kutta 4th Order numerical integrator (Vectorized).
     """
     c = c_init.copy()
-    m = m_init
+    m = m_init.copy()
+    n_reactors = c.shape[0]
+    
     for _ in range(n_steps):
         dc1, dm1 = ode_system(c, m, F_in, F_out, Cin, params)
-        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m +
-                              0.5 * dt * dm1, F_in, F_out, Cin, params)
-        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m +
-                              0.5 * dt * dm2, F_in, F_out, Cin, params)
-        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3,
-                              F_in, F_out, Cin, params)
+        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m + 0.5 * dt * dm1, F_in, F_out, Cin, params)
+        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m + 0.5 * dt * dm2, F_in, F_out, Cin, params)
+        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3, F_in, F_out, Cin, params)
 
         c += (dt / 6.0) * (dc1 + 2.0*dc2 + 2.0*dc3 + dc4)
         m += (dt / 6.0) * (dm1 + 2.0*dm2 + 2.0*dm3 + dm4)
 
         # Enforce strict zero-boundaries
-        c = np.maximum(c, 1e-8)
-        m = np.maximum(m, 1.0)
+        for i in range(n_reactors):
+            for j in range(15):
+                if c[i, j] < 1e-8:
+                     c[i, j] = 1e-8
+            if m[i] < 1.0:
+                m[i] = 1.0
 
-        # Halt upon finding impossible divergence mathematically
         if np.any(np.isnan(c)) or np.max(c) > 3000.0:
             return c, m, True
 
@@ -196,6 +191,7 @@ class FermentationEnv:
         # [15 Chemical Channels + 1 Mass + 1 Stage Identifier + 1 Time Credit] = 18 per reactor.
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
         self.stateDim = (18 * self.n_reactors) + 3
+        self.params = np.array([_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
         # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Drain]
@@ -458,13 +454,21 @@ class FermentationEnv:
         # ==================== Phase 3: Hardware Execution ====================
         instability_detected = False
 
+        # Determine strict synchronization standard for the simulation loop
+        # All vectorized reactors must step at the frequency of the most turbulent reactor 
+        # to ensure mathematical stability in the 2D ODE integration.
+        current_n_steps = self.n_inner_steps_stable
         for i in range(self.n_reactors):
             if self.current_stage[i] == 2 and (self.base_credits[2] - self.stage_credits[i]) < 20.0:
                 current_n_steps = self.n_inner_steps_unstable
-            else:
-                current_n_steps = self.n_inner_steps_stable
-            simulation_dt = self.time_step_duration / current_n_steps
+                break
+        simulation_dt = self.time_step_duration / current_n_steps
 
+        F_ins = np.zeros(self.n_reactors)
+        F_outs = np.zeros(self.n_reactors)
+        Cins = np.zeros((self.n_reactors, 15))
+
+        for i in range(self.n_reactors):
             f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
             f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
 
@@ -485,14 +489,15 @@ class FermentationEnv:
             f_lf_act = act_lf_mass / self.time_step_duration
             f_c5_act = act_c5_mass / self.time_step_duration
 
-            Cin = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / (f_lf_act +
-                                                                   f_c5_act) if (f_lf_act + f_c5_act) > 0 else np.zeros(15)
+            F_ins[i] = f_lf_act + f_c5_act
+            F_outs[i] = f_out_reac
+            Cins[i] = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / F_ins[i] if F_ins[i] > 0 else np.zeros(15)
 
-            c_new, m_new, unstable = integrate_rk4(self.C[i], self.M[i], (
-                f_lf_act + f_c5_act), f_out_reac, Cin, self.params, simulation_dt, current_n_steps)
-            self.C[i], self.M[i] = c_new, m_new
-            if unstable:
-                instability_detected = True
+        c_new, m_new, instability_detected = integrate_rk4(
+            self.C.astype(np.float64), self.M.astype(np.float64), F_ins, F_outs, Cins, self.params, simulation_dt, current_n_steps
+        )
+        self.C = c_new
+        self.M = m_new
 
         # ==================== Phase 4: Tank Storage Update ====================
         self.S_mass += (total_reactor_outflow * self.time_step_duration -

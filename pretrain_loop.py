@@ -102,14 +102,16 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     # Spin up an Environment solely to grab physical dimension definitions 
     # without hard-coding constant floats across multiple files.
     cfg = get_main_reactor_config()
-    # control_action_interval=1 here because this env is only used to read physical
-    # dimensions (stateDim, actionDim, Mmax, etc.) — it never calls step().
-    # Pinning it to 1 guarantees no accidental 5x looser constraint bounds bleed
-    # into data_gen via the getattr fallback path.
+    # control_action_interval MUST match the runtime value (default 5) because
+    # data_gen.py reads env.control_action_interval to set CONTROL_INTERVAL.
+    # The projection network's output is held constant for the full 5-hour window,
+    # so the safety math must account for 5 hours of cumulative flow — not 1 hour.
+    # Using interval=1 here previously caused Reactor 2 (4x pump capacity) to
+    # overflow: the manifold approved flows safe for 1 hr that became lethal over 5.
     env = FermentationEnv(
         n_reactors=3, Mmax=cfg['Mmax'],
         max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5'],
-        control_action_interval=1
+        control_action_interval=5
     )
     
     model = ActionProjectionNetwork(

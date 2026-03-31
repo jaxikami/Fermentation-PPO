@@ -23,13 +23,14 @@ TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join('policy', 'fermentation_multi_ppo.pth')
 LOG_FILE = "training_log.csv"
 n_reactors = 3
+EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
 
 
-def run_evaluation(env, agent, n_eval_episodes=1000):
+def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     """
     Execute a robust evaluation of the trained policy by running multiple episodes 
     with injected Gaussian noise. This empirical test probes the policy's resilience 
-    to real-world actuator imprecision. The single best performing episode exactly 
+    to real-world sensor/actuator imprecision. The single best performing episode exactly 
     (highest total reward) is tracked, stored, and its comprehensive operational 
     trajectory is plotted for rigorous diagnostic analysis.
 
@@ -37,9 +38,10 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
         env (FermentationEnv): The instantiated physical simulation environment.
         agent (PPO_Agent): The trained Continuous Multi-Agent PPO policy network.
         n_eval_episodes (int): Number of independent noisy rollout iterations.
+        noise_mode (str): Injection mode 'action', 'state', 'all', or 'none'.
     """
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
-          f"({n_eval_episodes} episodes, 5% noise on feed controls) ---")
+          f"({n_eval_episodes} episodes, noise_mode='{noise_mode}', 5% std) ---")
 
     lagrange_updates_prev = getattr(env, 'lagrange_updates_enabled', True)
     env.lagrange_updates_enabled = False
@@ -47,6 +49,13 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
     NOISE_STD = 0.05
     # Feed-control indices in each reactor action block: 1=LF, 2=C5, 3=Out
     FEED_DIMS = [1, 2, 3]
+    
+    # State observation indices for noise (excluding rigid time variables like Stage and Credit)
+    # Total dims per reactor = 18. Indices 0-14: Conc, 15: Mass. 16: Stage, 17: Credit.
+    STATE_NOISE_DIMS = []
+    for i in range(env.n_reactors):
+        STATE_NOISE_DIMS.extend(range(i * 18, i * 18 + 16))
+    STATE_NOISE_DIMS.extend([54, 55, 56])  # Global Storage, LF stock, C5 stock
 
     best_reward = -float('inf')
     best_trajectory = None
@@ -106,16 +115,24 @@ def run_evaluation(env, agent, n_eval_episodes=1000):
         record_step()  # Record initial state before first action.
 
         while not done:
-            with torch.no_grad():
-                action, _, _ = agent.select_action(state)
+            observed_state = state.copy()
+            
+            # Inject sensor noise onto non-time-related variables before agent observes it
+            if noise_mode in ['state', 'all']:
+                for d in STATE_NOISE_DIMS:
+                    observed_state[d] += np.random.normal(0.0, NOISE_STD)
 
-            # Add Gaussian noise to feed-control dimensions only.
+            with torch.no_grad():
+                action, _, _ = agent.select_action(observed_state)
+
             noisy_action = action.copy()
-            for i in range(env.n_reactors):
-                base = i * 4
-                for d in FEED_DIMS:
-                    noisy_action[base + d] += np.random.normal(0.0, NOISE_STD)
-            noisy_action = np.clip(noisy_action, -1.0, 1.0)
+            # Inject actuator noise onto feed and product lines
+            if noise_mode in ['action', 'all']:
+                for i in range(env.n_reactors):
+                    base = i * 4
+                    for d in FEED_DIMS:
+                        noisy_action[base + d] += np.random.normal(0.0, NOISE_STD)
+                noisy_action = np.clip(noisy_action, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
             record_step(info.get("actual_a_reshaped"))
@@ -396,7 +413,7 @@ def train():
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     torch.save(agent.policy.state_dict(), MODEL_PATH)
     plot_training_results(all_rewards, full_comp_history)
-    run_evaluation(env, agent)
+    run_evaluation(env, agent, noise_mode=EVAL_NOISE_MODE)
 
 
 def evaluate_only():
@@ -446,7 +463,7 @@ def evaluate_only():
     agent.policy.eval()
     agent.policy_old.eval()
 
-    run_evaluation(env, agent)
+    run_evaluation(env, agent, noise_mode=EVAL_NOISE_MODE)
 
 
 if __name__ == "__main__":

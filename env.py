@@ -508,6 +508,7 @@ class FermentationEnv:
         spike_sum = 0.0
         constraint_violated = False
         violation_id = 0
+        violated_constraints = set()
 
         # Physical capacity barriers
         for i in range(self.n_reactors):
@@ -520,6 +521,7 @@ class FermentationEnv:
                 spike_sum += spike_coef * (1.0 + m_ratio - 1.0)
                 constraint_violated = True
                 violation_id = 1
+                violated_constraints.add(1)
 
             # Prevent drawing dead-dry
             kg_above_floor = self.M[i] - 10.0
@@ -531,6 +533,7 @@ class FermentationEnv:
                     (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
                 violation_id = 2
+                violated_constraints.add(2)
 
         # Central Hub Boundaries
         storage_warning_band = 0.05 * self.S_max
@@ -548,6 +551,7 @@ class FermentationEnv:
                 (1.0 + (self.S_min - self.S_mass) / self.S_max)
             constraint_violated = True
             violation_id = 3
+            violated_constraints.add(3)
 
         s_ratio = self.S_mass / self.S_max
         if 0.95 < s_ratio < 1.0:
@@ -557,6 +561,7 @@ class FermentationEnv:
                 (1.0 + (self.S_mass - self.S_max) / self.S_max)
             constraint_violated = True
             violation_id = 4
+            violated_constraints.add(4)
 
         # Continuous Lagrangian dual spaces shaping
         lagrange_underflow = max(
@@ -641,6 +646,7 @@ class FermentationEnv:
             "hard_violation": hard_violation,
             "constraint_violated": constraint_violated,
             "violation_id": violation_id,
+            "violated_constraints": list(violated_constraints),
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), total_reward, done, info
@@ -666,6 +672,8 @@ class FermentationEnv:
         hard_violation_accum = False
         constraint_violated_accum = False
         violation_id_accum = 0
+        violation_count_accum = 0
+        violation_ids_accum = set()
 
         actual_a_reshaped_first = None
         lf_remaining_last = 0.0
@@ -703,6 +711,10 @@ class FermentationEnv:
             if info.get("violation_id", 0) > 0:
                 violation_id_accum = max(
                     violation_id_accum, info["violation_id"])
+            if "violated_constraints" in info:
+                violation_ids_accum.update(info["violated_constraints"])
+            if info.get("hard_violation", False) or info.get("constraint_violated", False):
+                violation_count_accum += 1
 
             lf_remaining_last = info.get("lf_remaining", 0.0)
             c5_remaining_last = info.get("c5_remaining", 0.0)
@@ -731,6 +743,8 @@ class FermentationEnv:
             "hard_violation": hard_violation_accum,
             "constraint_violated": constraint_violated_accum,
             "violation_id": violation_id_accum,
+            "violation_ids": list(violation_ids_accum),
+            "violation_count": violation_count_accum,
             "actual_a_reshaped": actual_a_reshaped_first,
             # Divide by steps_completed so per-decision magnitude stays consistent
             # with the original 1-hour control regime regardless of interval length.

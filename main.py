@@ -60,6 +60,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
     best_reward = -float('inf')
     best_trajectory = None
+    total_eval_violations = 0
 
     # All-episode mass accumulators: list of lists (one per reactor),
     # each holding shape-(n_steps,) arrays from every episode.
@@ -138,8 +139,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             state, reward, done, info = env.step(noisy_action)
             record_step(info.get("actual_a_reshaped"))
             ep_reward += reward
-            if info.get("hard_violation", False):
-                ep_hard_violations += 1
+            ep_hard_violations += info.get("violation_count", 0)
+            total_eval_violations += info.get("violation_count", 0)
 
         # ---- cross-episode volume tracking ----
         for i in range(env.n_reactors):
@@ -165,6 +166,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
     try:
         print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
+        print(f"  Total control violation timesteps across all eval episodes: {total_eval_violations}")
         for i in range(env.n_reactors):
             print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
                   f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
@@ -272,7 +274,7 @@ def train():
 
     # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
-                  "flow_gate_penalty", "eth_harvested", "is_feasible"]
+                  "flow_gate_penalty", "eth_harvested", "is_feasible", "violation_count"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
@@ -304,6 +306,7 @@ def train():
         ep_reward = 0
         ep_components = {k: 0.0 for k in track_keys}
         ep_violation_id = 0
+        ep_violation_ids = set()
         done = False
         episode_safe_actions = []
 
@@ -329,6 +332,8 @@ def train():
             vid = info.get("violation_id", 0)
             if vid > 0:
                 ep_violation_id = vid
+            if "violation_ids" in info:
+                ep_violation_ids.update(info["violation_ids"])
 
             memory.rewards.append(reward)
             memory.is_terminals.append(done)
@@ -369,7 +374,7 @@ def train():
             'Smth': f'{ep_components["smoothing"]:.3f}',
             'SERLShp': f'{0.001 * ep_components["flow_gate_penalty"]:.3f}',
             'ActStd': f'{ep_action_std:.3f}',
-            'CV': ep_violation_id,
+            'CV_cnt': int(ep_components.get("violation_count", 0)),
         })
 
         # Early stopping after warmup.
@@ -396,12 +401,16 @@ def train():
                     ep_components.get("flow_gate_penalty", 0.0) * 0.001,
                     ep_components.get("eth_harvested",    0.0),
                 ]
-                violated_flag = int(ep_violation_id > 0)
+                if ep_violation_ids:
+                    violation_types_encoded = int("".join(str(vid) for vid in sorted(ep_violation_ids)))
+                else:
+                    violation_types_encoded = 0
+                violation_time_hours = int(ep_components.get("violation_count", 0))
                 for i in range(env.n_reactors):
                     material_data = [env.M[i]] + list(env.C[i])
                     log_data = (
                         [episode, ep_reward, avg_reward] +
-                        material_data + reward_data + [violated_flag]
+                        material_data + reward_data + [violation_types_encoded, violation_time_hours]
                     )
                     log_to_csv(log_files[i], log_data)
 

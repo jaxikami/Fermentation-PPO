@@ -55,6 +55,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
     best_reward = -float('inf')
     best_trajectory = None
+    total_eval_violations = 0
 
     # All-episode mass accumulators — one list per reactor, collecting a mass
     # time-series array per episode. Used to build the min/max shaded band.
@@ -63,9 +64,9 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     # Violation counters: how many episodes had at least one timestep where
     # the reactor mass exceeded the 100% hard limit or the 95% safety buffer.
     mass_limit_100 = env.Mmax          # absolute hard cap [n_reactors]
-    mass_limit_95  = env.Mmax * 0.95   # safety-buffer matching the projection network
-    viol_eps_100   = [0] * env.n_reactors
-    viol_eps_95    = [0] * env.n_reactors
+    mass_limit_95 = env.Mmax * 0.95   # safety-buffer matching the projection network
+    viol_eps_100 = [0] * env.n_reactors
+    viol_eps_95 = [0] * env.n_reactors
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -96,9 +97,12 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                     reactor_histories[i][name].append(env.C[i, j])
             if a_reshaped is not None:
                 for i in range(env.n_reactors):
-                    flows[f'LF_{i+1}'].append(a_reshaped[i, 1] * env.max_flow_LF[i])
-                    flows[f'C5_{i+1}'].append(a_reshaped[i, 2] * env.max_flow_C5[i])
-                    flows[f'Out_{i+1}'].append(a_reshaped[i, 3] * env.max_flow_out_reac)
+                    flows[f'LF_{i+1}'].append(a_reshaped[i, 1]
+                                              * env.max_flow_LF[i])
+                    flows[f'C5_{i+1}'].append(a_reshaped[i, 2]
+                                              * env.max_flow_C5[i])
+                    flows[f'Out_{i+1}'].append(a_reshaped[i, 3]
+                                               * env.max_flow_out_reac)
             else:
                 for key in flow_keys:
                     flows[key].append(0)
@@ -107,7 +111,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
         while not done:
             observed_state = state.copy()
-            
+
             # Inject sensor noise onto non-time-related variables before agent observes it
             if noise_mode in ['state', 'all']:
                 for d in STATE_NOISE_DIMS:
@@ -122,14 +126,15 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 for i in range(env.n_reactors):
                     base = i * 4
                     for d in FEED_DIMS:
-                        noisy_action[base + d] += np.random.normal(0.0, NOISE_STD)
+                        noisy_action[base +
+                                     d] += np.random.normal(0.0, NOISE_STD)
                 noisy_action = np.clip(noisy_action, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
             record_step(info.get("actual_a_reshaped"))
             ep_reward += reward
-            if info.get("hard_violation", False):
-                ep_hard_violations += 1
+            ep_hard_violations += info.get("violation_count", 0)
+            total_eval_violations += info.get("violation_count", 0)
 
         # ---- Cross-episode volume tracking ----
         for i in range(env.n_reactors):
@@ -153,6 +158,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             }
 
     print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
+    print(
+        f"  Total control violation timesteps across all eval episodes: {total_eval_violations}")
     for i in range(env.n_reactors):
         print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
               f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
@@ -257,7 +264,7 @@ def train():
 
     # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
-                  "flow_gate_penalty", "eth_harvested", "is_feasible"]
+                  "flow_gate_penalty", "eth_harvested", "is_feasible", "violation_count"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
@@ -286,6 +293,7 @@ def train():
         ep_reward = 0
         ep_components = {k: 0.0 for k in track_keys}
         ep_violation_id = 0
+        ep_violation_ids = set()
         done = False
         episode_safe_actions = []
 
@@ -309,6 +317,8 @@ def train():
             vid = info.get("violation_id", 0)
             if vid > 0:
                 ep_violation_id = vid
+            if "violation_ids" in info:
+                ep_violation_ids.update(info["violation_ids"])
 
             memory.rewards.append(reward)
             memory.is_terminals.append(done)
@@ -342,7 +352,7 @@ def train():
             'Eff': f'{ep_components["eff"]:.2f}',
             'Smth': f'{ep_components["smoothing"]:.3f}',
             'ActStd': f'{ep_action_std:.3f}',
-            'CV': ep_violation_id,
+            'CV_cnt': int(ep_components.get("violation_count", 0)),
         })
 
         # Early stopping after warmup.
@@ -353,7 +363,8 @@ def train():
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
-                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), f"best_{os.path.basename(MODEL_PATH)}")
+                best_model_path = os.path.join(os.path.dirname(
+                    MODEL_PATH), f"best_{os.path.basename(MODEL_PATH)}")
                 torch.save(agent.policy.state_dict(), best_model_path)
             else:
                 no_improve_count += 1
@@ -367,12 +378,16 @@ def train():
                     ep_components.get("flow_gate_penalty", 0.0) * 0.001,
                     ep_components.get("eth_harvested",    0.0),
                 ]
-                violated_flag = int(ep_violation_id > 0)
+                if ep_violation_ids:
+                    violation_types_encoded = int("".join(str(vid) for vid in sorted(ep_violation_ids)))
+                else:
+                    violation_types_encoded = 0
+                violation_time_hours = int(ep_components.get("violation_count", 0))
                 for i in range(env.n_reactors):
                     material_data = [env.M[i]] + list(env.C[i])
                     log_data = (
                         [episode, ep_reward, avg_reward] +
-                        material_data + reward_data + [violated_flag]
+                        material_data + reward_data + [violation_types_encoded, violation_time_hours]
                     )
                     log_to_csv(log_files[i], log_data)
 
@@ -424,7 +439,8 @@ def evaluate_only():
         )
 
     try:
-        state_dict = torch.load(MODEL_PATH, map_location=device, weights_only=True)
+        state_dict = torch.load(
+            MODEL_PATH, map_location=device, weights_only=True)
     except TypeError:
         state_dict = torch.load(MODEL_PATH, map_location=device)
 

@@ -440,6 +440,7 @@ class FermentationEnvBench:
         spike_sum = 0.0
         constraint_violated = False
         violation_id = 0
+        violated_constraints = set()
 
         # Physical capacity barriers
         for i in range(self.n_reactors):
@@ -451,6 +452,7 @@ class FermentationEnvBench:
                 spike_sum += spike_coef * (1.0 + m_ratio - 1.0)
                 constraint_violated = True
                 violation_id = 1
+                violated_constraints.add(1)
 
             kg_above_floor = self.M[i] - 10.0
             if 0.0 < kg_above_floor < 500.0:
@@ -461,6 +463,7 @@ class FermentationEnvBench:
                     (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
                 violation_id = 2
+                violated_constraints.add(2)
 
         # Central Hub Boundaries
         storage_warning_band = 0.05 * self.S_max
@@ -476,6 +479,7 @@ class FermentationEnvBench:
                 (1.0 + (self.S_min - self.S_mass) / self.S_max)
             constraint_violated = True
             violation_id = 3
+            violated_constraints.add(3)
 
         s_ratio = self.S_mass / self.S_max
         if 0.95 < s_ratio < 1.0:
@@ -485,6 +489,7 @@ class FermentationEnvBench:
                 (1.0 + (self.S_mass - self.S_max) / self.S_max)
             constraint_violated = True
             violation_id = 4
+            violated_constraints.add(4)
 
         # Soft boundary on feedstock
         lf_ratio = self.total_lf / self.initial_lf
@@ -534,6 +539,7 @@ class FermentationEnvBench:
             "hard_violation": hard_violation,
             "constraint_violated": constraint_violated,
             "violation_id": violation_id,
+            "violated_constraints": list(violated_constraints),
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), total_reward, done, info
@@ -556,6 +562,8 @@ class FermentationEnvBench:
         hard_violation_accum = False
         constraint_violated_accum = False
         violation_id_accum = 0
+        violation_count_accum = 0
+        violation_ids_accum = set()
         
         actual_a_reshaped_first = None
         lf_remaining_last = 0.0
@@ -579,6 +587,10 @@ class FermentationEnvBench:
             constraint_violated_accum = constraint_violated_accum or info.get("constraint_violated", False)
             if info.get("violation_id", 0) > 0:
                 violation_id_accum = max(violation_id_accum, info["violation_id"])
+            if "violated_constraints" in info:
+                violation_ids_accum.update(info["violated_constraints"])
+            if info.get("hard_violation", False) or info.get("constraint_violated", False):
+                violation_count_accum += 1
                 
             lf_remaining_last = info.get("lf_remaining", 0.0)
             c5_remaining_last = info.get("c5_remaining", 0.0)
@@ -602,6 +614,8 @@ class FermentationEnvBench:
             "hard_violation": hard_violation_accum,
             "constraint_violated": constraint_violated_accum,
             "violation_id": violation_id_accum,
+            "violation_ids": list(violation_ids_accum),
+            "violation_count": violation_count_accum,
             "actual_a_reshaped": actual_a_reshaped_first,
         }
         return state, total_reward, done, info_out

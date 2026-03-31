@@ -41,7 +41,7 @@ def initialize_csv(base_name, n_reactors, species_names):
     reward_headers = ['prod', 'constraint', 'eff', 'smoothing',
                       'serl_shaping', 'eth_harvested']
     header = (['Episode', 'Total_Reward', 'Avg_Reward'] +
-              material_headers + reward_headers + ['constraint_violated'])
+              material_headers + reward_headers + ['violation_types', 'violation_time_hours'])
 
     for f_name in file_names:
         with open(f_name, mode='w', newline='') as file:
@@ -406,6 +406,14 @@ def plot_training_results(rewards, component_history, window=100):
         smoothed = np.convolve(component_history["flow_gate_penalty"],
                                np.ones(window)/window, mode='valid')
         plt.plot(smoothed * 0.001, label="serl_shaping (×0.001)")
+    
+    if "violation_count" in component_history and len(component_history["violation_count"]) >= window:
+        smoothed_viol = np.convolve(component_history["violation_count"], np.ones(window)/window, mode='valid')
+        ax_viol = plt.gca().twinx()
+        ax_viol.plot(smoothed_viol, label="violation_count", color="maroon", linestyle=":")
+        ax_viol.set_ylabel("Violation Count", color="maroon")
+        ax_viol.legend(loc="upper right", fontsize="x-small")
+
     plt.legend(fontsize="x-small")
     plt.title("Penalty Components (reward-equivalent units)")
 

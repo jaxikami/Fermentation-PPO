@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.optim as optim
 import matplotlib.pyplot as plt
 import numpy as np
+import concurrent.futures
 from tqdm import tqdm
 from torch.amp import autocast, GradScaler
 from data_gen import get_fresh_batch_dataset
@@ -56,8 +57,8 @@ class ActionProjectionNetwork(nn.Module):
         # We explicitly initialize the final layer weights incredibly close to 0 
         # so the network intrinsically begins its training life defaulting to an 
         # Identity mapping (Output = Input) before it learns constraints.
-        nn.init.uniform_(self.final_layer.weight, -1e-2, 1e-2)
-        nn.init.constant_(self.final_layer.bias, 0)
+        nn.init.constant_(self.final_layer.weight, 0.0)
+        nn.init.constant_(self.final_layer.bias, 0.0)
         
         self.elu = nn.ELU()
 
@@ -81,7 +82,16 @@ class ActionProjectionNetwork(nn.Module):
         # not the raw final action. By subtracting this delta from the `nom_act_norm`, 
         # we naturally bias the system toward the Agent's original intent as securely as possible.
         delta = self.final_layer(x_combined)
-        u_nn = nom_act_norm - delta
+
+        # 1. Topological Masking
+        # Ensure the abstract time multiplier (Index 0 of every reactor) is never mathematically altered.
+        batch_size = delta.size(0)
+        delta_view = delta.view(batch_size, -1, 4)
+        delta_masked = delta_view.clone()
+        delta_masked[:, :, 0] = 0.0
+        delta_masked = delta_masked.view(batch_size, -1)
+
+        u_nn = nom_act_norm - delta_masked
 
         # Ensure the mathematically corrected action fits snugly into the [-1.0, 1.0] scaling space
         # expected by the Environment step() logic below.
@@ -167,17 +177,29 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     else:
         scaler = None
 
+    # 3. Asynchronous Data Generation Background Worker
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future_dataset = None
+
+    # Initial explicit spawn for Epoch 0
+    b_s_raw, b_a_norm, b_y_target = get_fresh_batch_dataset(buffer_size, bias=0.7)
+    # 2. Pre-computing Safe Condition Masks
+    is_safe_mask_raw = (torch.abs(b_y_target - b_a_norm) < 1e-6).float()
+
     for epoch in pbar:
         # ---------------------------------------------------------------------
         # Dynamic Dataset Replacement Phase
-        # When remainder is 0, obliterate the existing dataset buffer and generate
-        # a totally fresh simulated environment containing randomized failure states.
         # ---------------------------------------------------------------------
         if epoch % refresh_interval == 0:
             buffer_success_count = 0
-            # Ask data_gen.py to execute the actual projection mathematics natively on the CPU/GPU logic
-            b_s_raw, b_a_norm, b_y_target = get_fresh_batch_dataset(
-                buffer_size, bias=0.7)
+            
+            if epoch > 0 and future_dataset is not None:
+                # Instantly retrieve the dataset generated in the background
+                b_s_raw, b_a_norm, b_y_target = future_dataset.result()
+                is_safe_mask_raw = (torch.abs(b_y_target - b_a_norm) < 1e-6).float()
+                
+            # Spawn the next required dataset batch asynchronously
+            future_dataset = executor.submit(get_fresh_batch_dataset, buffer_size, 0.7)
 
         model.train()
         epoch_raw_loss = 0
@@ -192,6 +214,7 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
             b_s = b_s_raw[batch_idx]       # State Input
             b_a = b_a_norm[batch_idx]      # Unsafe Intent Input
             b_y = b_y_target[batch_idx]    # True Mathematically Projected target Output
+            b_safe_mask = is_safe_mask_raw[batch_idx]  # Precomputed static mask
 
             optimizer.zero_grad()
 
@@ -208,11 +231,9 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 # Loss Factor 1: The "Identity" / "Safe Zone" Pass-through
                 # We identify sample actions that the native physics generator deemed perfectly safe 
                 # (Meaning intent == target output constraint). 
-                is_safe_mask = (torch.abs(b_y - b_a) < 1e-6).float() 
-                
                 # We harshly penalize the neural network if it attempts to warp, reshape, or alter
                 # these actions in anyway. It must learn strict identity passthrough.
-                identity_loss = torch.mean(((pred_y - b_a)**2) * is_safe_mask)
+                identity_loss = torch.mean(((pred_y - b_a)**2) * b_safe_mask)
                 
                 # ---------------------------------------------------------------------
                 # Loss Factor 2: The Priority Flow-Physics constraints

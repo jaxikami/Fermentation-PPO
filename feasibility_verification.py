@@ -35,6 +35,8 @@ def validate_dataset(num_samples=10000, bias=0.7):
     F_MAX_C5 = torch.tensor(
         env.max_flow_C5, dtype=torch.float32, device=device) * 3600.0
     F_MAX_OUT = env.max_flow_out_reac * 3600.0
+    S_MAX_PHYS = env.S_max
+    S_OUT_RATE = env.S_out_rate * 3600.0
 
     # Same reasoning as get_fresh_batch_dataset: constraint math must use the inner 1-hour tick,
     # not the full 5-hour outer RL interval, so validation results match actual step() enforcement.
@@ -71,8 +73,10 @@ def validate_dataset(num_samples=10000, bias=0.7):
 
     # Step 3: Recover baseline Global feed inventories from the final indices of the Array payload tail.
     # Position: exactly tracking the 18 * n_reactors payload start offset.
+    norm_S = states[:, n_reactors * 18:n_reactors * 18 + 1]       # [N, 1]
     norm_LF = states[:, n_reactors * 18 + 1:n_reactors * 18 + 2]  # [N, 1]
     norm_C5 = states[:, n_reactors * 18 + 2:n_reactors * 18 + 3]  # [N, 1]
+    S_phys = norm_S * S_MAX_PHYS        # [N, 1] starting kg
     lf_phys = norm_LF * env.initial_lf  # [N, 1] starting kg pool
     c5_phys = norm_C5 * env.initial_c5  # [N, 1] starting kg pool
 
@@ -104,6 +108,15 @@ def validate_dataset(num_samples=10000, bias=0.7):
     total_c5_used = torch.sum(f_c5, dim=1, keepdim=True) * CONTROL_INTERVAL
     c4_pass = (total_c5_used <= c5_phys + tol).squeeze(1).sum().item()
     results["C4 C5 Stock"] = (c4_pass, num_samples)
+
+    # Check 5 (C5): Did total projected outflow surpass the available central storage tank space?
+    s_max_safe = S_MAX_PHYS * SAFE_BUFFER
+    max_total_outflow_mass = (s_max_safe - S_phys) + (S_OUT_RATE * CONTROL_INTERVAL)
+    max_total_outflow_mass = torch.clamp(max_total_outflow_mass, min=0.0)
+    
+    total_outflow_used = torch.sum(f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
+    c5_pass = (total_outflow_used <= max_total_outflow_mass + tol).squeeze(1).sum().item()
+    results["C5 Storage Overfill"] = (c5_pass, num_samples)
 
     # Display final aggregated validation stats to terminal
     all_pass = True
@@ -210,7 +223,8 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_M = torch.rand(num_samples, n_reactors,
                             device=device) * 0.5
 
-        norm_stage = torch.rand(num_samples, n_reactors, device=device)
+        discrete_stage = torch.randint(0, 5, (num_samples, n_reactors), device=device)
+        norm_stage = discrete_stage.float() / 4.0
         norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
 
         # Exterior Tanks
@@ -268,6 +282,9 @@ def run_synchronized_stress_test(num_test_samples=5000):
         if n_r > 0:
             norm_M[mask, r] = 0.93 + torch.rand(n_r,
                                                 device=device) * 0.03
+                                                
+    # CRITICAL: Force reactors into Stage 1 (Feed) so SE-RL allows Inflow
+    norm_stage = torch.full((num_test_samples, n_reactors), 0.25, device=device)
 
     states = construct_state_tensor(
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
@@ -369,6 +386,9 @@ def run_synchronized_stress_test(num_test_samples=5000):
         device=device,
         dtype=torch.float32
     ) / M_MAX.unsqueeze(0)
+    
+    # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow
+    norm_stage = torch.full((num_test_samples, n_reactors), 0.75, device=device)
 
     # --- Pre-Test Input Feasibility Validation ---
     # We must analytically confirm that a valid solution actually EXISTS.

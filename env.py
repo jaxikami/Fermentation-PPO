@@ -245,11 +245,9 @@ class FermentationEnv:
         # ---------------- Lagrangian Multiplier Logic ----------------
         # Ensures that constraint violations persist through the dual space variables
         self.storage_underflow_lambda = 0.0
-        self.storage_overflow_lambda = 0.0
 
         # Gradient ascent step rates
         self.storage_underflow_lambda_lr = 100.0
-        self.storage_overflow_lambda_lr = 30.0
 
         # Descent decay mapping
         self.storage_lambda_decay = 0.005 / 600.0
@@ -279,7 +277,6 @@ class FermentationEnv:
         # 2. Per-episode Lagrange multiplier reset
         if self.reset_lambdas_per_episode:
             self.storage_underflow_lambda = 0.0
-            self.storage_overflow_lambda = 0.0
 
         # 3. Reactor State Initialization
         self.M = np.full(self.n_reactors, 10000.0)
@@ -368,7 +365,6 @@ class FermentationEnv:
             'time_step_count': self.time_step_count,
             'prev_flow_action': self.prev_flow_action.copy(),
             'storage_underflow_lambda': self.storage_underflow_lambda,
-            'storage_overflow_lambda': self.storage_overflow_lambda,
         }
 
     def _set_full_internal_state(self, state_dict):
@@ -383,7 +379,6 @@ class FermentationEnv:
         self.time_step_count = state_dict['time_step_count']
         self.prev_flow_action = state_dict['prev_flow_action'].copy()
         self.storage_underflow_lambda = state_dict['storage_underflow_lambda']
-        self.storage_overflow_lambda = state_dict['storage_overflow_lambda']
 
     def _step_internal(self, action, is_first=True):
         """
@@ -572,12 +567,9 @@ class FermentationEnv:
         # Continuous Lagrangian dual spaces shaping
         lagrange_underflow = max(
             0.0, storage_underflow_violation - self.storage_lambda_target_slack)
-        lagrange_overflow = max(
-            0.0, storage_overflow_violation - self.storage_lambda_target_slack)
 
         storage_lagrange_penalty = (
-            self.storage_underflow_lambda * lagrange_underflow +
-            self.storage_overflow_lambda * lagrange_overflow
+            self.storage_underflow_lambda * lagrange_underflow
         )
 
         if self.lagrange_updates_enabled:
@@ -590,15 +582,6 @@ class FermentationEnv:
                     1.0 - self.storage_lambda_decay)
             self.storage_underflow_lambda = min(
                 self.storage_lambda_max, max(0.0, new_u))
-
-            if lagrange_overflow > 0.0:
-                new_o = (self.storage_overflow_lambda +
-                         self.storage_overflow_lambda_lr * lagrange_overflow)
-            else:
-                new_o = self.storage_overflow_lambda * (
-                    1.0 - self.storage_lambda_decay)
-            self.storage_overflow_lambda = min(
-                self.storage_lambda_max, max(0.0, new_o))
 
         # Soft boundary on feedstock
         lf_ratio = self.total_lf / self.initial_lf

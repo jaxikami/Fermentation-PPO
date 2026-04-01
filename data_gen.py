@@ -63,6 +63,10 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     INITIAL_LF = env.initial_lf
     INITIAL_C5 = env.initial_c5
 
+    # Storage tank limits
+    S_MAX_PHYS = env.S_max
+    S_OUT_RATE = env.S_out_rate * 3600.0  # kg/h
+
     # Per-step timing variables and practical safety margins used by the environment step logic.
     # CRITICAL: The projection network is invoked ONCE per RL decision, and its output is
     # blindly repeated for control_action_interval consecutive inner ticks (default 5 hours).
@@ -130,8 +134,9 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     norm_M = norm_M[perm]
 
     # C) Stage and remaining-credit block: 1 stage indicator + 1 credit indicator per reactor.
-    # Sampled totally uniformly.
-    norm_stage = torch.rand(num_samples, n_reactors, device=device)
+    # Biological stages are strictly discrete [0, 1, 2, 3, 4] scaling to [0.0, 0.25, 0.5, 0.75, 1.0]
+    discrete_stage = torch.randint(0, 5, (num_samples, n_reactors), device=device)
+    norm_stage = discrete_stage.float() / 4.0
     norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
 
     # D) Global Storage block (post-reactor product buffer): 1 value total.
@@ -169,6 +174,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     M_phys = norm_M * M_MAX
     LF_phys = norm_LF * INITIAL_LF
     C5_phys = norm_C5 * INITIAL_C5
+    S_phys = norm_S * S_MAX_PHYS
 
     # -------------------------------------------------------------------------
     # 3) Sample nominal "unsafe intent" actions in [-1, 1].
@@ -180,6 +186,36 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # Actions map [-1, 1] -> [0, 1] internally to act as scaling factors against maximum bounds.
     a_scaled = (nom_actions + 1.0) / 2.0
     a_reshaped = a_scaled.view(num_samples, n_reactors, 4)
+
+    # ==================== Phase 1: Native Stage Rules (SE-RL) ====================
+    # Force flows to zero if the reactor's biological stage mathematically forbids them,
+    # imitating the hard-coded masking gate from env.py.
+    # Stage 0: Feed C5            -> LF=0, Out=0
+    # Stage 1: Feed LF & C5       -> Out=0
+    # Stage 2: React             -> LF=0, C5=0, Out=0
+    # Stage 3: Harvest           -> LF=0, C5=0
+    # Stage 4: Cleanup           -> LF=0, C5=0, Out=0
+
+    mask_s0 = (discrete_stage == 0)
+    a_reshaped[mask_s0, 1] = 0.0
+    a_reshaped[mask_s0, 3] = 0.0
+
+    mask_s1 = (discrete_stage == 1)
+    a_reshaped[mask_s1, 3] = 0.0
+
+    mask_s2 = (discrete_stage == 2)
+    a_reshaped[mask_s2, 1] = 0.0
+    a_reshaped[mask_s2, 2] = 0.0
+    a_reshaped[mask_s2, 3] = 0.0
+
+    mask_s3 = (discrete_stage == 3)
+    a_reshaped[mask_s3, 1] = 0.0
+    a_reshaped[mask_s3, 2] = 0.0
+
+    mask_s4 = (discrete_stage == 4)
+    a_reshaped[mask_s4, 1] = 0.0
+    a_reshaped[mask_s4, 2] = 0.0
+    a_reshaped[mask_s4, 3] = 0.0
 
     # Extract the requested raw physical flow rates for feed streams and output stream.
     # Index keys per reactor: 0=time multiplier(ignored here), 1=LF, 2=C5, 3=Out
@@ -246,8 +282,23 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
                            torch.ones_like(C5_phys))
     target_f_c5 = target_f_c5 * c5_scale
 
-    # Note: Global storage (product buffering) constraints are not projected here
-    # to allow the RL to learn storage management via soft rewards, keeping the system tractable.
+    # C5: Prevent Global Storage Overflow.
+    # The global storage tank receives all outflow from all reactors, while draining at a constant S_OUT_RATE.
+    # S_curr + (total_reactor_outflow - S_out_rate) * CONTROL_INTERVAL <= S_max * SAFE_BUFFER
+    s_max_safe = S_MAX_PHYS * SAFE_BUFFER
+    
+    # Calculate the maximum allowable total mass we can push into the storage tank
+    # over this interval without overflowing it.
+    max_total_outflow_mass = (s_max_safe - S_phys) + (S_OUT_RATE * CONTROL_INTERVAL)
+    max_total_outflow_mass = torch.clamp(max_total_outflow_mass, min=0.0)
+    
+    total_outflow_requested = torch.sum(target_f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
+    
+    outflow_scale = torch.where(total_outflow_requested > max_total_outflow_mass,
+                                max_total_outflow_mass / (total_outflow_requested + 1e-8),
+                                torch.ones_like(max_total_outflow_mass))
+                                
+    target_f_out = target_f_out * outflow_scale
 
     # -------------------------------------------------------------------------
     # 6) Reversibly convert the perfectly projected physical flows back

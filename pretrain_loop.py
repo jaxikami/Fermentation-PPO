@@ -174,10 +174,10 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     # Anti-Stall plateau tracking 
     best_moving_avg = float('inf')
     plateau_counter = 0                     # How many epochs since we saw measurable improvement
-    patience = 2000                         # Give it 2000 epochs of plateaued sliding before killing the job
+    patience = 2500                         # Give it 2500 epochs of plateaued sliding before killing the job
     window_size = 200                       # Evaluation averaging window to smooth noise
     improvement_threshold = 1e-3
-    min_training = 10000                    # Prevent early killing due to volatile initialization
+    min_training = 15000                    # Prevent early killing due to volatile initialization
 
     pbar = tqdm(range(epochs), desc="Training Safeguard Manifold")
     
@@ -265,9 +265,8 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 # Notice we enforce extreme gravity to `identity_loss` (15.0x) to ensure
                 # the network absolutely never interferes with valid RL intent, which ruins training clarity.
                 total_loss_batch = (
-                    1.0 *  unbiased_mse_batch + 
-                    8.0 *  loss_safety + 
-                    15.0 * identity_loss
+                    10.0 *  loss_safety + 
+                    1.0 * identity_loss
                 )
                 
                 return total_loss_batch, unbiased_mse_batch
@@ -380,5 +379,5 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
 
 if __name__ == "__main__":
     # Set `load=True` to resume training from an existing policy checkpoint.
-    run_pretraining(load=False)
+    run_pretraining(load=True)
 

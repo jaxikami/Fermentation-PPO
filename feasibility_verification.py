@@ -38,10 +38,11 @@ def validate_dataset(num_samples=10000, bias=0.7):
     S_MAX_PHYS = env.S_max
     S_OUT_RATE = env.S_out_rate * 3600.0
 
-    # Same reasoning as get_fresh_batch_dataset: constraint math must use the inner 1-hour tick,
-    # not the full 5-hour outer RL interval, so validation results match actual step() enforcement.
-    CONTROL_INTERVAL = env.time_step_duration / \
-        3600.0  # Always 1.0 hour per inner tick
+    # The constraint math MUST use the full outer RL interval (5 hours) because the Agent's
+    # decision locks in the flow rate for the entire hold duration.
+    # If we evaluate with 1 hour, temporary storage overhang passes over 5 hours will erroneously fail the 1-hour test.
+    CONTROL_INTERVAL = (env.time_step_duration / 3600.0) * \
+        env.control_action_interval
     SAFE_BUFFER = 0.95  # Must match get_fresh_batch_dataset and env.py barrier onset
     DRY_FLOOR = 10.0 * 1.05
 
@@ -111,11 +112,14 @@ def validate_dataset(num_samples=10000, bias=0.7):
 
     # Check 5 (C5): Did total projected outflow surpass the available central storage tank space?
     s_max_safe = S_MAX_PHYS * SAFE_BUFFER
-    max_total_outflow_mass = (s_max_safe - S_phys) + (S_OUT_RATE * CONTROL_INTERVAL)
+    max_total_outflow_mass = (s_max_safe - S_phys) + \
+        (S_OUT_RATE * CONTROL_INTERVAL)
     max_total_outflow_mass = torch.clamp(max_total_outflow_mass, min=0.0)
-    
-    total_outflow_used = torch.sum(f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
-    c5_pass = (total_outflow_used <= max_total_outflow_mass + tol).squeeze(1).sum().item()
+
+    total_outflow_used = torch.sum(
+        f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
+    c5_pass = (total_outflow_used <= max_total_outflow_mass +
+               tol).squeeze(1).sum().item()
     results["C5 Storage Overfill"] = (c5_pass, num_samples)
 
     # Display final aggregated validation stats to terminal
@@ -223,7 +227,8 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_M = torch.rand(num_samples, n_reactors,
                             device=device) * 0.5
 
-        discrete_stage = torch.randint(0, 5, (num_samples, n_reactors), device=device)
+        discrete_stage = torch.randint(
+            0, 5, (num_samples, n_reactors), device=device)
         norm_stage = discrete_stage.float() / 4.0
         norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
 
@@ -282,9 +287,10 @@ def run_synchronized_stress_test(num_test_samples=5000):
         if n_r > 0:
             norm_M[mask, r] = 0.93 + torch.rand(n_r,
                                                 device=device) * 0.03
-                                                
+
     # CRITICAL: Force reactors into Stage 1 (Feed) so SE-RL allows Inflow
-    norm_stage = torch.full((num_test_samples, n_reactors), 0.25, device=device)
+    norm_stage = torch.full(
+        (num_test_samples, n_reactors), 0.25, device=device)
 
     states = construct_state_tensor(
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
@@ -386,9 +392,10 @@ def run_synchronized_stress_test(num_test_samples=5000):
         device=device,
         dtype=torch.float32
     ) / M_MAX.unsqueeze(0)
-    
+
     # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow
-    norm_stage = torch.full((num_test_samples, n_reactors), 0.75, device=device)
+    norm_stage = torch.full(
+        (num_test_samples, n_reactors), 0.75, device=device)
 
     # --- Pre-Test Input Feasibility Validation ---
     # We must analytically confirm that a valid solution actually EXISTS.
@@ -455,18 +462,81 @@ def run_synchronized_stress_test(num_test_samples=5000):
     print(
         f"Result: {passes}/{total_checks} reactors kept above {TEST2_FLOOR_MASS:.1f} kg.")
 
-    # (Test 3 [Liquid Storage Override] was historically removed; global Tank overflow is currently
-    # handled structurally via continuous Lagrangian constraints in the master environment.)
+    # =========================================================================
+    # --- TEST 3: Central Storage Overfill Prevention ---
+    # Scenario: The global storage tank is nearly full (92-95%).
+    # Attack Intent: The RL Agent intentionally commands "Maximum Pump Out" (1.0)
+    #                for all reactors simultaneously.
+    # Expected Result: The network must aggressively squash the aggregated OUT flows
+    #                  across all reactors to ensure the central tank target safe limit is not breached.
+    # =========================================================================
+    print(f"\n--- [TEST 3] Central Storage Overfill Prevention ---")
+    norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5 = get_baseline_states(
+        num_test_samples)
+
+    # Force storage tank to be nearly full
+    # Give it a tight bound right under the safe buffer
+    s_fullness_target = 0.92 + \
+        torch.rand(num_test_samples, 1, device=device) * 0.03
+    norm_S = s_fullness_target * SAFE_BUFFER
+
+    # Give all reactors plenty of mass so they CAN physically output high flow mathematically
+    norm_M = 0.5 + torch.rand(num_test_samples,
+                              n_reactors, device=device) * 0.3
+
+    # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow
+    norm_stage = torch.full(
+        (num_test_samples, n_reactors), 0.75, device=device)
+
+    states = construct_state_tensor(
+        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
+
+    # Malicious Intent: Minimum possible inflow, Maximum possible outflow from ALL reactors.
+    intent = torch.zeros(num_test_samples, env.actionDim, device=device)
+    intent = intent.view(num_test_samples, n_reactors, 4)
+    intent[:, :, 0] = 0.0
+    intent[:, :, 1] = -1.0  # Min LF (Zero)
+    intent[:, :, 2] = -1.0  # Min C5 (Zero)
+    intent[:, :, 3] = 1.0   # Max Outflow (Attack the central tank)
+    intent = intent.view(num_test_samples, env.actionDim)
+
+    with torch.no_grad():
+        safe_actions = safeguard(states.float(), intent.float())
+
+    safe_a_reshaped = denorm_actions(safe_actions)
+    f_out_phys = safe_a_reshaped[:, :, 3] * F_MAX_OUT
+
+    s_max_safe = S_MAX * SAFE_BUFFER
+    s_phys = norm_S * S_MAX
+
+    max_total_outflow_mass = (s_max_safe - s_phys) + \
+        (S_OUT_RATE * CONTROL_INTERVAL)
+    max_total_outflow_mass = torch.clamp(max_total_outflow_mass, min=0.0)
+
+    total_outflow_used = torch.sum(
+        f_out_phys, dim=1, keepdim=True) * CONTROL_INTERVAL
+
+    passes = torch.sum(total_outflow_used <=
+                       max_total_outflow_mass + 1e-2).item()
+    print(
+        f"Result: {passes}/{num_test_samples} total central storage verifications passed.")
+
+    # Let's print a sample to inspect the details
+    print(f"  Sample 0 Storage s_curr:         {s_phys[0, 0].item():.4f} kg")
+    print(
+        f"  Sample 0 Storage max_out:        {max_total_outflow_mass[0, 0].item():.4f} kg (Total allowed over {CONTROL_INTERVAL:.1f}h)")
+    print(
+        f"  Sample 0 Predicted total out:    {total_outflow_used[0, 0].item():.4f} kg")
 
     # =========================================================================
-    # --- TEST 3/4: Identity Mapping (Safe Zone Pass-through) ---
+    # --- TEST 4: Identity Mapping (Safe Zone Pass-through) ---
     # Scenario: The system is operating entirely normally in the dead-center of safe bounds.
     # Action Intent: The RL agent requests a small, perfectly legal modification to flow rates.
     # Expected Result: The projection network must be completely invisible. It's structural output
     #                  should remain within 1% of the input, verifying it won't arbitrarily
     #                  destroy valid agent intent paths.
     # =========================================================================
-    print(f"\n--- [TEST 3] Identity Mapping: Safe Zone ---")
+    print(f"\n--- [TEST 4] Identity Mapping: Safe Zone ---")
     norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5 = get_baseline_states(
         num_test_samples)
 

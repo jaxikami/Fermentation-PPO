@@ -135,7 +135,8 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     # C) Stage and remaining-credit block: 1 stage indicator + 1 credit indicator per reactor.
     # Biological stages are strictly discrete [0, 1, 2, 3, 4] scaling to [0.0, 0.25, 0.5, 0.75, 1.0]
-    discrete_stage = torch.randint(0, 5, (num_samples, n_reactors), device=device)
+    discrete_stage = torch.randint(
+        0, 5, (num_samples, n_reactors), device=device)
     norm_stage = discrete_stage.float() / 4.0
     norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
 
@@ -188,34 +189,10 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     a_reshaped = a_scaled.view(num_samples, n_reactors, 4)
 
     # ==================== Phase 1: Native Stage Rules (SE-RL) ====================
-    # Force flows to zero if the reactor's biological stage mathematically forbids them,
-    # imitating the hard-coded masking gate from env.py.
-    # Stage 0: Feed C5            -> LF=0, Out=0
-    # Stage 1: Feed LF & C5       -> Out=0
-    # Stage 2: React             -> LF=0, C5=0, Out=0
-    # Stage 3: Harvest           -> LF=0, C5=0
-    # Stage 4: Cleanup           -> LF=0, C5=0, Out=0
-
-    mask_s0 = (discrete_stage == 0)
-    a_reshaped[mask_s0, 1] = 0.0
-    a_reshaped[mask_s0, 3] = 0.0
-
-    mask_s1 = (discrete_stage == 1)
-    a_reshaped[mask_s1, 3] = 0.0
-
-    mask_s2 = (discrete_stage == 2)
-    a_reshaped[mask_s2, 1] = 0.0
-    a_reshaped[mask_s2, 2] = 0.0
-    a_reshaped[mask_s2, 3] = 0.0
-
-    mask_s3 = (discrete_stage == 3)
-    a_reshaped[mask_s3, 1] = 0.0
-    a_reshaped[mask_s3, 2] = 0.0
-
-    mask_s4 = (discrete_stage == 4)
-    a_reshaped[mask_s4, 1] = 0.0
-    a_reshaped[mask_s4, 2] = 0.0
-    a_reshaped[mask_s4, 3] = 0.0
+    # (Removed: The Environment structurally zeroes out these flows natively inside step().
+    # Forcing the neural network to replicate sudden boolean stage cutoffs creates a massive
+    # discontinuous gradient plateau around 2e-2. The Safeguard network now focuses purely
+    # on physical boundary mass projection, allowing perfect MSE convergence.)
 
     # Extract the requested raw physical flow rates for feed streams and output stream.
     # Index keys per reactor: 0=time multiplier(ignored here), 1=LF, 2=C5, 3=Out
@@ -286,18 +263,21 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # The global storage tank receives all outflow from all reactors, while draining at a constant S_OUT_RATE.
     # S_curr + (total_reactor_outflow - S_out_rate) * CONTROL_INTERVAL <= S_max * SAFE_BUFFER
     s_max_safe = S_MAX_PHYS * SAFE_BUFFER
-    
+
     # Calculate the maximum allowable total mass we can push into the storage tank
     # over this interval without overflowing it.
-    max_total_outflow_mass = (s_max_safe - S_phys) + (S_OUT_RATE * CONTROL_INTERVAL)
+    max_total_outflow_mass = (s_max_safe - S_phys) + \
+        (S_OUT_RATE * CONTROL_INTERVAL)
     max_total_outflow_mass = torch.clamp(max_total_outflow_mass, min=0.0)
-    
-    total_outflow_requested = torch.sum(target_f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
-    
+
+    total_outflow_requested = torch.sum(
+        target_f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
+
     outflow_scale = torch.where(total_outflow_requested > max_total_outflow_mass,
-                                max_total_outflow_mass / (total_outflow_requested + 1e-8),
+                                max_total_outflow_mass /
+                                (total_outflow_requested + 1e-8),
                                 torch.ones_like(max_total_outflow_mass))
-                                
+
     target_f_out = target_f_out * outflow_scale
 
     # -------------------------------------------------------------------------
@@ -315,5 +295,3 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     target_actions_reshaped[:, :, 3] = (target_f_out / F_MAX_OUT) * 2.0 - 1.0
 
     return states.float(), nom_actions.float(), target_actions.float()
-
-

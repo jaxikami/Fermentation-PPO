@@ -88,7 +88,7 @@ class ActionProjectionNetwork(nn.Module):
         return torch.clamp(u_nn, min=-1.0, max=1.0)
 
 
-def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refresh_interval=100):
+def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refresh_interval=100, load=False):
     """
     Executes the Supervised Neural pretraining loop to crystallize the feasibility constraints.
     
@@ -116,7 +116,18 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
     
     model = ActionProjectionNetwork(
         state_dim=env.stateDim, action_dim=env.actionDim).to(device)
-        
+
+    # If `load=True`, resume training from the previously saved policy checkpoint.
+    # The saved weights are read from the standard policy directory so that training
+    # continues from the last known-good manifold state rather than restarting cold.
+    policy_path = os.path.join("policy", "action_projection_network.pth")
+    if load:
+        if os.path.exists(policy_path):
+            model.load_state_dict(torch.load(policy_path, map_location=device))
+            print(f"[Load] Resumed from checkpoint: {policy_path}")
+        else:
+            print(f"[Load] No checkpoint found at '{policy_path}'. Starting from scratch.")
+
     # Standard Adam optimization with default momentum logic
     optimizer = optim.Adam(model.parameters(), lr=1e-3)
 
@@ -347,5 +358,6 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
 
 
 if __name__ == "__main__":
-    run_pretraining()
+    # Set `load=True` to resume training from an existing policy checkpoint.
+    run_pretraining(load=False)
 

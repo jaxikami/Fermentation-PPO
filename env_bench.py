@@ -431,7 +431,8 @@ class FermentationEnvBench:
         self.S_mass = np.maximum(0.0, self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
-        prod_reward = 0.1 * (total_harvested_eth / 1e6)
+        reward_coef = 0.5
+        prod_reward = reward_coef * (total_harvested_eth / 1e6)
 
         barrier_coef = 0.005
         spike_coef = 0.1

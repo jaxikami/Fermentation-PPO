@@ -54,7 +54,16 @@ class ActionProjectionNetwork(nn.Module):
         x_combined = self.elu(x_res + x_proj)
 
         delta = self.final_layer(x_combined)
-        u_nn = nom_act_norm - delta
+
+        # 1. Topological Masking
+        # Ensure the abstract time multiplier (Index 0 of every reactor) is never mathematically altered.
+        batch_size = delta.size(0)
+        delta_view = delta.view(batch_size, -1, 4)
+        delta_masked = delta_view.clone()
+        delta_masked[:, :, 0] = 0.0
+        delta_masked = delta_masked.view(batch_size, -1)
+
+        u_nn = nom_act_norm - delta_masked
 
         return torch.clamp(u_nn, min=-1.0, max=1.0)
 

@@ -365,6 +365,11 @@ def train():
             full_comp_history[k].append(val)
             comp_window[k].append(val)
 
+        if ep_violation_ids:
+            cv_type_str = "".join(str(vid) for vid in sorted(ep_violation_ids))
+        else:
+            cv_type_str = "0"
+
         # Progress bar: episode totals and violation id.
         pbar.set_postfix({
             'Rwd': f'{ep_reward:.1f}',
@@ -374,6 +379,7 @@ def train():
             'Smth': f'{ep_components["smoothing"]:.3f}',
             'SERLShp': f'{0.001 * ep_components["flow_gate_penalty"]:.3f}',
             'ActStd': f'{ep_action_std:.3f}',
+            'CV_type': cv_type_str,
             'CV_cnt': int(ep_components.get("violation_count", 0)),
         })
 

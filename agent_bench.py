@@ -150,7 +150,13 @@ class PPO_Agent_Bench:
 
             # B. Squash to [-1, 1] — this is the final physical action
             #    (no secondary projection network, unlike the SP-RL variant)
-            action_squashed = torch.tanh(raw_action)
+            action_squashed_raw = torch.tanh(raw_action)
+            
+            # 1. Topological Masking
+            # Ensure the abstract time multiplier (Index 0 of every reactor) is identically masked
+            action_shape = action_squashed_raw.view(-1, 4).clone()
+            action_shape[:, 0] = 0.0
+            action_squashed = action_shape.flatten()
 
         return action_squashed.cpu().numpy().flatten(), raw_action.cpu().numpy(), log_prob.cpu().numpy()
 

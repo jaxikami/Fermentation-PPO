@@ -20,7 +20,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # ---------------- Run configuration ----------------
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
-MODEL_PATH = os.path.join('policy', 'fermentation_multi_ppo_bench.pth')
+MODEL_PATH = os.path.join('policy', 'bench_f.pth')
 LOG_FILE = "training_bench_log.csv"
 n_reactors = 3
 EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
@@ -353,7 +353,7 @@ def train():
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
-                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), f"best_{os.path.basename(MODEL_PATH)}")
+                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), "bench_inter.pth")
                 torch.save(agent.policy.state_dict(), best_model_path)
             else:
                 no_improve_count += 1

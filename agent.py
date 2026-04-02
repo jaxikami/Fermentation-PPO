@@ -209,9 +209,9 @@ class PPO_Agent:
 
             # B. Feasibility Policy maps unsafe intent to physical safety via delta
             safe_action = self.feasibility_net(
-                state_t.unsqueeze(0), unsafe_action_squashed.unsqueeze(0))
+                state_t, unsafe_action_squashed)
 
-        return safe_action.cpu().numpy().flatten(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
+        return safe_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
     def learn(self, memory, batch_size=64, lam=0.95):
         """Standard PPO learning, but optimized over the Latent Space."""
@@ -221,33 +221,40 @@ class PPO_Agent:
         rewards = memory.rewards
         is_terminals = memory.is_terminals
 
-        # --- FIX 1: Generalized Advantage Estimation (GAE) ---
+        # --- FIX 1: Generalized Advantage Estimation (GAE) OVER PAIRED THREADS ---
         with torch.no_grad():
-            values = self.policy.critic(old_states).squeeze().cpu().numpy()
+            # values shape: (T, n_reactors)
+            values = self.policy.critic(old_states).squeeze(-1).cpu().numpy()
             
             # To handle next-state bootstrap for the very last step, we append a 0
             # Ideally we query the network for the absolute final state, but for episode rollouts 
             # where the terminal state is fully done, value is 0.
-            values = np.append(values, 0.0)
+            values_padded = np.vstack([values, np.zeros((1, values.shape[1]))])
+            rewards_arr = np.array(rewards, dtype=np.float32) # (T, n_reactors)
             
-            advantages = np.zeros(len(rewards), dtype=np.float32)
-            gae = 0.0
+            advantages = np.zeros_like(rewards_arr, dtype=np.float32)
+            gae = np.zeros(values.shape[1], dtype=np.float32)
             
             for t in reversed(range(len(rewards))):
                 mask = 1.0 - is_terminals[t]
-                delta = rewards[t] + self.gamma * values[t + 1] * mask - values[t]
+                delta = rewards_arr[t] + self.gamma * values_padded[t + 1] * mask - values_padded[t]
                 gae = delta + self.gamma * lam * mask * gae
                 advantages[t] = gae
                 
-            returns = advantages + values[:-1]
+            returns = advantages + values
             
-            advantages_tensor = torch.tensor(advantages).to(device)
-            returns_tensor = torch.tensor(returns).to(device)
+            # Flatten across temporal and active agent space
+            b_advs = torch.tensor(advantages.reshape(-1)).to(device)
+            b_returns = torch.tensor(returns.reshape(-1)).to(device)
             
             # Normalize batch advantages globally before slicing to mini-batches
-            advantages_tensor = (advantages_tensor - advantages_tensor.mean()) / (advantages_tensor.std() + 1e-8)
+            b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
 
-        dataset_size = len(old_states)
+            old_states_flat = old_states.view(-1, old_states.size(-1))
+            old_latents_flat = old_latents.view(-1, old_latents.size(-1))
+            old_logprobs_flat = old_logprobs.view(-1)
+
+        dataset_size = len(old_states_flat)
         indices = np.arange(dataset_size)
 
         for _ in range(self.K_epochs):
@@ -258,11 +265,11 @@ class PPO_Agent:
                 end = start + batch_size
                 batch_idx = indices[start:end]
                 
-                b_states = old_states[batch_idx]
-                b_latents = old_latents[batch_idx]
-                b_logprobs = old_logprobs[batch_idx]
-                b_advs = advantages_tensor[batch_idx]
-                b_returns = returns_tensor[batch_idx]
+                b_states = old_states_flat[batch_idx]
+                b_latents = old_latents_flat[batch_idx]
+                b_logprobs = old_logprobs_flat[batch_idx]
+                b_adv_minibatch = b_advs[batch_idx]
+                b_ret_minibatch = b_returns[batch_idx]
 
                 # 1. Evaluate the stored LATENTS
                 logprobs, state_values, dist_entropy = self.policy.evaluate(b_states, b_latents)
@@ -274,12 +281,12 @@ class PPO_Agent:
 
                 # 2. Standard PPO Loss Components
                 ratios = torch.exp(logprobs - b_logprobs.detach())
-                surr1 = ratios * b_advs
-                surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * b_advs
+                surr1 = ratios * b_adv_minibatch
+                surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * b_adv_minibatch
 
                 # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy + mapping penalty
                 loss = -torch.min(surr1, surr2) + \
-                    0.5 * self.valueLoss(torch.squeeze(state_values), b_returns) - \
+                    0.5 * self.valueLoss(torch.squeeze(state_values), b_ret_minibatch) - \
                     self.entropy_coeff * dist_entropy + \
                     2.0 * mapping_penalty  # Coefficient to strictly enforce mapping clarity
 

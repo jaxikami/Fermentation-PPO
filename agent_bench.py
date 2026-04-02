@@ -150,15 +150,13 @@ class PPO_Agent_Bench:
 
             # B. Squash to [-1, 1] — this is the final physical action
             #    (no secondary projection network, unlike the SP-RL variant)
-            action_squashed_raw = torch.tanh(raw_action)
+            action_squashed = torch.tanh(raw_action).clone()
             
             # 1. Topological Masking
             # Ensure the abstract time multiplier (Index 0 of every reactor) is identically masked
-            action_shape = action_squashed_raw.view(-1, 4).clone()
-            action_shape[:, 0] = 0.0
-            action_squashed = action_shape.flatten()
+            action_squashed[:, 0] = 0.0
 
-        return action_squashed.cpu().numpy().flatten(), raw_action.cpu().numpy(), log_prob.cpu().numpy()
+        return action_squashed.cpu().numpy(), raw_action.cpu().numpy(), log_prob.cpu().numpy()
 
     def learn(self, memory, batch_size=64, lam=0.95):
         """
@@ -174,30 +172,34 @@ class PPO_Agent_Bench:
         rewards = memory.rewards
         is_terminals = memory.is_terminals
 
-        # --- FIX 1: Generalized Advantage Estimation (GAE) ---
+        # --- FIX 1: Generalized Advantage Estimation (GAE) OVER PAIRED THREADS ---
         with torch.no_grad():
-            values = self.policy.critic(old_states).squeeze().cpu().numpy()
+            values = self.policy.critic(old_states).squeeze(-1).cpu().numpy()
 
-            values = np.append(values, 0.0)
-            advantages = np.zeros(len(rewards), dtype=np.float32)
-            gae = 0.0
+            values_padded = np.vstack([values, np.zeros((1, values.shape[1]))])
+            rewards_arr = np.array(rewards, dtype=np.float32)
+
+            advantages = np.zeros_like(rewards_arr, dtype=np.float32)
+            gae = np.zeros(values.shape[1], dtype=np.float32)
 
             for t in reversed(range(len(rewards))):
                 mask = 1.0 - is_terminals[t]
-                delta = rewards[t] + self.gamma * \
-                    values[t + 1] * mask - values[t]
+                delta = rewards_arr[t] + self.gamma * values_padded[t + 1] * mask - values_padded[t]
                 gae = delta + self.gamma * lam * mask * gae
                 advantages[t] = gae
 
-            returns = advantages + values[:-1]
+            returns = advantages + values
 
-            advantages_tensor = torch.tensor(advantages).to(device)
-            returns_tensor = torch.tensor(returns).to(device)
+            b_advs = torch.tensor(advantages.reshape(-1)).to(device)
+            b_returns = torch.tensor(returns.reshape(-1)).to(device)
 
-            advantages_tensor = (
-                advantages_tensor - advantages_tensor.mean()) / (advantages_tensor.std() + 1e-8)
+            b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
 
-        dataset_size = len(old_states)
+            old_states_flat = old_states.view(-1, old_states.size(-1))
+            old_raw_actions_flat = old_raw_actions.view(-1, old_raw_actions.size(-1))
+            old_logprobs_flat = old_logprobs.view(-1)
+
+        dataset_size = len(old_states_flat)
         indices = np.arange(dataset_size)
 
         for _ in range(self.K_epochs):
@@ -207,11 +209,11 @@ class PPO_Agent_Bench:
                 end = start + batch_size
                 batch_idx = indices[start:end]
 
-                b_states = old_states[batch_idx]
-                b_raw_actions = old_raw_actions[batch_idx]
-                b_logprobs = old_logprobs[batch_idx]
-                b_advs = advantages_tensor[batch_idx]
-                b_returns = returns_tensor[batch_idx]
+                b_states = old_states_flat[batch_idx]
+                b_raw_actions = old_raw_actions_flat[batch_idx]
+                b_logprobs = old_logprobs_flat[batch_idx]
+                b_adv_minibatch = b_advs[batch_idx]
+                b_ret_minibatch = b_returns[batch_idx]
 
                 # 1. Re-evaluate stores
                 logprobs, state_values, dist_entropy = self.policy.evaluate(
@@ -219,13 +221,13 @@ class PPO_Agent_Bench:
 
                 # 2. PPO clipped surrogate objective
                 ratios = torch.exp(logprobs - b_logprobs.detach())
-                surr1 = ratios * b_advs
+                surr1 = ratios * b_adv_minibatch
                 surr2 = torch.clamp(ratios, 1 - self.eps_clip,
-                                    1 + self.eps_clip) * b_advs
+                                    1 + self.eps_clip) * b_adv_minibatch
 
                 # 3. Total Loss — clean baseline PPO: policy gradient + value fitting + entropy
                 loss = -torch.min(surr1, surr2) + \
-                    0.5 * self.valueLoss(torch.squeeze(state_values), b_returns) - \
+                    0.5 * self.valueLoss(torch.squeeze(state_values), b_ret_minibatch) - \
                     self.entropy_coeff * dist_entropy
 
                 self.optimizer.zero_grad()

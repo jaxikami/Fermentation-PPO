@@ -52,14 +52,10 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     FEED_DIMS = [1, 2, 3]
     
     # State observation indices for noise (excluding rigid time variables like Stage and Credit)
-    # Total dims per reactor = 22: indices 0-14 Conc, 15 Mass, 16-20 Stage One-Hot, 21 Credit.
-    # Only Conc (0-14) and Mass (15) receive sensor noise; the one-hot stage and credit are excluded.
-    STATE_NOISE_DIMS = []
-    for i in range(env.n_reactors):
-        STATE_NOISE_DIMS.extend(range(i * 22, i * 22 + 16))
-    # Global dims follow after all reactor blocks: 3 reactors × 22 = index 66 onwards
-    n_reactor_dims = env.n_reactors * 22
-    STATE_NOISE_DIMS.extend([n_reactor_dims, n_reactor_dims + 1, n_reactor_dims + 2])  # Storage, LF, C5
+    # Total dims per reactor = 25: indices 0-14 Conc, 15 Mass, 16-20 Stage One-Hot, 21 Credit, 22-24 Globals
+    # Only Conc (0-14) and Mass (15), and globals receive sensor noise.
+    STATE_NOISE_DIMS = list(range(16))
+    GLOBAL_NOISE_DIMS = [22, 23, 24]
 
     best_reward = -float('inf')
     best_trajectory = None
@@ -133,8 +129,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             
             # Inject sensor noise onto non-time-related variables before agent observes it
             if noise_mode in ['state', 'all']:
-                for d in STATE_NOISE_DIMS:
-                    observed_state[d] += np.random.normal(0.0, NOISE_STD)
+                for d in STATE_NOISE_DIMS + GLOBAL_NOISE_DIMS:
+                    observed_state[:, d] += np.random.normal(0.0, NOISE_STD, size=env.n_reactors)
 
             with torch.no_grad():
                 action, _, _ = agent.select_action(observed_state)
@@ -143,15 +139,14 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             # Inject actuator noise onto feed and product lines
             if noise_mode in ['action', 'all']:
                 for i in range(env.n_reactors):
-                    base = i * 4
                     for d in FEED_DIMS:
-                        noisy_action[base + d] += np.random.normal(0.0, NOISE_STD)
+                        noisy_action[i, d] += np.random.normal(0.0, NOISE_STD)
                 noisy_action = np.clip(noisy_action, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
             step_eth = info.get("eth_harvested", 0.0)
             record_step(info.get("actual_a_reshaped"), step_eth_kg=step_eth)
-            ep_reward += reward
+            ep_reward += np.sum(reward)
             ep_hard_violations += info.get("violation_count", 0)
             total_eval_violations += info.get("violation_count", 0)
             # Tally per-type violation counts for this episode
@@ -360,7 +355,7 @@ def train():
             memory.is_terminals.append(done)
             memory.flow_gate_penalties.append(
                 info.get("flow_gate_penalty", 0.0))
-            ep_reward += reward
+            ep_reward += np.sum(reward)
             global_step += 1
 
             if global_step % update_timestep == 0:

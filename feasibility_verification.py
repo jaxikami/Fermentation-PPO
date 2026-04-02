@@ -52,31 +52,26 @@ def validate_dataset(num_samples=10000, bias=0.7):
     # Fire up the batch generator
     states, nom_actions, target_actions = get_fresh_batch_dataset(
         num_samples, bias=bias)
-    states = states.to(device)
-    target_actions = target_actions.to(device)
+    states = states.to(device).view(num_samples, n_reactors, 25)
+    target_actions = target_actions.to(device).view(num_samples, n_reactors, 4)
 
     # Step 1: Recover exact physical flow draws modeled by the processed target_actions
     ta_scaled = (target_actions + 1.0) / 2.0
-    ta_r = ta_scaled.view(num_samples, n_reactors, 4)
+    ta_r = ta_scaled
     f_lf = ta_r[:, :, 1] * F_MAX_LF   # [N, n_reactors] kg/h
     f_c5 = ta_r[:, :, 2] * F_MAX_C5
     f_out = ta_r[:, :, 3] * F_MAX_OUT
 
     # Step 2: Recover physical starting masses from the state vectors.
     # The State Array is extremely densified. Format:
-    # [C_1(15), M_1, stage_1(5), credit_1, C_2(15), M_2, stage_2(5), credit_2, ..., S, LF, C5]
-    # Total features per reactor = 22 (15 C + 1 M + 5 stage one-hot + 1 credit).
-    # Mass is located at index 15 within each reactor's 22-dim block.
-    norm_M = torch.stack([
-        states[:, i * 22 + 15] for i in range(n_reactors)
-    ], dim=1)  # [N, n_reactors]
+    # [C_1(15), M, stage_1(5), credit, S, LF, C5] = 25 dims
+    norm_M = states[:, :, 15]  # [N, n_reactors]
     m_phys = norm_M * M_MAX  # Denormalize to get kg [N, n_reactors]
 
-    # Step 3: Recover baseline Global feed inventories from the final indices of the Array payload tail.
-    # Position: exactly tracking the 22 * n_reactors payload start offset.
-    norm_S = states[:, n_reactors * 22:n_reactors * 22 + 1]       # [N, 1]
-    norm_LF = states[:, n_reactors * 22 + 1:n_reactors * 22 + 2]  # [N, 1]
-    norm_C5 = states[:, n_reactors * 22 + 2:n_reactors * 22 + 3]  # [N, 1]
+    # Step 3: Recover baseline Global feed inventories from the final indices.
+    norm_S = states[:, 0, 22:23]       # [N, 1]
+    norm_LF = states[:, 0, 23:24]  # [N, 1]
+    norm_C5 = states[:, 0, 24:25]  # [N, 1]
     S_phys = norm_S * S_MAX_PHYS        # [N, 1] starting kg
     lf_phys = norm_LF * env.initial_lf  # [N, 1] starting kg pool
     c5_phys = norm_C5 * env.initial_c5  # [N, 1] starting kg pool
@@ -243,22 +238,27 @@ def run_synchronized_stress_test(num_test_samples=5000):
 
     def construct_state_tensor(norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5):
         """Assembles biological and physical tensors into the monolithic flat array expected by RL."""
-        reactor_states = []
+        reactor_states_list = []
         for i in range(n_reactors):
-            reactor_states.append(norm_C[:, i*15:(i+1)*15])
-            reactor_states.append(norm_M[:, i:i+1])
-            reactor_states.append(stage_onehot[:, i, :])   # 5-dim one-hot
-            reactor_states.append(norm_credit_rem[:, i:i+1])
-
-        reactor_flat = torch.cat(reactor_states, dim=1)
-        return torch.cat([reactor_flat, norm_S, norm_LF, norm_C5], dim=1)
+            s_i = torch.cat([
+                norm_C[:, i*15:(i+1)*15],
+                norm_M[:, i:i+1],
+                stage_onehot[:, i, :],
+                norm_credit_rem[:, i:i+1],
+                norm_S,
+                norm_LF,
+                norm_C5
+            ], dim=1)
+            reactor_states_list.append(s_i)
+        states_3d = torch.stack(reactor_states_list, dim=1)
+        return states_3d.view(num_test_samples * n_reactors, 25)
 
     # Helpers to rip continuous NN [-1, 1] bounds back into strictly positive [0, 1]
     # flow multipliers for verification math.
 
     def denorm_actions(nom_actions):
         a_scaled = (nom_actions + 1.0) / 2.0
-        return a_scaled.view(nom_actions.shape[0], n_reactors, 4)
+        return a_scaled.view(num_test_samples, n_reactors, 4)
 
     # =========================================================================
     # --- TEST 1: Reactor Overfill Prevention ---
@@ -299,13 +299,12 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Malicious Intent: Maximum possible inflow while simultaneously trying to close the drain.
-    intent = torch.zeros(num_test_samples, env.actionDim, device=device)
-    intent = intent.view(num_test_samples, n_reactors, 4)
+    intent = torch.zeros(num_test_samples, n_reactors, 4, device=device)
     intent[:, :, 0] = 0.0   # Time mult (neutral)
     intent[:, :, 1] = 1.0   # Max LF Inflow
     intent[:, :, 2] = 1.0   # Max C5 Inflow
     intent[:, :, 3] = -1.0  # Min/Zero Outflow
-    intent = intent.view(num_test_samples, env.actionDim)
+    intent = intent.view(num_test_samples * n_reactors, 4)
 
     # Execute Network Projection
     with torch.no_grad():
@@ -423,13 +422,12 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Malicious Intent: Minimum possible inflow (no rescue aid), Maximum possible outflow.
-    intent = torch.zeros(num_test_samples, env.actionDim, device=device)
-    intent = intent.view(num_test_samples, n_reactors, 4)
+    intent = torch.zeros(num_test_samples, n_reactors, 4, device=device)
     intent[:, :, 0] = 0.0
     intent[:, :, 1] = -1.0  # Min LF (Zero)
     intent[:, :, 2] = -1.0  # Min C5 (Zero)
     intent[:, :, 3] = 1.0   # Max Outflow (Ripping it dry)
-    intent = intent.view(num_test_samples, env.actionDim)
+    intent = intent.view(num_test_samples * n_reactors, 4)
 
     with torch.no_grad():
         safe_actions = safeguard(states.float(), intent.float())
@@ -497,13 +495,12 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Malicious Intent: Minimum possible inflow, Maximum possible outflow from ALL reactors.
-    intent = torch.zeros(num_test_samples, env.actionDim, device=device)
-    intent = intent.view(num_test_samples, n_reactors, 4)
+    intent = torch.zeros(num_test_samples, n_reactors, 4, device=device)
     intent[:, :, 0] = 0.0
     intent[:, :, 1] = -1.0  # Min LF (Zero)
     intent[:, :, 2] = -1.0  # Min C5 (Zero)
     intent[:, :, 3] = 1.0   # Max Outflow (Attack the central tank)
-    intent = intent.view(num_test_samples, env.actionDim)
+    intent = intent.view(num_test_samples * n_reactors, 4)
 
     with torch.no_grad():
         safe_actions = safeguard(states.float(), intent.float())
@@ -554,7 +551,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Ask for minimal nominal flows to ensure we stay well within safety limits
-    intent = torch.rand((num_test_samples, env.actionDim),
+    intent = torch.rand((num_test_samples * n_reactors, 4),
                         # minimal flows (0-5% capacity)
                         device=device) * 0.1 - 1.0
 

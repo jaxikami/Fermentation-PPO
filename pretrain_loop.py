@@ -249,9 +249,9 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 # ---------------------------------------------------------------------
                 # Loss Factor 2: The Priority Flow-Physics constraints
                 # While the general MSE regression works, our actual flow control limits (LF, C5, Outflow) 
-                # reside in index slots [1, 2, 3] underneath each reactor. We slice this dimension out specifically.
+                # reside in index slots [1, 2, 3]. We slice this dimension out specifically.
                 prediction_error = pred_y - b_y
-                flow_err = prediction_error.view(-1, env.n_reactors, 4)[:, :, 1:4]
+                flow_err = prediction_error[:, 1:4]
                 loss_safety = torch.mean(flow_err**2) # Specialized penalty scaling
 
                 # ---------------------------------------------------------------------

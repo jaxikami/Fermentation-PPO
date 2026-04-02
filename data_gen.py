@@ -166,15 +166,24 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # then appended with [Storage, LF_stock, C5_stock].
     # Total per-reactor width = 22 dims.
     # -------------------------------------------------------------------------
-    reactor_states = []
+    reactor_states_list = []
     for i in range(n_reactors):
-        reactor_states.append(norm_C[:, i*15:(i+1)*15])     # 15 concentration dims
-        reactor_states.append(norm_M[:, i:i+1])              # 1 mass dim
-        reactor_states.append(stage_onehot[:, i, :])         # 5 one-hot stage dims
-        reactor_states.append(norm_credit_rem[:, i:i+1])     # 1 credit dim
+        s_i = torch.cat([
+            norm_C[:, i*15:(i+1)*15],     # 15 concentration dims
+            norm_M[:, i:i+1],             # 1 mass dim
+            stage_onehot[:, i, :],        # 5 one-hot stage dims
+            norm_credit_rem[:, i:i+1],    # 1 credit dim
+            norm_S,                       # 1 global storage
+            norm_LF,                      # 1 global LF
+            norm_C5                       # 1 global C5
+        ], dim=1)                         # Result: [num_samples, 25]
+        reactor_states_list.append(s_i)
 
-    reactor_flat = torch.cat(reactor_states, dim=1)
-    states = torch.cat([reactor_flat, norm_S, norm_LF, norm_C5], dim=1)
+    # Stack into [num_samples, n_reactors, 25]
+    states_3d = torch.stack(reactor_states_list, dim=1)
+    
+    # Flatten the batch dimension across reactors: [num_samples * n_reactors, 25]
+    states = states_3d.view(num_samples * n_reactors, -1)
 
     # De-normalize values required for the physical constraint mathematics below.
     M_phys = norm_M * M_MAX
@@ -186,12 +195,11 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # 3) Sample nominal "unsafe intent" actions in [-1, 1].
     # These represent an exploring, naive RL agent proposing random controls.
     # -------------------------------------------------------------------------
-    nom_actions = torch.rand(num_samples, actionDim, device=device) * 2.0 - 1.0
+    nom_actions = torch.rand(num_samples, n_reactors, actionDim, device=device) * 2.0 - 1.0
 
     # 4) Conceptually decode these abstract actions into physical flow rates (kg/h).
     # Actions map [-1, 1] -> [0, 1] internally to act as scaling factors against maximum bounds.
-    a_scaled = (nom_actions + 1.0) / 2.0
-    a_reshaped = a_scaled.view(num_samples, n_reactors, 4)
+    a_reshaped = (nom_actions + 1.0) / 2.0
 
     # ==================== Phase 1: Native Stage Rules (SE-RL) ====================
     # (Removed: The Environment structurally zeroes out these flows natively inside step().
@@ -289,8 +297,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # 6) Reversibly convert the perfectly projected physical flows back
     # into the normalized Action Space [-1, 1].
     # -------------------------------------------------------------------------
-    target_actions = nom_actions.clone()
-    target_actions_reshaped = target_actions.view(num_samples, n_reactors, 4)
+    target_actions_reshaped = nom_actions.clone()
 
     # The first dimension (index 0) is a stage-dependent time multiplier. We leave it unchanged
     # since it's an abstract progression control, not a mass-transfer physical flow.
@@ -298,5 +305,9 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     target_actions_reshaped[:, :, 1] = (target_f_lf / F_MAX_LF) * 2.0 - 1.0
     target_actions_reshaped[:, :, 2] = (target_f_c5 / F_MAX_C5) * 2.0 - 1.0
     target_actions_reshaped[:, :, 3] = (target_f_out / F_MAX_OUT) * 2.0 - 1.0
+    
+    # Flatten across the reactor axis so independent decentralised intent-to-safety mappings can be learned.
+    nom_actions_flat = nom_actions.view(num_samples * n_reactors, actionDim)
+    target_actions_flat = target_actions_reshaped.view(num_samples * n_reactors, actionDim)
 
-    return states.float(), nom_actions.float(), target_actions.float()
+    return states.float(), nom_actions_flat.float(), target_actions_flat.float()

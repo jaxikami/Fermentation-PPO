@@ -83,6 +83,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         done = False
         ep_reward = 0.0
         ep_hard_violations = 0
+        # Per-violation-type timestep counts for this episode (IDs 1–5)
+        ep_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
 
         # Per-episode trajectory buffers.
         reactor_histories = [{name: [] for name in env.species_names}
@@ -90,13 +92,20 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         mass_histories = [[] for _ in range(env.n_reactors)]
         storage_history = []
         stage_histories = [[] for _ in range(env.n_reactors)]
+        eth_harvested_history = []   # Cumulative ethanol harvested (kg), never decreases
         flows = {key: [] for key in flow_keys}
         flows['time'] = []
 
-        def record_step(a_reshaped=None):
+        cumulative_eth_kg = 0.0
+
+        def record_step(a_reshaped=None, step_eth_kg=0.0):
+            nonlocal cumulative_eth_kg
             current_time = env.time_step_count * env.time_step_duration
             flows['time'].append(current_time)
             storage_history.append(env.S_mass)
+            # Accumulate harvested ethanol so the curve never decreases
+            cumulative_eth_kg += step_eth_kg
+            eth_harvested_history.append(cumulative_eth_kg)
             for i in range(env.n_reactors):
                 mass_histories[i].append(env.M[i])
                 stage_histories[i].append(int(env.current_stage[i]))
@@ -137,10 +146,15 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 noisy_action = np.clip(noisy_action, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
-            record_step(info.get("actual_a_reshaped"))
+            step_eth = info.get("eth_harvested", 0.0)
+            record_step(info.get("actual_a_reshaped"), step_eth_kg=step_eth)
             ep_reward += reward
             ep_hard_violations += info.get("violation_count", 0)
             total_eval_violations += info.get("violation_count", 0)
+            # Tally per-type violation counts for this episode
+            for vid in info.get("violation_ids", []):
+                if vid in ep_viol_type_counts:
+                    ep_viol_type_counts[vid] += 1
 
         # ---- cross-episode volume tracking ----
         for i in range(env.n_reactors):
@@ -162,6 +176,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 'storage_history': storage_history,
                 'stage_histories': stage_histories,
                 'hard_violation_count': ep_hard_violations,
+                'eth_harvested_history': eth_harvested_history,
+                'viol_type_counts': dict(ep_viol_type_counts),
             }
 
     try:
@@ -203,6 +219,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             viol_eps_100=viol_eps_100,
             viol_eps_95=viol_eps_95,
             n_eval_episodes=n_eval_episodes,
+            eth_harvested_history=t.get('eth_harvested_history'),
+            viol_type_counts=t.get('viol_type_counts'),
         )
     finally:
         env.lagrange_updates_enabled = lagrange_updates_prev

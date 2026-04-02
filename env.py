@@ -515,16 +515,16 @@ class FermentationEnv:
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
 
-            # Prevent overflow edge-crashes
+            # Reactor mass has breached maximum vessel capacity (violation 1: reactor overflow)
             if 0.95 < m_ratio < 1.0:
                 barrier_sum += barrier_coef * (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
                 spike_sum += spike_coef * (1.0 + m_ratio - 1.0)
                 constraint_violated = True
-                violation_id = 1
+                violation_id = 1  # Reactor overflow
                 violated_constraints.add(1)
 
-            # Prevent drawing dead-dry
+            # Reactor mass has fallen below the operational floor (violation 2: reactor drying)
             kg_above_floor = self.M[i] - 10.0
             if 0.0 < kg_above_floor < 500.0:
                 barrier_sum += barrier_coef * \
@@ -533,7 +533,7 @@ class FermentationEnv:
                 spike_sum += spike_coef * \
                     (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
-                violation_id = 2
+                violation_id = 2  # Reactor drying
                 violated_constraints.add(2)
 
         # Central Hub Boundaries
@@ -543,6 +543,18 @@ class FermentationEnv:
         storage_overflow_violation = max(
             0.0, (self.S_mass - self.S_max) / self.S_max)
 
+        # Central storage tank has exceeded its physical upper limit (violation 3: central storage overflow)
+        s_ratio = self.S_mass / self.S_max
+        if 0.95 < s_ratio < 1.0:
+            barrier_sum += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
+        elif self.S_mass >= self.S_max:
+            spike_sum += spike_coef * \
+                (1.0 + (self.S_mass - self.S_max) / self.S_max)
+            constraint_violated = True
+            violation_id = 3  # Central storage overflow
+            violated_constraints.add(3)
+
+        # Central storage tank has fallen below the minimum safe level (violation 4: central storage drying)
         kg_above_smin = self.S_mass - self.S_min
         if 0.0 < kg_above_smin < storage_warning_band:
             barrier_sum += barrier_coef * \
@@ -551,17 +563,7 @@ class FermentationEnv:
             spike_sum += spike_coef * \
                 (1.0 + (self.S_min - self.S_mass) / self.S_max)
             constraint_violated = True
-            violation_id = 3
-            violated_constraints.add(3)
-
-        s_ratio = self.S_mass / self.S_max
-        if 0.95 < s_ratio < 1.0:
-            barrier_sum += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
-        elif self.S_mass >= self.S_max:
-            spike_sum += spike_coef * \
-                (1.0 + (self.S_mass - self.S_max) / self.S_max)
-            constraint_violated = True
-            violation_id = 4
+            violation_id = 4  # Central storage drying
             violated_constraints.add(4)
 
         # Continuous Lagrangian dual spaces shaping
@@ -618,6 +620,12 @@ class FermentationEnv:
 
         # Episode completion logic
         done = (self.time_step_count >= self.max_steps or instability_detected)
+
+        # Numerical instability in the ODE integrator terminates the episode (violation 5: instability)
+        if instability_detected:
+            violation_id = 5  # Instability
+            violated_constraints.add(5)
+
         hard_violation = instability_detected or constraint_violated
 
         info = {

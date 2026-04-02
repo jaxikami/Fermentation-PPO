@@ -102,7 +102,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                             hard_violation_count=0,
                             mmax=None, mass_band_min=None, mass_band_max=None,
                             viol_eps_100=None, viol_eps_95=None,
-                            n_eval_episodes=1):
+                            n_eval_episodes=1,
+                            eth_harvested_history=None,
+                            viol_type_counts=None):
     """
     Generate comprehensive visualization suites summarizing the best trajectory behavior.
 
@@ -198,19 +200,38 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_conc.legend(fontsize='xx-small', ncol=2)
         ax_conc.grid(True, linestyle='--', alpha=0.4)
 
-        # (1,0) Control flows
+        # (1,0) Control flows — three separate y-axes: LF left, C5 right, Outflow far-right
         ax_flow = axes_r[1, 0]
-        ax_flow.step(t_plot, np.array(flows[f'LF_{i+1}'])[::stride],
-                     where='post', label='LF', linewidth=1.8)
-        ax_flow.step(t_plot, np.array(flows[f'C5_{i+1}'])[::stride],
-                     where='post', label='C5', linewidth=1.6, linestyle='--')
-        ax_flow.step(t_plot, np.array(flows[f'Out_{i+1}'])[::stride],
-                     where='post', label='Out', linewidth=1.4, linestyle='-.')
-        ax_flow.set_title('Control Flows (Smoothed)')
+        ax_flow_c5  = ax_flow.twinx()   # first right spine: C5
+        ax_flow_out = ax_flow.twinx()   # second right spine: Outflow (offset outward)
+        ax_flow_out.spines['right'].set_position(('outward', 55))
+        ax_flow_out.spines['right'].set_visible(True)
+
+        lf_line, = ax_flow.step(
+            t_plot, np.array(flows[f'LF_{i+1}'])[::stride],
+            where='post', label='LF In', linewidth=1.8, color='tab:blue')
+        c5_line, = ax_flow_c5.step(
+            t_plot, np.array(flows[f'C5_{i+1}'])[::stride],
+            where='post', label='C5 In', linewidth=1.6, linestyle='--', color='tab:orange')
+        out_line, = ax_flow_out.step(
+            t_plot, np.array(flows[f'Out_{i+1}'])[::stride],
+            where='post', label='Outflow', linewidth=1.4, linestyle='-.', color='tab:red')
+
+        ax_flow.set_title('Control Flows')
         ax_flow.set_xlabel('Time (hours)')
-        ax_flow.set_ylabel('kg/s')
+        ax_flow.set_ylabel('LF (kg/s)', color='tab:blue')
+        ax_flow.tick_params(axis='y', labelcolor='tab:blue')
+        ax_flow_c5.set_ylabel('C5 (kg/s)', color='tab:orange')
+        ax_flow_c5.tick_params(axis='y', labelcolor='tab:orange')
+        ax_flow_out.set_ylabel('Outflow (kg/s)', color='tab:red')
+        ax_flow_out.tick_params(axis='y', labelcolor='tab:red')
         ax_flow.set_ylim(bottom=0)
-        ax_flow.legend(fontsize='x-small')
+        ax_flow_c5.set_ylim(bottom=0)
+        ax_flow_out.set_ylim(bottom=0)
+        # Merge legends from all three axes
+        combined_lines = [lf_line, c5_line, out_line]
+        ax_flow.legend(combined_lines, [l.get_label() for l in combined_lines],
+                       fontsize='x-small')
         ax_flow.grid(True, linestyle='--', alpha=0.4)
 
         # (1,1) Mass tracking
@@ -286,57 +307,118 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     fig_total.suptitle('Evaluation Total Summary - Best Episode',
                        fontsize=13, fontweight='bold')
 
-    # (0) Total ethanol mass and storage mass
+    # (0) Cumulative harvested ethanol + average outlet ethanol concentration
     ax_eth = axes_total[0]
-    ax_storage = ax_eth.twinx()
-    eth_mass_total = np.zeros(len(t))
-    for i in range(n_reactors):
-        eth_conc = np.array(reactor_histories[i]['Eth'])
-        reactor_mass = np.array(mass_histories[i])
-        eth_mass_total += eth_conc * reactor_mass / 1000.0
-    ax_eth.plot(t, eth_mass_total, color='tab:green', linewidth=2.0,
-                label='Total Ethanol (kg)')
-    ax_storage.plot(t, storage_history, color='black', linestyle='--',
-                    linewidth=1.7, label='Storage Mass (kg)')
-    ax_eth.set_title('Total Product and Storage')
+    ax_eth_conc = ax_eth.twinx()
+
+    # Left axis: cumulative total ethanol harvested (monotonically increasing)
+    if eth_harvested_history is not None:
+        t_eth = t[:len(eth_harvested_history)]
+        ax_eth.plot(t_eth, eth_harvested_history, color='tab:green', linewidth=2.0,
+                    label='Cumulative Harvested Ethanol (kg)')
+    else:
+        # Fallback: sum of ethanol mass currently held in reactors (may decrease)
+        eth_mass_total = np.zeros(len(t))
+        for i in range(n_reactors):
+            eth_mass_total += (np.array(reactor_histories[i]['Eth']) *
+                               np.array(mass_histories[i]) / 1000.0)
+        ax_eth.plot(t, eth_mass_total, color='tab:green', linewidth=2.0,
+                    label='Total Ethanol in Reactors (kg)')
+
+    # Right axis: mean ethanol concentration across all reactors in the outlet stream
+    avg_eth_conc = np.mean(
+        [reactor_histories[i]['Eth'] for i in range(n_reactors)], axis=0)
+    ax_eth_conc.plot(t, avg_eth_conc, color='tab:olive', linewidth=1.4,
+                     linestyle=':', label='Avg Outlet Conc. (g/kg)')
+
+    ax_eth.set_title('Ethanol Production')
     ax_eth.set_xlabel('Time (hours)')
-    ax_eth.set_ylabel('Total Ethanol (kg)', color='tab:green')
+    ax_eth.set_ylabel('Cumulative Harvested Ethanol (kg)', color='tab:green')
     ax_eth.tick_params(axis='y', labelcolor='tab:green')
-    ax_storage.set_ylabel('Storage Mass (kg)', color='black')
-    ax_storage.tick_params(axis='y', labelcolor='black')
+    ax_eth_conc.set_ylabel('Avg Ethanol Concentration (g/kg)', color='tab:olive')
+    ax_eth_conc.tick_params(axis='y', labelcolor='tab:olive')
     lines1, lab1 = ax_eth.get_legend_handles_labels()
-    lines2, lab2 = ax_storage.get_legend_handles_labels()
-    ax_eth.legend(lines1 + lines2, lab1 + lab2,
-                  fontsize='x-small', loc='upper left')
+    lines2, lab2 = ax_eth_conc.get_legend_handles_labels()
+    ax_eth.legend(lines1 + lines2, lab1 + lab2, fontsize='x-small', loc='upper left')
     ax_eth.grid(True, linestyle='--', alpha=0.4)
 
-    # (1) Total flows across all reactors
-    ax_flow_total = axes_total[1]
-    total_lf = np.zeros(len(t_plot))
-    total_c5 = np.zeros(len(t_plot))
+    # (1) Total flows — three separate y-axes: LF left, C5 right, Outflow far-right
+    ax_flow_total     = axes_total[1]
+    ax_flow_total_c5  = ax_flow_total.twinx()   # first right spine: C5
+    ax_flow_total_out = ax_flow_total.twinx()   # second right spine: Outflow (offset outward)
+    ax_flow_total_out.spines['right'].set_position(('outward', 60))
+    ax_flow_total_out.spines['right'].set_visible(True)
+
+    total_lf  = np.zeros(len(t_plot))
+    total_c5  = np.zeros(len(t_plot))
     total_out = np.zeros(len(t_plot))
     for i in range(n_reactors):
-        total_lf += np.array(flows[f'LF_{i+1}'])[::stride]
-        total_c5 += np.array(flows[f'C5_{i+1}'])[::stride]
+        total_lf  += np.array(flows[f'LF_{i+1}'])[::stride]
+        total_c5  += np.array(flows[f'C5_{i+1}'])[::stride]
         total_out += np.array(flows[f'Out_{i+1}'])[::stride]
-    ax_flow_total.step(t_plot, total_lf, where='post', label='Total LF', linewidth=1.8)
-    ax_flow_total.step(t_plot, total_c5, where='post', label='Total C5',
-                       linewidth=1.8, linestyle='--')
-    ax_flow_total.step(t_plot, total_out, where='post', label='Total Out',
-                       linewidth=1.6, linestyle='-.')
+
+    lf_tot,  = ax_flow_total.step(
+        t_plot, total_lf,  where='post', label='Total LF In',
+        linewidth=1.8, color='tab:blue')
+    c5_tot,  = ax_flow_total_c5.step(
+        t_plot, total_c5,  where='post', label='Total C5 In',
+        linewidth=1.8, linestyle='--', color='tab:orange')
+    out_tot, = ax_flow_total_out.step(
+        t_plot, total_out, where='post', label='Total Outflow',
+        linewidth=1.6, linestyle='-.', color='tab:red')
+
     ax_flow_total.set_title('Total Control Flows')
     ax_flow_total.set_xlabel('Time (hours)')
-    ax_flow_total.set_ylabel('kg/s')
+    ax_flow_total.set_ylabel('Total LF (kg/s)', color='tab:blue')
+    ax_flow_total.tick_params(axis='y', labelcolor='tab:blue')
+    ax_flow_total_c5.set_ylabel('Total C5 (kg/s)', color='tab:orange')
+    ax_flow_total_c5.tick_params(axis='y', labelcolor='tab:orange')
+    ax_flow_total_out.set_ylabel('Total Outflow (kg/s)', color='tab:red')
+    ax_flow_total_out.tick_params(axis='y', labelcolor='tab:red')
     ax_flow_total.set_ylim(bottom=0)
-    ax_flow_total.legend(fontsize='x-small')
+    ax_flow_total_c5.set_ylim(bottom=0)
+    ax_flow_total_out.set_ylim(bottom=0)
+    combined_tot = [lf_tot, c5_tot, out_tot]
+    ax_flow_total.legend(combined_tot, [l.get_label() for l in combined_tot],
+                         fontsize='x-small')
     ax_flow_total.grid(True, linestyle='--', alpha=0.4)
 
-    # (2) Total hard violations
+    # (2) Violation breakdown — one bar per violation type
     ax_viol = axes_total[2]
-    ax_viol.bar(['Hard\nViolations'], [hard_violation_count],
-                color='maroon', width=0.4)
-    ax_viol.set_title('Constraint Violations')
-    ax_viol.set_ylabel('Count (timesteps)')
+    VIOL_LABELS = {
+        1: 'Reactor\nOverflow',
+        2: 'Reactor\nDrying',
+        3: 'Storage\nOverflow',
+        4: 'Storage\nDrying',
+        5: 'Instability',
+    }
+    VIOL_COLORS = {
+        1: '#C0392B',
+        2: '#E67E22',
+        3: '#8E44AD',
+        4: '#2980B9',
+        5: '#1A1A1A',
+    }
+    if viol_type_counts is not None:
+        bar_ids = sorted(VIOL_LABELS.keys())
+        bar_labels = [VIOL_LABELS[k] for k in bar_ids]
+        bar_values = [viol_type_counts.get(k, 0) for k in bar_ids]
+        bar_colors = [VIOL_COLORS[k] for k in bar_ids]
+        bars = ax_viol.bar(bar_labels, bar_values, color=bar_colors,
+                           width=0.55, edgecolor='white', linewidth=0.8)
+        # Annotate count above each bar
+        for bar, val in zip(bars, bar_values):
+            if val > 0:
+                ax_viol.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    bar.get_height() + 0.3,
+                    str(val), ha='center', va='bottom', fontsize=8)
+    else:
+        # Fallback: single aggregate bar
+        ax_viol.bar(['Hard\nViolations'], [hard_violation_count],
+                    color='maroon', width=0.4)
+    ax_viol.set_title('Violation Breakdown (Best Episode)')
+    ax_viol.set_ylabel('Timesteps in Violation')
     ax_viol.yaxis.get_major_locator().set_params(integer=True)
     ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
 

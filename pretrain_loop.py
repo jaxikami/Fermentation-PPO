@@ -237,6 +237,10 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 we split the loss mathematical pressure into heavily weighted segmented concepts.
                 """
                 pred_y = model(b_s, b_a)
+                # Element-wise SmoothL1 for masked identity loss
+                smooth_l1_none = nn.SmoothL1Loss(reduction='none')
+                # Averaged SmoothL1 for flow regression and baseline
+                smooth_l1_mean = nn.SmoothL1Loss(reduction='mean')
                 
                 # ---------------------------------------------------------------------
                 # Loss Factor 1: The "Identity" / "Safe Zone" Pass-through
@@ -244,20 +248,21 @@ def run_pretraining(epochs=100000, batch_size=65536, buffer_size=2000000, refres
                 # (Meaning intent == target output constraint). 
                 # We harshly penalize the neural network if it attempts to warp, reshape, or alter
                 # these actions in anyway. It must learn strict identity passthrough.
-                identity_loss = torch.mean(((pred_y - b_a)**2) * b_safe_mask)
+                # reduction='none' preserves per-element values so the safe mask can zero out unsafe samples.
+                identity_loss = (smooth_l1_none(pred_y, b_a) * b_safe_mask).mean()
                 
                 # ---------------------------------------------------------------------
                 # Loss Factor 2: The Priority Flow-Physics constraints
-                # While the general MSE regression works, our actual flow control limits (LF, C5, Outflow) 
-                # reside in index slots [1, 2, 3]. We slice this dimension out specifically.
-                prediction_error = pred_y - b_y
-                flow_err = prediction_error[:, 1:4]
-                loss_safety = torch.mean(flow_err**2) # Specialized penalty scaling
+                # SmoothL1 is used to reduce gradient explosion on samples near hard boundaries
+                # while still applying strong signal on large physical violations.
+                flow_err_pred = pred_y[:, 1:4]
+                flow_err_tgt  = b_y[:, 1:4]
+                loss_safety = smooth_l1_mean(flow_err_pred, flow_err_tgt)
 
                 # ---------------------------------------------------------------------
                 # Loss Factor 3: Standard Regression Baseline
                 # Makes sure everywhere else broadly trends toward the physical ground truth equations.
-                unbiased_mse_batch = torch.mean((pred_y - b_y)**2)
+                unbiased_mse_batch = smooth_l1_mean(pred_y, b_y)
 
 
                 # ---------------------------------------------------------------------

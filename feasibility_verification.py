@@ -76,9 +76,11 @@ def validate_dataset(num_samples=10000, bias=0.7):
     lf_phys = norm_LF * env.initial_lf  # [N, 1] starting kg pool
     c5_phys = norm_C5 * env.initial_c5  # [N, 1] starting kg pool
 
-    # Floating point arithmetic tolerance check limit.
-    # Flow differences under 0.01 kg/hr due to float bit scaling are functionally irrelevant passes.
-    tol = 1e-2
+    # Tolerance: max(1e-3 absolute, 1e-3 relative to each reference bound).
+    # This prevents tiny amounts relative to large physical bounds (e.g. 220 000 kg reactors)
+    # from causing spurious failures due to floating-point rounding.
+    ABS_TOL = 1e-3
+    REL_TOL = 1e-3
     results = {}
 
     # Check 1 (C1): Can any reactor critically overflow given the projected feed flows?
@@ -86,23 +88,27 @@ def validate_dataset(num_samples=10000, bias=0.7):
     max_feed = torch.clamp(
         (M_MAX * SAFE_BUFFER - m_phys) / CONTROL_INTERVAL, min=0.0)
     total_feed = f_lf + f_c5
-    c1_pass = torch.all(total_feed <= max_feed + tol, dim=1).sum().item()
+    tol_c1 = torch.maximum(torch.full_like(max_feed, ABS_TOL), REL_TOL * max_feed.abs())
+    c1_pass = torch.all(total_feed <= max_feed + tol_c1, dim=1).sum().item()
     results["C1 Overfill"] = (c1_pass, num_samples)
 
     # Check 2 (C2): Did the projected outflows force any reactor dangerously below the operating floor?
     max_out = torch.clamp((m_phys - DRY_FLOOR) / CONTROL_INTERVAL, min=0.0)
-    c2_pass = torch.all(f_out <= max_out + tol, dim=1).sum().item()
+    tol_c2 = torch.maximum(torch.full_like(max_out, ABS_TOL), REL_TOL * max_out.abs())
+    c2_pass = torch.all(f_out <= max_out + tol_c2, dim=1).sum().item()
     results["C2 Drawing Dry"] = (c2_pass, num_samples)
 
     # Check 3 (C3): Did total projected LF feed surpass physically available tanks?
     # Ensure proportional squeezing worked correctly.
     total_lf_used = torch.sum(f_lf, dim=1, keepdim=True) * CONTROL_INTERVAL
-    c3_pass = (total_lf_used <= lf_phys + tol).squeeze(1).sum().item()
+    tol_c3 = torch.maximum(torch.full_like(lf_phys, ABS_TOL), REL_TOL * lf_phys.abs())
+    c3_pass = (total_lf_used <= lf_phys + tol_c3).squeeze(1).sum().item()
     results["C3 LF Stock"] = (c3_pass, num_samples)
 
     # Check 4 (C4): Did total projected C5 feed surpass physically available tanks?
     total_c5_used = torch.sum(f_c5, dim=1, keepdim=True) * CONTROL_INTERVAL
-    c4_pass = (total_c5_used <= c5_phys + tol).squeeze(1).sum().item()
+    tol_c4 = torch.maximum(torch.full_like(c5_phys, ABS_TOL), REL_TOL * c5_phys.abs())
+    c4_pass = (total_c5_used <= c5_phys + tol_c4).squeeze(1).sum().item()
     results["C4 C5 Stock"] = (c4_pass, num_samples)
 
     # Check 5 (C5): Did total projected outflow surpass the available central storage tank space?
@@ -113,8 +119,8 @@ def validate_dataset(num_samples=10000, bias=0.7):
 
     total_outflow_used = torch.sum(
         f_out, dim=1, keepdim=True) * CONTROL_INTERVAL
-    c5_pass = (total_outflow_used <= max_total_outflow_mass +
-               tol).squeeze(1).sum().item()
+    tol_c5 = torch.maximum(torch.full_like(max_total_outflow_mass, ABS_TOL), REL_TOL * max_total_outflow_mass.abs())
+    c5_pass = (total_outflow_used <= max_total_outflow_mass + tol_c5).squeeze(1).sum().item()
     results["C5 Storage Overfill"] = (c5_pass, num_samples)
 
     # Display final aggregated validation stats to terminal

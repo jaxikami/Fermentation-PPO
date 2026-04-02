@@ -6,6 +6,7 @@ from utils import (
 )
 from agent import PPO_Agent, PPOMemory, device
 from env import FermentationEnv, get_main_reactor_config
+from env_bench import FermentationEnvBench
 from collections import deque
 import tqdm
 import numpy as np
@@ -18,10 +19,11 @@ import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
+RUN_BASELINE = False
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
-MODEL_PATH = os.path.join('policy', 'safe_f.pth')
-LOG_FILE = "training_log.csv"
+MODEL_PATH = os.path.join('policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
+LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
 EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
 
@@ -236,7 +238,8 @@ def train():
 
     cfg = get_main_reactor_config()
 
-    env = FermentationEnv(
+    EnvClass = FermentationEnvBench if RUN_BASELINE else FermentationEnv
+    env = EnvClass(
         n_reactors=n_reactors,
         Mmax=cfg['Mmax'],
         max_flow_LF=cfg['max_flow_LF'],
@@ -272,7 +275,8 @@ def train():
         K_epochs,
         eps_clip,
         initial_entropy,
-        latent_dim=env.actionDim
+        latent_dim=env.actionDim,
+        use_safeguard=not RUN_BASELINE
     )
     memory = PPOMemory()
 
@@ -407,8 +411,8 @@ def train():
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
-                best_model_path = os.path.join(os.path.dirname(
-                    MODEL_PATH), "safe_inter.pth")
+                inter_name = "bench_inter.pth" if RUN_BASELINE else "safe_inter.pth"
+                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), inter_name)
                 torch.save(agent.policy.state_dict(), best_model_path)
             else:
                 no_improve_count += 1
@@ -458,7 +462,8 @@ def evaluate_only():
     print(f"--- Evaluate-Only Mode (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
-    env = FermentationEnv(
+    EnvClass = FermentationEnvBench if RUN_BASELINE else FermentationEnv
+    env = EnvClass(
         n_reactors=n_reactors,
         Mmax=cfg['Mmax'],
         max_flow_LF=cfg['max_flow_LF'],
@@ -475,7 +480,8 @@ def evaluate_only():
         K_epochs=10,
         eps_clip=0.2,
         entropy_coeff=0.05,
-        latent_dim=env.actionDim
+        latent_dim=env.actionDim,
+        use_safeguard=not RUN_BASELINE
     )
 
     if not os.path.exists(MODEL_PATH):

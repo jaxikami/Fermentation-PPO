@@ -159,7 +159,7 @@ class PPO_Agent:
     Manages identical memory rollout collection, GAE advantage updates, and orchestrates 
     surrogate clipping, whilst uniquely mapping latent intents into safe real-world flows.
     """
-    def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff, latent_dim=12):
+    def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff, latent_dim=12, use_safeguard=True):
         self.gamma = gamma
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
@@ -167,6 +167,7 @@ class PPO_Agent:
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.latent_dim = latent_dim
+        self.use_safeguard = use_safeguard
 
         # 1. Initialize Primary Policy (Predicts Z)
         self.policy = ActorCritic(state_dim, action_dim, latent_dim).to(device)
@@ -183,17 +184,19 @@ class PPO_Agent:
         self.policy_old.load_state_dict(self.policy.state_dict())
 
         # 2. Load the Pretrained 'Smart Steering Wheel' (Maps unsafe_action -> Safe Action)
-        self.feasibility_net = ActionProjectionNetwork(
-            state_dim, action_dim).to(device)
+        self.feasibility_net = None
+        if self.use_safeguard:
+            self.feasibility_net = ActionProjectionNetwork(
+                state_dim, action_dim).to(device)
 
-        if os.path.exists(os.path.join("policy", "action_projection_network.pth")):
-            self.feasibility_net.load_state_dict(torch.load(
-                os.path.join("policy", "action_projection_network.pth"), map_location=device, weights_only=True))
-            self.feasibility_net.eval()
-            print("Successfully loaded Action Projection Network.")
-        else:
-            print(
-                "WARNING: action_projection_network.pth not found in policy folder. Actions will be unmapped.")
+            if os.path.exists(os.path.join("policy", "action_projection_network.pth")):
+                self.feasibility_net.load_state_dict(torch.load(
+                    os.path.join("policy", "action_projection_network.pth"), map_location=device, weights_only=True))
+                self.feasibility_net.eval()
+                print("Successfully loaded Action Projection Network.")
+            else:
+                print(
+                    "WARNING: action_projection_network.pth not found in policy folder. Actions will be unmapped.")
 
         self.valueLoss = nn.SmoothL1Loss()
 
@@ -208,10 +211,16 @@ class PPO_Agent:
             unsafe_action_squashed = torch.tanh(unsafe_action)
 
             # B. Feasibility Policy maps unsafe intent to physical safety via delta
-            safe_action = self.feasibility_net(
-                state_t, unsafe_action_squashed)
+            if self.use_safeguard and self.feasibility_net is not None:
+                final_action = self.feasibility_net(
+                    state_t, unsafe_action_squashed)
+            else:
+                final_action = unsafe_action_squashed.clone()
+                # 1. Topological Masking
+                # Ensure the abstract time multiplier (Index 0 of every reactor) is identically masked
+                final_action[:, 0] = 0.0
 
-        return safe_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
+        return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
     def learn(self, memory, batch_size=64, lam=0.95):
         """Standard PPO learning, but optimized over the Latent Space."""
@@ -276,8 +285,11 @@ class PPO_Agent:
 
                 # --- ADDING MAPPING PENALTY ---
                 unsafe_action_squashed = torch.tanh(b_latents)
-                safe_action = self.feasibility_net(b_states, unsafe_action_squashed)
-                mapping_penalty = self.valueLoss(unsafe_action_squashed, safe_action.detach())
+                if self.use_safeguard and self.feasibility_net is not None:
+                    safe_action = self.feasibility_net(b_states, unsafe_action_squashed)
+                    mapping_penalty = self.valueLoss(unsafe_action_squashed, safe_action.detach())
+                else:
+                    mapping_penalty = 0.0
 
                 # 2. Standard PPO Loss Components
                 ratios = torch.exp(logprobs - b_logprobs.detach())

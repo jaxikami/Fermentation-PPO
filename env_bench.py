@@ -179,9 +179,10 @@ class FermentationEnvBench:
         self.n_stage = 5
 
         # RL Agent Input Dimensionality Layout:
-        # [15 Chemical Channels + 1 Mass + 1 Stage Identifier + 1 Time Credit] = 18 per reactor.
+        # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit] = 22 per reactor.
+        # Stage is one-hot encoded across 5 stages: e.g. stage 0 → [1,0,0,0,0], stage 2 → [0,0,1,0,0].
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
-        self.stateDim = (18 * self.n_reactors) + 3
+        self.stateDim = (22 * self.n_reactors) + 3
         self.params = np.array([_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
@@ -278,8 +279,10 @@ class FermentationEnvBench:
         norm_C = self.C / 200.0
         # 2. Normalize Reactor Masses
         norm_M = (self.M.reshape(-1, 1) / self.Mmax.reshape(-1, 1))
-        # 3. Normalize Reactor Stages
-        norm_stage = (self.current_stage.reshape(-1, 1) / 4.0)
+        # 3. One-Hot Encode Reactor Stages (5 stages: 0–4)
+        # Each reactor gets a binary indicator vector of length n_stage.
+        # e.g. stage 0 → [1,0,0,0,0], stage 2 → [0,0,1,0,0]
+        stage_onehot = np.eye(self.n_stage, dtype=np.float32)[self.current_stage]
         # 4. Normalize Stage Credits
         current_base_credits = self.base_credits[self.current_stage].reshape(-1, 1)
         norm_credit_rem = (self.stage_credits.reshape(-1, 1) / current_base_credits)
@@ -290,7 +293,7 @@ class FermentationEnvBench:
         norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
 
         # --- Grouping Per Reactor ---
-        reactor_states = np.hstack([norm_C, norm_M, norm_stage, norm_credit_rem])
+        reactor_states = np.hstack([norm_C, norm_M, stage_onehot, norm_credit_rem])
 
         # Flatten reactor states and append global storage + resource states
         state = np.concatenate([

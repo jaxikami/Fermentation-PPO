@@ -52,11 +52,14 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     FEED_DIMS = [1, 2, 3]
     
     # State observation indices for noise (excluding rigid time variables like Stage and Credit)
-    # Total dims per reactor = 18. Indices 0-14: Conc, 15: Mass. 16: Stage, 17: Credit.
+    # Total dims per reactor = 22: indices 0-14 Conc, 15 Mass, 16-20 Stage One-Hot, 21 Credit.
+    # Only Conc (0-14) and Mass (15) receive sensor noise; the one-hot stage and credit are excluded.
     STATE_NOISE_DIMS = []
     for i in range(env.n_reactors):
-        STATE_NOISE_DIMS.extend(range(i * 18, i * 18 + 16))
-    STATE_NOISE_DIMS.extend([54, 55, 56])  # Global Storage, LF stock, C5 stock
+        STATE_NOISE_DIMS.extend(range(i * 22, i * 22 + 16))
+    # Global dims follow after all reactor blocks: 3 reactors × 22 = index 66 onwards
+    n_reactor_dims = env.n_reactors * 22
+    STATE_NOISE_DIMS.extend([n_reactor_dims, n_reactor_dims + 1, n_reactor_dims + 2])  # Storage, LF, C5
 
     best_reward = -float('inf')
     best_trajectory = None

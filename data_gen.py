@@ -133,11 +133,15 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     perm = torch.randperm(num_samples, device=device)
     norm_M = norm_M[perm]
 
-    # C) Stage and remaining-credit block: 1 stage indicator + 1 credit indicator per reactor.
-    # Biological stages are strictly discrete [0, 1, 2, 3, 4] scaling to [0.0, 0.25, 0.5, 0.75, 1.0]
+    # C) Stage and remaining-credit block: 5-element one-hot stage + 1 credit per reactor.
+    # Biological stages are strictly discrete integers [0, 1, 2, 3, 4].
+    # Each stage is one-hot encoded: e.g. stage 0 → [1,0,0,0,0], stage 2 → [0,0,1,0,0].
     discrete_stage = torch.randint(
         0, 5, (num_samples, n_reactors), device=device)
-    norm_stage = discrete_stage.float() / 4.0
+    # Build one-hot matrix: shape [num_samples, n_reactors, 5]
+    stage_onehot = torch.zeros(
+        num_samples, n_reactors, 5, device=device)
+    stage_onehot.scatter_(2, discrete_stage.unsqueeze(2), 1.0)
     norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
 
     # D) Global Storage block (post-reactor product buffer): 1 value total.
@@ -158,15 +162,16 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     # -------------------------------------------------------------------------
     # Finalize State Assembly: Format must precisely match the environment's internal logic.
-    # Layout pattern: [C(15), M(1), stage(1), credit(1)] repeated per reactor,
-    # then appended with [Storage, LF_stock, C5_stock]
+    # Layout pattern: [C(15), M(1), stage_onehot(5), credit(1)] repeated per reactor,
+    # then appended with [Storage, LF_stock, C5_stock].
+    # Total per-reactor width = 22 dims.
     # -------------------------------------------------------------------------
     reactor_states = []
     for i in range(n_reactors):
-        reactor_states.append(norm_C[:, i*15:(i+1)*15])
-        reactor_states.append(norm_M[:, i:i+1])
-        reactor_states.append(norm_stage[:, i:i+1])
-        reactor_states.append(norm_credit_rem[:, i:i+1])
+        reactor_states.append(norm_C[:, i*15:(i+1)*15])     # 15 concentration dims
+        reactor_states.append(norm_M[:, i:i+1])              # 1 mass dim
+        reactor_states.append(stage_onehot[:, i, :])         # 5 one-hot stage dims
+        reactor_states.append(norm_credit_rem[:, i:i+1])     # 1 credit dim
 
     reactor_flat = torch.cat(reactor_states, dim=1)
     states = torch.cat([reactor_flat, norm_S, norm_LF, norm_C5], dim=1)

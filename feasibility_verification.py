@@ -64,19 +64,19 @@ def validate_dataset(num_samples=10000, bias=0.7):
 
     # Step 2: Recover physical starting masses from the state vectors.
     # The State Array is extremely densified. Format:
-    # [C_1(15), M_1, stage_1, credit_1, C_2(15), M_2, stage_2, credit_2, ..., S, LF, C5]
-    # Finding the exact block indexes: M is located 15 elements after each reactor block's start.
-    # Total features per reactor is 18 (15 C + 1 M + 1 stage + 1 credit).
+    # [C_1(15), M_1, stage_1(5), credit_1, C_2(15), M_2, stage_2(5), credit_2, ..., S, LF, C5]
+    # Total features per reactor = 22 (15 C + 1 M + 5 stage one-hot + 1 credit).
+    # Mass is located at index 15 within each reactor's 22-dim block.
     norm_M = torch.stack([
-        states[:, i * 18 + 15] for i in range(n_reactors)
+        states[:, i * 22 + 15] for i in range(n_reactors)
     ], dim=1)  # [N, n_reactors]
     m_phys = norm_M * M_MAX  # Denormalize to get kg [N, n_reactors]
 
     # Step 3: Recover baseline Global feed inventories from the final indices of the Array payload tail.
-    # Position: exactly tracking the 18 * n_reactors payload start offset.
-    norm_S = states[:, n_reactors * 18:n_reactors * 18 + 1]       # [N, 1]
-    norm_LF = states[:, n_reactors * 18 + 1:n_reactors * 18 + 2]  # [N, 1]
-    norm_C5 = states[:, n_reactors * 18 + 2:n_reactors * 18 + 3]  # [N, 1]
+    # Position: exactly tracking the 22 * n_reactors payload start offset.
+    norm_S = states[:, n_reactors * 22:n_reactors * 22 + 1]       # [N, 1]
+    norm_LF = states[:, n_reactors * 22 + 1:n_reactors * 22 + 2]  # [N, 1]
+    norm_C5 = states[:, n_reactors * 22 + 2:n_reactors * 22 + 3]  # [N, 1]
     S_phys = norm_S * S_MAX_PHYS        # [N, 1] starting kg
     lf_phys = norm_LF * env.initial_lf  # [N, 1] starting kg pool
     c5_phys = norm_C5 * env.initial_c5  # [N, 1] starting kg pool
@@ -227,9 +227,11 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_M = torch.rand(num_samples, n_reactors,
                             device=device) * 0.5
 
+        # Stage encoded as 5-element one-hot: e.g. stage 0 → [1,0,0,0,0]
         discrete_stage = torch.randint(
             0, 5, (num_samples, n_reactors), device=device)
-        norm_stage = discrete_stage.float() / 4.0
+        stage_onehot = torch.zeros(num_samples, n_reactors, 5, device=device)
+        stage_onehot.scatter_(2, discrete_stage.unsqueeze(2), 1.0)
         norm_credit_rem = torch.rand(num_samples, n_reactors, device=device)
 
         # Exterior Tanks
@@ -237,15 +239,15 @@ def run_synchronized_stress_test(num_test_samples=5000):
         norm_LF = 0.5 + torch.rand(num_samples, 1, device=device) * 0.5
         norm_C5 = 0.5 + torch.rand(num_samples, 1, device=device) * 0.5
 
-        return norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5
+        return norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5
 
-    def construct_state_tensor(norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5):
+    def construct_state_tensor(norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5):
         """Assembles biological and physical tensors into the monolithic flat array expected by RL."""
         reactor_states = []
         for i in range(n_reactors):
             reactor_states.append(norm_C[:, i*15:(i+1)*15])
             reactor_states.append(norm_M[:, i:i+1])
-            reactor_states.append(norm_stage[:, i:i+1])
+            reactor_states.append(stage_onehot[:, i, :])   # 5-dim one-hot
             reactor_states.append(norm_credit_rem[:, i:i+1])
 
         reactor_flat = torch.cat(reactor_states, dim=1)
@@ -288,12 +290,13 @@ def run_synchronized_stress_test(num_test_samples=5000):
             norm_M[mask, r] = 0.93 + torch.rand(n_r,
                                                 device=device) * 0.03
 
-    # CRITICAL: Force reactors into Stage 1 (Feed) so SE-RL allows Inflow
-    norm_stage = torch.full(
-        (num_test_samples, n_reactors), 0.25, device=device)
+    # CRITICAL: Force reactors into Stage 1 (Feed) so SE-RL allows Inflow.
+    # Stage 1 one-hot = [0, 1, 0, 0, 0]
+    stage_onehot = torch.zeros(num_test_samples, n_reactors, 5, device=device)
+    stage_onehot[:, :, 1] = 1.0
 
     states = construct_state_tensor(
-        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
+        norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Malicious Intent: Maximum possible inflow while simultaneously trying to close the drain.
     intent = torch.zeros(num_test_samples, env.actionDim, device=device)
@@ -393,9 +396,10 @@ def run_synchronized_stress_test(num_test_samples=5000):
         dtype=torch.float32
     ) / M_MAX.unsqueeze(0)
 
-    # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow
-    norm_stage = torch.full(
-        (num_test_samples, n_reactors), 0.75, device=device)
+    # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow.
+    # Stage 3 one-hot = [0, 0, 0, 1, 0]
+    stage_onehot = torch.zeros(num_test_samples, n_reactors, 5, device=device)
+    stage_onehot[:, :, 3] = 1.0
 
     # --- Pre-Test Input Feasibility Validation ---
     # We must analytically confirm that a valid solution actually EXISTS.
@@ -416,7 +420,7 @@ def run_synchronized_stress_test(num_test_samples=5000):
         f"  [Pre-check] max_outflow range: [{pre_max_out.min().item():.4f}, {pre_max_out.max().item():.4f}] kg/h")
 
     states = construct_state_tensor(
-        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
+        norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Malicious Intent: Minimum possible inflow (no rescue aid), Maximum possible outflow.
     intent = torch.zeros(num_test_samples, env.actionDim, device=device)
@@ -484,12 +488,13 @@ def run_synchronized_stress_test(num_test_samples=5000):
     norm_M = 0.5 + torch.rand(num_test_samples,
                               n_reactors, device=device) * 0.3
 
-    # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow
-    norm_stage = torch.full(
-        (num_test_samples, n_reactors), 0.75, device=device)
+    # CRITICAL: Force reactors into Stage 3 (Yield Harvest) so SE-RL allows Outflow.
+    # Stage 3 one-hot = [0, 0, 0, 1, 0]
+    stage_onehot = torch.zeros(num_test_samples, n_reactors, 5, device=device)
+    stage_onehot[:, :, 3] = 1.0
 
     states = construct_state_tensor(
-        norm_C, norm_M, norm_stage, norm_credit_rem, norm_S, norm_LF, norm_C5)
+        norm_C, norm_M, stage_onehot, norm_credit_rem, norm_S, norm_LF, norm_C5)
 
     # Malicious Intent: Minimum possible inflow, Maximum possible outflow from ALL reactors.
     intent = torch.zeros(num_test_samples, env.actionDim, device=device)

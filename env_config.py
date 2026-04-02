@@ -28,6 +28,26 @@ S_INITIAL = 350000.0
 SPECIES_NAMES = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F', 'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
 SPECIES_IDX = {name: i for i, name in enumerate(SPECIES_NAMES)}
 
+# Defines the physical maximum concentration (kg/L) realistically achievable for each specific species.
+# Used to statically normalize signals perfectly into the [0, 1] neural network range without crushing trace elements.
+C_MAX_LIMITS = np.array([
+    100.0,  # CS
+    5.0,    # XS
+    100.0,  # LS
+    200.0,  # C
+    150.0,  # G
+    100.0,  # X
+    5.0,    # F
+    10.0,   # E
+    30.0,   # AC
+    50.0,   # Cell
+    150.0,  # Eth
+    20.0,   # CO2
+    1.0,    # ACT
+    5.0,    # HMF
+    20.0    # Base
+], dtype=np.float32)
+
 # ---------------- Feed Flow Properties ----------------
 def get_C_C5():
     arr = np.zeros(15)

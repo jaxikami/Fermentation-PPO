@@ -3,7 +3,7 @@ from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, od
 from env_config import (
     INITIAL_LF, INITIAL_C5, S_MAX, S_MIN, S_OUT_RATE, S_INITIAL,
     SPECIES_NAMES, SPECIES_IDX, C_C5_BASE, C_LF_BASE,
-    BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC
+    BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC, C_MAX_LIMITS
 )
 
 
@@ -125,7 +125,7 @@ class FermentationEnvBench:
         Every dimension is strictly squashed to mathematically stable bounds (usually [0,1]).
         """
         # 1. Normalize Chemical Concentrations
-        norm_C = self.C / 200.0
+        norm_C = self.C / C_MAX_LIMITS
         # 2. Normalize Reactor Masses
         norm_M = (self.M.reshape(-1, 1) / self.Mmax.reshape(-1, 1))
         # 3. One-Hot Encode Reactor Stages (5 stages: 0–4)

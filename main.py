@@ -227,6 +227,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             n_eval_episodes=n_eval_episodes,
             eth_harvested_history=t.get('eth_harvested_history'),
             viol_type_counts=t.get('viol_type_counts'),
+            benchmark=RUN_BASELINE,
         )
     finally:
         env.lagrange_updates_enabled = lagrange_updates_prev
@@ -461,7 +462,7 @@ def train():
 
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     torch.save(agent.policy.state_dict(), MODEL_PATH)
-    plot_training_results(all_rewards, full_comp_history)
+    plot_training_results(all_rewards, full_comp_history, benchmark=RUN_BASELINE)
     run_evaluation(env, agent, noise_mode=EVAL_NOISE_MODE)
 
 

@@ -26,7 +26,8 @@ class ActionProjectionNetwork(nn.Module):
 
         # Fusion layer: The agent's raw requested nominal action and the Environment's current physical state
         # Process ALL reactors concurrently.
-        self.input_layer = nn.Linear((state_dim + action_dim) * n_reactors, latent_dim)
+        self.input_layer = nn.Linear(
+            (state_dim + action_dim) * n_reactors, latent_dim)
 
         # Residual Block: We utilize a skip-connection mapping. This allows the network to easily
         # learn the "Identity" mapping (where safe actions remain completely untouched) by
@@ -231,7 +232,8 @@ class PPO_Agent:
             if self.use_safeguard and self.feasibility_net is not None:
                 state_batch = state_t.unsqueeze(0)
                 unsafe_batch = unsafe_action_squashed.unsqueeze(0)
-                final_action_batch = self.feasibility_net(state_batch, unsafe_batch)
+                final_action_batch = self.feasibility_net(
+                    state_batch, unsafe_batch)
                 final_action = final_action_batch.squeeze(0)
             else:
                 final_action = unsafe_action_squashed.clone()
@@ -242,94 +244,196 @@ class PPO_Agent:
         return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
     def learn(self, memory, batch_size=1024, lam=0.95):
-        """Standard PPO learning, but optimized over the Latent Space."""
+        """
+        Core PPO update loop, operating entirely in latent intent space (z).
+
+        Unlike vanilla PPO which trains directly on physical actions, this variant stores
+        and replays the raw, un-squashed latent intents sampled from the Gaussian policy.
+        The Action Projection Network (feasibility_net) is kept frozen during this step —
+        only the Actor-Critic weights are updated, ensuring the safe projection layer
+        remains stable throughout PPO training.
+
+        Args:
+            memory    : PPOMemory object holding the collected rollout trajectory.
+            batch_size: Number of transitions per SGD minibatch (default 1024).
+            lam       : GAE lambda — controls the bias-variance tradeoff in advantage
+                        estimation. lam=1.0 → pure MC returns (high variance),
+                        lam=0.0 → pure TD(0) (high bias). 0.95 is a well-tuned middle.
+        """
+        # ── STEP 1: Convert rollout memory lists into GPU tensors ─────────────────────
+        # All experience collected by the old policy is materialized as fixed tensors.
+        # These will NOT be modified during the update — they serve as the frozen
+        # "behaviour" reference for the importance sampling ratio calculation.
         old_states = torch.tensor(
             np.array(memory.states), dtype=torch.float32).to(device)
+
+        # Stored latent intents z ~ π_old(·|s). Shape: (T, n_reactors, latent_dim)
+        # These are the RAW (un-squashed) Gaussian samples, NOT tanh(z).
+        # Storing pre-squash values keeps log_prob calculation exact and avoids
+        # the log-determinant correction that tanh squashing would require.
         old_latents = torch.tensor(
             np.array(memory.actions), dtype=torch.float32).to(device)
+
+        # Log-probabilities under the old (behaviour) policy.
+        # Used in the denominator of the PPO importance-sampling ratio r_t(θ) = π(z|s)/π_old(z|s).
         old_logprobs = torch.tensor(
             np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
-        rewards = memory.rewards
-        is_terminals = memory.is_terminals
 
-        # --- FIX 1: Generalized Advantage Estimation (GAE) OVER PAIRED THREADS ---
+        rewards = memory.rewards            # List[np.ndarray], shape each: (n_reactors,)
+        is_terminals = memory.is_terminals  # List[float], 1.0 at episode end else 0.0
+        # ── STEP 2: Generalized Advantage Estimation (GAE) — vectorized over reactors ─
+        # GAE computes a smooth, low-variance estimate of the advantage A(s,a) = Q(s,a) - V(s).
+        # We run it ONCE here over the full rollout buffer, before any gradient updates,
+        # inside torch.no_grad() to prevent computational graph pollution.
         with torch.no_grad():
-            # values shape: (T, n_reactors)
+            # Query the current critic for baseline values across all timesteps.
+            # squeeze(-1) collapses the trailing singleton output dimension.
+            # Shape after squeeze: (T, n_reactors)
             values = self.policy.critic(old_states).squeeze(-1).cpu().numpy()
 
-            # To handle next-state bootstrap for the very last step, we append a 0
-            # Ideally we query the network for the absolute final state, but for episode rollouts
-            # where the terminal state is fully done, value is 0.
+            # Bootstrap the value of the state AFTER the last collected transition.
+            # For a fully terminated episode the terminal-state value is 0 by definition
+            # (no future reward is possible). Appending a zero row avoids an off-by-one
+            # index when computing the TD-error for the final timestep.
             values_padded = np.vstack([values, np.zeros((1, values.shape[1]))])
-            rewards_arr = np.array(
-                rewards, dtype=np.float32)  # (T, n_reactors)
+
+            # Convert reward list to a NumPy array for vectorized arithmetic.
+            # Shape: (T, n_reactors) — one reward per reactor per timestep.
+            rewards_arr = np.array(rewards, dtype=np.float32)
 
             advantages = np.zeros_like(rewards_arr, dtype=np.float32)
-            gae = np.zeros(values.shape[1], dtype=np.float32)
+            gae = np.zeros(values.shape[1], dtype=np.float32)  # Running GAE accumulator
 
+            # Backward pass through time: GAE is computed in reverse so that
+            # each step can reuse the already-computed gae of the NEXT step.
             for t in reversed(range(len(rewards))):
+                # mask = 0 at terminal transitions (next state has no value)
+                # mask = 1 otherwise, allowing the bootstrap term to flow through.
                 mask = 1.0 - is_terminals[t]
+
+                # TD-error (δ_t): one-step temporal difference residual.
+                # δ_t = r_t + γ·V(s_{t+1})·mask - V(s_t)
+                # A positive δ_t means the actual outcome beat the critic's prediction.
                 delta = rewards_arr[t] + self.gamma * \
                     values_padded[t + 1] * mask - values_padded[t]
+
+                # Exponentially weighted sum of TD-errors (the GAE recursion):
+                # GAE_t = δ_t + (γ·λ)·mask·GAE_{t+1}
+                # When λ→0: collapses to pure TD(0) (low variance, high bias).
+                # When λ→1: approaches the full Monte-Carlo return (high variance, low bias).
                 gae = delta + self.gamma * lam * mask * gae
                 advantages[t] = gae
 
+            # Reconstruct target returns for the critic update:
+            # returns = advantages + baseline_values  →  the TD(λ) target for V(s).
             returns = advantages + values
 
-            # Keep the structured shapes [T, n_reactors] unflattened for Synchronized Minibatches
+            # Send computed advantages and returns to GPU as fixed tensors.
+            # Shapes retain (T, n_reactors) to keep reactor dimensions aligned during
+            # Synchronized Minibatch slicing — prevents accidental cross-reactor mixing.
             b_advs = torch.tensor(advantages).to(device)
             b_returns = torch.tensor(returns).to(device)
 
-            # Normalize batch advantages globally
+            # Global advantage normalization: zero-mean, unit-variance across the whole rollout.
+            # This stabilizes the scale of the policy gradient signal regardless of episode length
+            # or reward magnitude, which is critical in multi-reactor settings where each reactor
+            # may contribute differently scaled rewards.
             b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
 
+        # ── STEP 3: Multiple Epochs of Minibatch SGD (the "P" in PPO) ────────────────
+        # The same rollout is reused for K_epochs gradient steps.
+        # PPO's clipped surrogate objective bounds how much the policy can shift per update,
+        # making multiple passes safe without the instability of vanilla PG reuse.
         dataset_size = len(old_states)
         indices = np.arange(dataset_size)
 
         for _ in range(self.K_epochs):
-            # Shuffle indices for decorrelated Mini-Batches
+            # Shuffle the transition indices before each epoch to break temporal correlations
+            # within minibatches, improving gradient diversity and training stability.
             np.random.shuffle(indices)
 
             for start in range(0, dataset_size, batch_size):
                 end = start + batch_size
                 batch_idx = indices[start:end]
 
-                b_states = old_states[batch_idx]
-                b_latents = old_latents[batch_idx]
-                b_logprobs = old_logprobs[batch_idx]
-                b_adv_minibatch = b_advs[batch_idx]
-                b_ret_minibatch = b_returns[batch_idx]
+                b_states = old_states[batch_idx]        # (B, state_dim)
+                b_latents = old_latents[batch_idx]      # (B, n_reactors, latent_dim)
+                b_logprobs = old_logprobs[batch_idx]    # (B,) — log π_old(z|s)
+                b_adv_minibatch = b_advs[batch_idx]     # (B, n_reactors)
+                b_ret_minibatch = b_returns[batch_idx]  # (B, n_reactors)
 
-                # 1. Evaluate the stored LATENTS (Network transparently broadcasts the batch of tensors)
+                # ── 3a. Re-evaluate stored latents under the CURRENT policy ──────────
+                # This is the key PPO step: we re-compute log π_θ(z|s), V_θ(s), and H[π_θ]
+                # for the same (state, latent) pairs that were collected by π_old.
+                # The ratio logprobs / b_logprobs (in log space) gives r_t(θ) = π_θ/π_old.
                 logprobs, state_values, dist_entropy = self.policy.evaluate(
                     b_states, b_latents)
 
-                # --- ADDING MAPPING PENALTY ---
+                # ── 3b. Mapping Penalty — penalise intents that violate the safeguard ─
+                # The Actor is encouraged to propose intents that the Projection Network
+                # would leave unmodified (i.e., already safe). If the feasibility_net
+                # significantly shifts a proposed action, it means the actor is operating
+                # far outside the safe manifold — a costly and inefficient habit.
+                # We squash the stored latents to [-1, 1] (matching the feasibility_net's
+                # expected input domain) before querying the projection.
                 unsafe_action_squashed = torch.tanh(b_latents)
                 if self.use_safeguard and self.feasibility_net is not None:
+                    # feasibility_net is frozen (eval mode, no gradient flow through it).
+                    # safe_action.detach() ensures no gradients leak into the projection network.
                     safe_action = self.feasibility_net(
                         b_states, unsafe_action_squashed)
+                    # SmoothL1 (Huber) loss: penalises large deviations from the safe boundary
+                    # robustly without over-penalising outliers during early training.
                     mapping_penalty = self.valueLoss(
                         unsafe_action_squashed, safe_action.detach())
                 else:
+                    # Safeguard disabled — no constraint penalty applied.
                     mapping_penalty = 0.0
 
-                # 2. Standard PPO Loss Components
+                # ── 3c. PPO Clipped Surrogate Objective ──────────────────────────────
+                # r_t(θ) = π_θ(z_t|s_t) / π_old(z_t|s_t)  (importance ratio)
+                # Values of r_t > 1 mean the current policy finds this transition MORE likely;
+                # values < 1 mean it finds it LESS likely than when it was sampled.
                 ratios = torch.exp(logprobs - b_logprobs.detach())
+
+                # Unclipped surrogate: reward high-advantage actions proportionally.
                 surr1 = ratios * b_adv_minibatch
+
+                # Clipped surrogate: prevents excessively large policy updates by hard-capping
+                # how far r_t can stray from 1 (controlled by eps_clip). Taking the min of
+                # surr1 and surr2 is a conservative lower-bound — we only benefit from
+                # increasing π_θ if it doesn't violate the trust region.
                 surr2 = torch.clamp(ratios, 1 - self.eps_clip,
                                     1 + self.eps_clip) * b_adv_minibatch
 
-                # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy + mapping penalty
-                # Reduced across all dimensions appropriately
+                # ── 3d. Composite Loss ────────────────────────────────────────────────
+                # Four terms are combined into a single scalar:
+                #
+                #   -min(surr1, surr2)        → Policy gradient loss (negated to ascend reward)
+                #   +0.5 * valueLoss(V, R)    → Critic MSE/Huber loss (fits the value baseline)
+                #   -entropy_coeff * H[π]     → Entropy bonus (negated; encourages exploration)
+                #   +2.0 * mapping_penalty    → Safety alignment term (drives actor toward manifold)
+                #
+                # The 0.5 coefficient on the value loss is a standard PPO scaling convention.
+                # The 2.0 on the mapping penalty is deliberately strong to prioritize safety
+                # alignment: the actor must learn to propose actions the safeguard would approve.
                 loss = -torch.min(surr1, surr2).mean() + \
                     0.5 * self.valueLoss(torch.squeeze(state_values), b_ret_minibatch) - \
                     self.entropy_coeff * dist_entropy.mean() + \
                     2.0 * mapping_penalty  # Coefficient to strictly enforce mapping clarity
 
-                self.optimizer.zero_grad()
-                loss.mean().backward()
-                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
-                self.optimizer.step()
+                # ── 3e. Gradient Step ─────────────────────────────────────────────────
+                self.optimizer.zero_grad()   # Clear stale gradients from previous minibatch
+                loss.mean().backward()       # Backpropagate through Actor + Critic jointly
 
+                # Gradient clipping (max norm = 0.5): prevents catastrophically large parameter
+                # updates that could destabilize training, especially in the early epochs when
+                # the advantage estimates are noisiest.
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
+                self.optimizer.step()        # Apply Adam parameter update
+
+        # ── STEP 4: Sync old policy ───────────────────────────────────────────────────
+        # After all K_epochs of updates, the "old" behaviour policy is hard-synced to the
+        # freshly updated policy. This resets the importance sampling ratio to 1.0 at the
+        # start of the next rollout collection phase, maintaining the on-policy guarantee.
         self.policy_old.load_state_dict(self.policy.state_dict())

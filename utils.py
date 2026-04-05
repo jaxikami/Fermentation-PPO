@@ -104,7 +104,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                             viol_eps_100=None, viol_eps_95=None,
                             n_eval_episodes=1,
                             eth_harvested_history=None,
-                            viol_type_counts=None):
+                            viol_type_counts=None,
+                            benchmark=False):
     """
     Generate comprehensive visualization suites summarizing the best trajectory behavior.
 
@@ -245,8 +246,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_mass.grid(True, linestyle='--', alpha=0.4)
 
         fig_r.tight_layout()
+        _suffix = 'bench' if benchmark else 'safe'
         fig_r.savefig(os.path.join(
-            "image", f'evaluation_reactor_{i+1}.png'), dpi=150)
+            "image", f'r{i+1}_{_suffix}.png'), dpi=150)
         plt.close(fig_r)
 
         # ---- Volume Safety Plot (per reactor) ----
@@ -299,7 +301,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_vol.set_xlim(t[0], t[-1])
         fig_vol.tight_layout()
         fig_vol.savefig(os.path.join(
-            "image", f'volume_safety_reactor_{i+1}.png'), dpi=150)
+            "image", f'volume{i+1}_{_suffix}.png'), dpi=150)
         plt.close(fig_vol)
 
     # Total summary figure: 1 x 3.
@@ -423,11 +425,12 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
 
     fig_total.tight_layout()
-    fig_total.savefig(os.path.join("image", 'evaluation_total.png'), dpi=150)
+    _suffix = 'bench' if benchmark else 'safe'
+    fig_total.savefig(os.path.join("image", f'sum_{_suffix}.png'), dpi=150)
     plt.close(fig_total)
 
 
-def plot_training_results(rewards, component_history, window=100):
+def plot_training_results(rewards, component_history, window=100, benchmark=False):
     """
     Produce a 3-panel analytic dashboard explicitly detailing the model's training learning curve.
     
@@ -501,5 +504,6 @@ def plot_training_results(rewards, component_history, window=100):
 
     plt.tight_layout()
     os.makedirs("image", exist_ok=True)
-    plt.savefig(os.path.join("image", 'training_results.png'))
+    _suffix = 'bench' if benchmark else 'safe'
+    plt.savefig(os.path.join("image", f'train_{_suffix}.png'))
     plt.close()

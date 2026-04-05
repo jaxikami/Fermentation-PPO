@@ -39,9 +39,9 @@ class FermentationEnvBench:
         self.n_stage = 5
 
         # RL Agent Input Dimensionality Layout:
-        # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit] = 22 per reactor.
+        # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit + 3 Structural Limits] = 25 per reactor.
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
-        self.stateDim = 25
+        self.stateDim = 28
         self.params = np.array([_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
@@ -84,7 +84,6 @@ class FermentationEnvBench:
         self.smoothing_coef = 0.005
 
         self.max_steps = 600
-        self.params = np.zeros(1)
 
         self.reset()
 
@@ -116,6 +115,8 @@ class FermentationEnvBench:
         self.stage_credits = np.zeros(self.n_reactors, dtype=np.float64)
         for i in range(self.n_reactors):
             self.stage_credits[i] = self.base_credits[self.current_stage[i]]
+        # Dense reward: track per-reactor ethanol mass for Δ computation
+        self.prev_eth_total = np.zeros(self.n_reactors)
 
         return self.get_state_norm()
 
@@ -135,6 +136,12 @@ class FermentationEnvBench:
         # 4. Normalize Stage Credits
         current_base_credits = self.base_credits[self.current_stage].reshape(-1, 1)
         norm_credit_rem = (self.stage_credits.reshape(-1, 1) / current_base_credits)
+        
+        # 4.5 Normalize Structural Limits (Heterogeneous capabilities exposed to the network)
+        norm_Mmax = (self.Mmax.reshape(-1, 1) / 220000.0)
+        norm_Fmax_LF = (self.max_flow_LF.reshape(-1, 1) / (2487/3600 * 4.0))
+        norm_Fmax_C5 = (self.max_flow_C5.reshape(-1, 1) / (628/3600 * 4.0))
+
         # 5. Normalize Central Storage Mass
         norm_S = np.array([self.S_mass / self.S_max])
         # 6. Normalize Remaining Feedstock Stocks
@@ -146,9 +153,9 @@ class FermentationEnvBench:
         global_state_tiled = np.tile(global_state, (self.n_reactors, 1))
 
         # --- Grouping Per Reactor ---
-        reactor_states = np.hstack([norm_C, norm_M, stage_onehot, norm_credit_rem]).astype(np.float32)
+        reactor_states = np.hstack([norm_C, norm_M, stage_onehot, norm_credit_rem, norm_Mmax, norm_Fmax_LF, norm_Fmax_C5]).astype(np.float32)
 
-        # Batch-shaped state output: (n_reactors, 25)
+        # Batch-shaped state output: (n_reactors, 28)
         state = np.hstack([reactor_states, global_state_tiled])
         return state
 
@@ -163,6 +170,7 @@ class FermentationEnvBench:
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[i, self.idx['Cell']] = init_cell_conc
         self.stage_credits[i] = self.base_credits[0]
+        self.prev_eth_total[i] = 0.0  # reset dense-reward baseline for new batch
 
     def _get_full_internal_state(self):
         """Diagnostic state grab for seamless trajectory resumption."""
@@ -282,7 +290,7 @@ class FermentationEnvBench:
         self.S_mass = np.maximum(0.0, self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
-        reward_coef = 0.5
+        reward_coef = 0.5 / 30.0
         prod_reward = reward_coef * (total_harvested_eth / 1e6)
 
         barrier_coef = 0.005
@@ -370,8 +378,24 @@ class FermentationEnvBench:
         else:
             smoothing_penalty_arr = np.zeros(self.n_reactors)
 
+        # ==================== Dense Reward Shaping ====================
+        # 1. Ethanol Accumulation Bonus: reward Δ(C_Eth · M) per reactor, positives only.
+        dense_eth_coef = 0.5 / 100.0
+        curr_eth_total = self.C[:, self.idx['Eth']] * self.M
+        delta_eth = curr_eth_total - self.prev_eth_total
+        eth_accum_bonus_arr = dense_eth_coef * np.maximum(0.0, delta_eth) / 1e6
+        self.prev_eth_total = curr_eth_total.copy()
+
+        # 2. Stage Progress Bonus: ramp from 0→stage_coef as reactor advances through Stage 2.
+        stage_coef = 0.002
+        stage_progress_bonus_arr = np.zeros(self.n_reactors)
+        for i in range(self.n_reactors):
+            if self.current_stage[i] == 2:
+                elapsed_frac = 1.0 - self.stage_credits[i] / self.base_credits[2]
+                stage_progress_bonus_arr[i] = stage_coef * max(0.0, elapsed_frac)
+
         # Fold all components into total reward (no SE-RL gate penalty or Lagrangian term)
-        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr)
+        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
         
         self.time_step_count += 1
 
@@ -384,6 +408,8 @@ class FermentationEnvBench:
             "smoothing": np.sum(smoothing_penalty_arr),
             "eff": np.sum(eff_penalty_arr),
             "eth_harvested": total_harvested_eth,
+            "dense_eth": float(np.sum(eth_accum_bonus_arr)),
+            "dense_stage": float(np.sum(stage_progress_bonus_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
@@ -407,7 +433,9 @@ class FermentationEnvBench:
         total_reward = np.zeros(self.n_reactors)
         
         total_harvested_eth_accum = 0.0
-        
+        dense_eth_accum = 0.0
+        dense_stage_accum = 0.0
+
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
         
@@ -431,7 +459,9 @@ class FermentationEnvBench:
             total_reward += reward
             
             total_harvested_eth_accum += info.get("eth_harvested", 0.0)
-            
+            dense_eth_accum += info.get("dense_eth", 0.0)
+            dense_stage_accum += info.get("dense_stage", 0.0)
+
             max_storage_overflow = max(max_storage_overflow, info.get("storage_overflow_violation", 0.0))
             max_storage_underflow = max(max_storage_underflow, info.get("storage_underflow_violation", 0.0))
 
@@ -459,6 +489,8 @@ class FermentationEnvBench:
             "smoothing": total_smoothing,
             "eff": total_eff,
             "eth_harvested": total_harvested_eth_accum,
+            "dense_eth": dense_eth_accum,
+            "dense_stage": dense_stage_accum,
             "lf_remaining": lf_remaining_last,
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),

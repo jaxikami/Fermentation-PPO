@@ -19,15 +19,17 @@ class ActionProjectionNetwork(nn.Module):
     projects it back to the nearest safe operational boundary.
     """
 
-    def __init__(self, state_dim, action_dim, latent_dim=256):
+    def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=256):
         super(ActionProjectionNetwork, self).__init__()
+        self.n_reactors = n_reactors
+        self.action_dim = action_dim
 
         # Fusion layer: The agent's raw requested nominal action and the Environment's current physical state
-        # are concatenated because "Safeness" is entirely conditionally state-dependent.
-        self.input_layer = nn.Linear(state_dim + action_dim, latent_dim)
+        # Process ALL reactors concurrently.
+        self.input_layer = nn.Linear((state_dim + action_dim) * n_reactors, latent_dim)
 
-        # Residual Block: We utilize a skip-connection mapping. This allows the network to easily 
-        # learn the "Identity" mapping (where safe actions remain completely untouched) by 
+        # Residual Block: We utilize a skip-connection mapping. This allows the network to easily
+        # learn the "Identity" mapping (where safe actions remain completely untouched) by
         # pushing the residual weights near zero, preserving uncorrupted gradients.
         self.res_block1 = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
@@ -37,31 +39,44 @@ class ActionProjectionNetwork(nn.Module):
             nn.LayerNorm(latent_dim)
         )
 
-        # Output boundary correction delta map
-        self.final_layer = nn.Linear(latent_dim, action_dim)
+        self.res_block2 = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim),
+            nn.LayerNorm(latent_dim),
+            nn.ELU(),
+            nn.Linear(latent_dim, latent_dim),
+            nn.LayerNorm(latent_dim)
+        )
 
-        # Explicitly initialize the final layer weights incredibly close to 0 so the network 
+        # Output boundary correction delta map
+        self.final_layer = nn.Linear(latent_dim, action_dim * n_reactors)
+
+        # Explicitly initialize the final layer weights incredibly close to 0 so the network
         # intrinsically begins its lifetime defaulting to an Identity mapping before learning limits.
         nn.init.uniform_(self.final_layer.weight, -1e-2, 1e-2)
         nn.init.constant_(self.final_layer.bias, 0)
         self.elu = nn.ELU()
 
     def forward(self, state_norm, nom_act_norm):
-        x_in = torch.cat([state_norm, nom_act_norm], dim=1)
+        batch_size = state_norm.size(0)
+        s_flat = state_norm.view(batch_size, -1)
+        a_flat = nom_act_norm.view(batch_size, -1)
+
+        x_in = torch.cat([s_flat, a_flat], dim=1)
         x_proj = self.elu(self.input_layer(x_in))
 
-        x_res = self.res_block1(x_proj)
-        x_combined = self.elu(x_res + x_proj)
+        x_res1 = self.res_block1(x_proj)
+        x_combined = self.elu(x_res1 + x_proj)
 
-        delta = self.final_layer(x_combined)
+        x_res2 = self.res_block2(x_combined)
+        x_combined = self.elu(x_res2 + x_combined)
+
+        delta_flat = self.final_layer(x_combined)
 
         # 1. Topological Masking
         # Ensure the abstract time multiplier (Index 0 of every reactor) is never mathematically altered.
-        batch_size = delta.size(0)
-        delta_view = delta.view(batch_size, -1, 4)
-        delta_masked = delta_view.clone()
+        delta = delta_flat.view(batch_size, self.n_reactors, self.action_dim)
+        delta_masked = delta.clone()
         delta_masked[:, :, 0] = 0.0
-        delta_masked = delta_masked.view(batch_size, -1)
 
         u_nn = nom_act_norm - delta_masked
 
@@ -93,6 +108,7 @@ class ActorCritic(nn.Module):
     (Safely Projected RL) variant outputs a raw, unconstrained Latent Intent (z). 
     This abstract intent is passed to the Projection network downstream.
     """
+
     def __init__(self, state_dim, action_dim, latent_dim):
         super(ActorCritic, self).__init__()
         self.current_log_std_max = 0.0
@@ -101,21 +117,21 @@ class ActorCritic(nn.Module):
 
         # Actor: Shared layers extracting generalized kinematic state features
         self.actor_base = nn.Sequential(
-            nn.Linear(state_dim, 512), nn.ReLU(),
-            nn.Linear(512, 256), nn.ReLU(),
-            nn.Linear(256, 128), nn.ReLU()
+            nn.Linear(state_dim, 1024), nn.ReLU(),
+            nn.Linear(1024, 512), nn.ReLU(),
+            nn.Linear(512, 256), nn.ReLU()
         )
 
         # Generates the Mean (Mu) of the unconstrained Gaussian latent intent space
-        self.actor_latent_mean = nn.Linear(128, latent_dim)
+        self.actor_latent_mean = nn.Linear(256, latent_dim)
         # Trainable log standard deviation defining exploratory noise boundaries (sigma)
         self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
         # Critic: Estimating Value
         self.critic = nn.Sequential(
-            nn.Linear(state_dim, 512), nn.ReLU(),
-            nn.Linear(512, 256), nn.ReLU(),
-            nn.Linear(256, 1)
+            nn.Linear(state_dim, 1024), nn.ReLU(),
+            nn.Linear(1024, 512), nn.ReLU(),
+            nn.Linear(512, 1)
         )
 
     def act(self, state):
@@ -159,6 +175,7 @@ class PPO_Agent:
     Manages identical memory rollout collection, GAE advantage updates, and orchestrates 
     surrogate clipping, whilst uniquely mapping latent intents into safe real-world flows.
     """
+
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff, latent_dim=12, use_safeguard=True):
         self.gamma = gamma
         self.eps_clip = eps_clip
@@ -212,8 +229,10 @@ class PPO_Agent:
 
             # B. Feasibility Policy maps unsafe intent to physical safety via delta
             if self.use_safeguard and self.feasibility_net is not None:
-                final_action = self.feasibility_net(
-                    state_t, unsafe_action_squashed)
+                state_batch = state_t.unsqueeze(0)
+                unsafe_batch = unsafe_action_squashed.unsqueeze(0)
+                final_action_batch = self.feasibility_net(state_batch, unsafe_batch)
+                final_action = final_action_batch.squeeze(0)
             else:
                 final_action = unsafe_action_squashed.clone()
                 # 1. Topological Masking
@@ -222,11 +241,14 @@ class PPO_Agent:
 
         return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 
-    def learn(self, memory, batch_size=64, lam=0.95):
+    def learn(self, memory, batch_size=1024, lam=0.95):
         """Standard PPO learning, but optimized over the Latent Space."""
-        old_states = torch.tensor(np.array(memory.states), dtype=torch.float32).to(device)
-        old_latents = torch.tensor(np.array(memory.actions), dtype=torch.float32).to(device)
-        old_logprobs = torch.tensor(np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
+        old_states = torch.tensor(
+            np.array(memory.states), dtype=torch.float32).to(device)
+        old_latents = torch.tensor(
+            np.array(memory.actions), dtype=torch.float32).to(device)
+        old_logprobs = torch.tensor(
+            np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
         rewards = memory.rewards
         is_terminals = memory.is_terminals
 
@@ -234,36 +256,34 @@ class PPO_Agent:
         with torch.no_grad():
             # values shape: (T, n_reactors)
             values = self.policy.critic(old_states).squeeze(-1).cpu().numpy()
-            
+
             # To handle next-state bootstrap for the very last step, we append a 0
-            # Ideally we query the network for the absolute final state, but for episode rollouts 
+            # Ideally we query the network for the absolute final state, but for episode rollouts
             # where the terminal state is fully done, value is 0.
             values_padded = np.vstack([values, np.zeros((1, values.shape[1]))])
-            rewards_arr = np.array(rewards, dtype=np.float32) # (T, n_reactors)
-            
+            rewards_arr = np.array(
+                rewards, dtype=np.float32)  # (T, n_reactors)
+
             advantages = np.zeros_like(rewards_arr, dtype=np.float32)
             gae = np.zeros(values.shape[1], dtype=np.float32)
-            
+
             for t in reversed(range(len(rewards))):
                 mask = 1.0 - is_terminals[t]
-                delta = rewards_arr[t] + self.gamma * values_padded[t + 1] * mask - values_padded[t]
+                delta = rewards_arr[t] + self.gamma * \
+                    values_padded[t + 1] * mask - values_padded[t]
                 gae = delta + self.gamma * lam * mask * gae
                 advantages[t] = gae
-                
+
             returns = advantages + values
-            
-            # Flatten across temporal and active agent space
-            b_advs = torch.tensor(advantages.reshape(-1)).to(device)
-            b_returns = torch.tensor(returns.reshape(-1)).to(device)
-            
-            # Normalize batch advantages globally before slicing to mini-batches
+
+            # Keep the structured shapes [T, n_reactors] unflattened for Synchronized Minibatches
+            b_advs = torch.tensor(advantages).to(device)
+            b_returns = torch.tensor(returns).to(device)
+
+            # Normalize batch advantages globally
             b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
 
-            old_states_flat = old_states.view(-1, old_states.size(-1))
-            old_latents_flat = old_latents.view(-1, old_latents.size(-1))
-            old_logprobs_flat = old_logprobs.view(-1)
-
-        dataset_size = len(old_states_flat)
+        dataset_size = len(old_states)
         indices = np.arange(dataset_size)
 
         for _ in range(self.K_epochs):
@@ -273,33 +293,38 @@ class PPO_Agent:
             for start in range(0, dataset_size, batch_size):
                 end = start + batch_size
                 batch_idx = indices[start:end]
-                
-                b_states = old_states_flat[batch_idx]
-                b_latents = old_latents_flat[batch_idx]
-                b_logprobs = old_logprobs_flat[batch_idx]
+
+                b_states = old_states[batch_idx]
+                b_latents = old_latents[batch_idx]
+                b_logprobs = old_logprobs[batch_idx]
                 b_adv_minibatch = b_advs[batch_idx]
                 b_ret_minibatch = b_returns[batch_idx]
 
-                # 1. Evaluate the stored LATENTS
-                logprobs, state_values, dist_entropy = self.policy.evaluate(b_states, b_latents)
+                # 1. Evaluate the stored LATENTS (Network transparently broadcasts the batch of tensors)
+                logprobs, state_values, dist_entropy = self.policy.evaluate(
+                    b_states, b_latents)
 
                 # --- ADDING MAPPING PENALTY ---
                 unsafe_action_squashed = torch.tanh(b_latents)
                 if self.use_safeguard and self.feasibility_net is not None:
-                    safe_action = self.feasibility_net(b_states, unsafe_action_squashed)
-                    mapping_penalty = self.valueLoss(unsafe_action_squashed, safe_action.detach())
+                    safe_action = self.feasibility_net(
+                        b_states, unsafe_action_squashed)
+                    mapping_penalty = self.valueLoss(
+                        unsafe_action_squashed, safe_action.detach())
                 else:
                     mapping_penalty = 0.0
 
                 # 2. Standard PPO Loss Components
                 ratios = torch.exp(logprobs - b_logprobs.detach())
                 surr1 = ratios * b_adv_minibatch
-                surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * b_adv_minibatch
+                surr2 = torch.clamp(ratios, 1 - self.eps_clip,
+                                    1 + self.eps_clip) * b_adv_minibatch
 
                 # 3. Total Loss — clean PPO: policy gradient + value fitting + entropy + mapping penalty
-                loss = -torch.min(surr1, surr2) + \
+                # Reduced across all dimensions appropriately
+                loss = -torch.min(surr1, surr2).mean() + \
                     0.5 * self.valueLoss(torch.squeeze(state_values), b_ret_minibatch) - \
-                    self.entropy_coeff * dist_entropy + \
+                    self.entropy_coeff * dist_entropy.mean() + \
                     2.0 * mapping_penalty  # Coefficient to strictly enforce mapping clarity
 
                 self.optimizer.zero_grad()

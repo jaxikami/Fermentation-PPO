@@ -1,6 +1,7 @@
 import torch
 import numpy as np
-from env import FermentationEnv, get_main_reactor_config
+from env import FermentationEnv
+from env_config import get_main_reactor_config
 
 """
 Dataset generation utilities for safety-projection pretraining.
@@ -41,6 +42,9 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
 
     # Construct a reference environment purely to retrieve dimensions and physical limits.
     # The Mmax (maximum mass) and flow limits govern how actions scale physically.
+    # IMPORTANT: get_main_reactor_config() returns HETEROGENEOUS per-reactor limits
+    # (Reactor 2 has 4x flow capacity, Reactor 3 has 0.5x) — must not use env defaults
+    # which are all uniform.
     cfg = get_main_reactor_config()
     env = FermentationEnv(
         n_reactors=3, Mmax=cfg['Mmax'],
@@ -160,11 +164,14 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     norm_C5_boundary = torch.rand(n_high, 1, device=device) * 0.2
     norm_C5 = torch.cat([norm_C5_uniform, norm_C5_boundary])
 
+    # F) Structural Reactor specific dimensions
+    norm_Mmax = (M_MAX / 220000.0).unsqueeze(1).expand(num_samples, n_reactors, 1)
+    norm_Fmax_LF = (F_MAX_LF / (2487.0 * 4.0)).unsqueeze(1).expand(num_samples, n_reactors, 1)
+    norm_Fmax_C5 = (F_MAX_C5 / (628.0 * 4.0)).unsqueeze(1).expand(num_samples, n_reactors, 1)
+
     # -------------------------------------------------------------------------
     # Finalize State Assembly: Format must precisely match the environment's internal logic.
-    # Layout pattern: [C(15), M(1), stage_onehot(5), credit(1)] repeated per reactor,
-    # then appended with [Storage, LF_stock, C5_stock].
-    # Total per-reactor width = 22 dims.
+    # Total per-reactor width = 28 dims.
     # -------------------------------------------------------------------------
     reactor_states_list = []
     for i in range(n_reactors):
@@ -173,17 +180,20 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
             norm_M[:, i:i+1],             # 1 mass dim
             stage_onehot[:, i, :],        # 5 one-hot stage dims
             norm_credit_rem[:, i:i+1],    # 1 credit dim
+            norm_Mmax[:, i, :],           # 1 max mass physical limit
+            norm_Fmax_LF[:, i, :],        # 1 max flow physical limit (LF)
+            norm_Fmax_C5[:, i, :],        # 1 max flow physical limit (C5)
             norm_S,                       # 1 global storage
             norm_LF,                      # 1 global LF
             norm_C5                       # 1 global C5
-        ], dim=1)                         # Result: [num_samples, 25]
+        ], dim=1)                         # Result: [num_samples, 28]
         reactor_states_list.append(s_i)
 
-    # Stack into [num_samples, n_reactors, 25]
+    # Stack into [num_samples, n_reactors, 28]
     states_3d = torch.stack(reactor_states_list, dim=1)
-    
-    # Flatten the batch dimension across reactors: [num_samples * n_reactors, 25]
-    states = states_3d.view(num_samples * n_reactors, -1)
+
+    # Remove the flattening to keep shape [num_samples, n_reactors, 28]
+    states = states_3d
 
     # De-normalize values required for the physical constraint mathematics below.
     M_phys = norm_M * M_MAX
@@ -195,7 +205,8 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     # 3) Sample nominal "unsafe intent" actions in [-1, 1].
     # These represent an exploring, naive RL agent proposing random controls.
     # -------------------------------------------------------------------------
-    nom_actions = torch.rand(num_samples, n_reactors, actionDim, device=device) * 2.0 - 1.0
+    nom_actions = torch.rand(num_samples, n_reactors,
+                             actionDim, device=device) * 2.0 - 1.0
 
     # 4) Conceptually decode these abstract actions into physical flow rates (kg/h).
     # Actions map [-1, 1] -> [0, 1] internally to act as scaling factors against maximum bounds.
@@ -305,9 +316,5 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     target_actions_reshaped[:, :, 1] = (target_f_lf / F_MAX_LF) * 2.0 - 1.0
     target_actions_reshaped[:, :, 2] = (target_f_c5 / F_MAX_C5) * 2.0 - 1.0
     target_actions_reshaped[:, :, 3] = (target_f_out / F_MAX_OUT) * 2.0 - 1.0
-    
-    # Flatten across the reactor axis so independent decentralised intent-to-safety mappings can be learned.
-    nom_actions_flat = nom_actions.view(num_samples * n_reactors, actionDim)
-    target_actions_flat = target_actions_reshaped.view(num_samples * n_reactors, actionDim)
 
-    return states.float(), nom_actions_flat.float(), target_actions_flat.float()
+    return states.float(), nom_actions.float(), target_actions_reshaped.float()

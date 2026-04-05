@@ -5,7 +5,8 @@ from utils import (
     plot_training_results
 )
 from agent import PPO_Agent, PPOMemory, device
-from env import FermentationEnv, get_main_reactor_config
+from env import FermentationEnv
+from env_config import get_main_reactor_config
 from env_bench import FermentationEnvBench
 from collections import deque
 import tqdm
@@ -22,10 +23,11 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 RUN_BASELINE = False
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
-MODEL_PATH = os.path.join('policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
+MODEL_PATH = os.path.join(
+    'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
-EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
+EVAL_NOISE_MODE = 'state'  # Options: 'action', 'state', 'all', 'none'
 
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
@@ -49,10 +51,9 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     lagrange_updates_prev = getattr(env, 'lagrange_updates_enabled', True)
     env.lagrange_updates_enabled = False
 
-    
     # Feed-control indices in each reactor action block: 1=LF, 2=C5, 3=Out
     FEED_DIMS = [1, 2, 3]
-    
+
     # State observation indices for noise (excluding rigid time variables like Stage and Credit)
     # Total dims per reactor = 25: indices 0-14 Conc, 15 Mass, 16-20 Stage One-Hot, 21 Credit, 22-24 Globals
     # Only Conc (0-14) and Mass (15), and globals receive sensor noise.
@@ -71,9 +72,11 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     # Separate violation counters for 100% (hard physical limit) and
     # 95% (safety-buffer limit matching the projection network boundary).
     mass_limit_100 = env.Mmax                  # absolute cap [n_reactors]
-    mass_limit_95  = env.Mmax * 0.95           # manifold / RL barrier cap
-    viol_eps_100   = [0] * env.n_reactors      # episodes that breached 100% in reactor i
-    viol_eps_95    = [0] * env.n_reactors      # episodes that breached  95% in reactor i
+    mass_limit_95 = env.Mmax * 0.95           # manifold / RL barrier cap
+    # episodes that breached 100% in reactor i
+    viol_eps_100 = [0] * env.n_reactors
+    # episodes that breached  95% in reactor i
+    viol_eps_95 = [0] * env.n_reactors
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -93,7 +96,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         mass_histories = [[] for _ in range(env.n_reactors)]
         storage_history = []
         stage_histories = [[] for _ in range(env.n_reactors)]
-        eth_harvested_history = []   # Cumulative ethanol harvested (kg), never decreases
+        # Cumulative ethanol harvested (kg), never decreases
+        eth_harvested_history = []
         flows = {key: [] for key in flow_keys}
         flows['time'] = []
 
@@ -128,11 +132,12 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
         while not done:
             observed_state = state.copy()
-            
+
             # Inject sensor noise onto non-time-related variables before agent observes it
             if noise_mode in ['state', 'all']:
                 for d in STATE_NOISE_DIMS + GLOBAL_NOISE_DIMS:
-                    observed_state[:, d] += np.random.normal(0.0, NOISE_STD, size=env.n_reactors)
+                    observed_state[:, d] += np.random.normal(
+                        0.0, NOISE_STD, size=env.n_reactors)
 
             with torch.no_grad():
                 action, _, _ = agent.select_action(observed_state)
@@ -182,7 +187,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
     try:
         print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
-        print(f"  Total control violation timesteps across all eval episodes: {total_eval_violations}")
+        print(
+            f"  Total control violation timesteps across all eval episodes: {total_eval_violations}")
         for i in range(env.n_reactors):
             print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
                   f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
@@ -248,7 +254,7 @@ def train():
 
     # ---------------- PPO and scheduler hyperparameters ----------------
     update_timestep = int(env.max_steps / env.control_action_interval) * 5
-    K_epochs = 10
+    K_epochs = 20
     eps_clip = 0.2
     gamma = 0.99
     lr_actor_init = 3e-5
@@ -259,7 +265,7 @@ def train():
     LR_T_0 = 2000
 
     # ---------------- Early stopping ----------------
-    EARLY_STOP_WARMUP = 5000
+    EARLY_STOP_WARMUP = 2000
     EARLY_STOP_PATIENCE = LR_T_0
     min_improvement = 1e-3
     best_avg_reward = -float('inf')
@@ -294,7 +300,8 @@ def train():
 
     # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
-                  "flow_gate_penalty", "eth_harvested", "is_feasible", "violation_count"]
+                  "flow_gate_penalty", "eth_harvested", "dense_eth", "dense_stage",
+                  "is_feasible", "violation_count"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
     global_step = 0
@@ -392,13 +399,15 @@ def train():
 
         # Progress bar: episode totals and violation id.
         pbar.set_postfix({
-            'Rwd': f'{ep_reward:.1f}',
-            'Prod': f'{ep_components["prod"]:.2f}',
-            'Cons': f'{ep_components["constraint"]:.3f}',
+            'Rwd': f'{ep_reward:.3f}',
+            'Prod': f'{ep_components["prod"]:.4f}',
+            'DEth': f'{ep_components["dense_eth"]:.4f}',
+            'DStg': f'{ep_components["dense_stage"]:.4f}',
+            'Cons': f'{ep_components["constraint"]:.4f}',
             'Eff': f'{ep_components["eff"]:.2f}',
-            'Smth': f'{ep_components["smoothing"]:.3f}',
-            'SERLShp': f'{0.001 * ep_components["flow_gate_penalty"]:.3f}',
-            'ActStd': f'{ep_action_std:.3f}',
+            'Smth': f'{ep_components["smoothing"]:.2f}',
+            'SERLShp': f'{0.001 * ep_components["flow_gate_penalty"]:.2f}',
+            'ActStd': f'{ep_action_std:.2f}',
             'CV_type': cv_type_str,
             'CV_cnt': int(ep_components.get("violation_count", 0)),
         })
@@ -412,7 +421,8 @@ def train():
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
                 inter_name = "bench_inter.pth" if RUN_BASELINE else "safe_inter.pth"
-                best_model_path = os.path.join(os.path.dirname(MODEL_PATH), inter_name)
+                best_model_path = os.path.join(
+                    os.path.dirname(MODEL_PATH), inter_name)
                 torch.save(agent.policy.state_dict(), best_model_path)
             else:
                 no_improve_count += 1
@@ -428,15 +438,18 @@ def train():
                     ep_components.get("eth_harvested",    0.0),
                 ]
                 if ep_violation_ids:
-                    violation_types_encoded = int("".join(str(vid) for vid in sorted(ep_violation_ids)))
+                    violation_types_encoded = int(
+                        "".join(str(vid) for vid in sorted(ep_violation_ids)))
                 else:
                     violation_types_encoded = 0
-                violation_time_hours = int(ep_components.get("violation_count", 0))
+                violation_time_hours = int(
+                    ep_components.get("violation_count", 0))
                 for i in range(env.n_reactors):
                     material_data = [env.M[i]] + list(env.C[i])
                     log_data = (
                         [episode, ep_reward, avg_reward] +
-                        material_data + reward_data + [violation_types_encoded, violation_time_hours]
+                        material_data + reward_data +
+                        [violation_types_encoded, violation_time_hours]
                     )
                     log_to_csv(log_files[i], log_data)
 
@@ -477,7 +490,7 @@ def evaluate_only():
         lr_actor=3e-5,
         lr_critic=1e-4,
         gamma=0.99,
-        K_epochs=10,
+        K_epochs=20,
         eps_clip=0.2,
         entropy_coeff=0.05,
         latent_dim=env.actionDim,

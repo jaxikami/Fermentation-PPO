@@ -75,9 +75,8 @@ class FermentationEnv:
         self.base_credits = BASE_CREDITS.copy()
         self.time_step_duration = TIME_STEP_DURATION
 
-        # Integration fidelity based on system stability
-        self.n_inner_steps_unstable = 120
-        self.n_inner_steps_stable = 60
+        # Fixed RK4 sub-steps used for every control tick regardless of stage.
+        self.n_inner_steps = 60
         self.smoothing_coef = 0.005
 
         # ---------------- Lagrangian Multiplier Logic ----------------
@@ -295,14 +294,8 @@ class FermentationEnv:
         # ==================== Phase 3: Hardware Execution ====================
         instability_detected = False
 
-        # Determine strict synchronization standard for the simulation loop
-        # All vectorized reactors must step at the frequency of the most turbulent reactor 
-        # to ensure mathematical stability in the 2D ODE integration.
-        current_n_steps = self.n_inner_steps_stable
-        for i in range(self.n_reactors):
-            if self.current_stage[i] == 2 and (self.base_credits[2] - self.stage_credits[i]) < 20.0:
-                current_n_steps = self.n_inner_steps_unstable
-                break
+        # Use a constant number of RK4 inner steps regardless of stage.
+        current_n_steps = self.n_inner_steps
         simulation_dt = self.time_step_duration / current_n_steps
 
         F_ins = np.zeros(self.n_reactors)

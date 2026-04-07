@@ -7,14 +7,16 @@ _ETA = 1.0 * 0.3 * np.exp(-((_PH - 5.178044612)**2) / (2 * (1.088854751**2)))
 _PH_G_FACTOR = np.exp(-((_PH - 5.3887586428)**2) / (2 * (0.0096983961**2)))
 _PH_X_FACTOR = np.exp(-((_PH - 5.3752378194)**2) / (2 * (0.0093149827**2)))
 
+
 @njit(fastmath=True, cache=True)
 def calculate_rates_numba(C, params):
-    i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(15)
+    i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(
+        15)
     eps = 1e-8
-    
+
     n_reactors = C.shape[0]
     R = np.zeros((n_reactors, 15))
-    
+
     _ETA_param = params[0]
     _PH_G_param = params[1]
     _PH_X_param = params[2]
@@ -45,9 +47,9 @@ def calculate_rates_numba(C, params):
         r2 = (0.0023 * _ETA_param * (CebC1 + CebC2) * C[i, i_CS]) / (
             1 + (C[i, i_C]/132.0) + (C[i, i_X]/0.029) + (C[i, i_G]/0.34) + (C[i, i_F]/10.0) + eps)
         r3 = (0.07 * _ETA_param * Cef[1] * C[i, i_C]) / (24.3 * (1 +
-                                                        (C[i, i_X]/201.0) + (C[i, i_G]/3.9) + (C[i, i_F]/10.0)) + C[i, i_C] + eps)
+                                                                 (C[i, i_X]/201.0) + (C[i, i_G]/3.9) + (C[i, i_F]/10.0)) + C[i, i_C] + eps)
         r4 = (0.0087 * _ETA_param * CebX3 * C[i, i_XS]) / (1 + (C[i, i_C]/24.3) +
-                                                  (C[i, i_X]/201.0) + (C[i, i_G]/2.34) + (C[i, i_F]/10.0) + eps)
+                                                           (C[i, i_X]/201.0) + (C[i, i_G]/2.34) + (C[i, i_F]/10.0) + eps)
         r5 = 0.5 * r4
 
         # Monod continuous biological limits
@@ -69,7 +71,8 @@ def calculate_rates_numba(C, params):
         qF = 4.6706E-5 * C[i, i_Cell] * (C[i, i_F] / (0.05 + C[i, i_F] + eps))
         qHMF = (8.7576E-5 * C[i, i_Cell] * (C[i, i_HMF] /
                 (C[i, i_HMF] + 0.5 + eps))) * (0.25 / (0.25 + C[i, i_F] + eps))
-        qACT = 1.2292E-5 * C[i, i_Cell] * (C[i, i_ACT] / (C[i, i_ACT] + 2.5 + eps))
+        qACT = 1.2292E-5 * C[i, i_Cell] * \
+            (C[i, i_ACT] / (C[i, i_ACT] + 2.5 + eps))
 
         R[i, i_CS], R[i, i_XS], R[i, i_LS] = -r1-r2, -r4-r5, 0.0
         R[i, i_C], R[i, i_G], R[i, i_X] = r1-r3, r2+r3-qG, r4-qX
@@ -80,8 +83,9 @@ def calculate_rates_numba(C, params):
         # Yeast cell reproduction/death
         sugar_sum = C[i, i_G] + C[i, i_X] + eps
         R[i, i_Cell] = ((C[i, i_G]/sugar_sum)*(qG - 2.6944E-5*C[i, i_Cell]) *
-                     0.115 + (C[i, i_X]/sugar_sum)*(qX - 1.8611E-5*C[i, i_Cell])*0.162)
+                        0.115 + (C[i, i_X]/sugar_sum)*(qX - 1.8611E-5*C[i, i_Cell])*0.162)
     return R
+
 
 @njit(fastmath=True, cache=True)
 def ode_system(C, M, F_in, F_out, Cin, params):
@@ -90,20 +94,25 @@ def ode_system(C, M, F_in, F_out, Cin, params):
     dMdt = F_in - F_out
     for i in range(C.shape[0]):
         for j in range(15):
-             dCdt[i, j] = (F_in[i] * (Cin[i, j] - C[i, j])) / (M[i] + 1e-8) + R[i, j]
+            dCdt[i, j] = (F_in[i] * (Cin[i, j] - C[i, j])) / \
+                (M[i] + 1e-8) + R[i, j]
     return dCdt, dMdt
+
 
 @njit(fastmath=True, cache=True)
 def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
     c = c_init.copy()
     m = m_init.copy()
     n_reactors = c.shape[0]
-    
+
     for _ in range(n_steps):
         dc1, dm1 = ode_system(c, m, F_in, F_out, Cin, params)
-        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m + 0.5 * dt * dm1, F_in, F_out, Cin, params)
-        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m + 0.5 * dt * dm2, F_in, F_out, Cin, params)
-        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3, F_in, F_out, Cin, params)
+        dc2, dm2 = ode_system(c + 0.5 * dt * dc1, m +
+                              0.5 * dt * dm1, F_in, F_out, Cin, params)
+        dc3, dm3 = ode_system(c + 0.5 * dt * dc2, m +
+                              0.5 * dt * dm2, F_in, F_out, Cin, params)
+        dc4, dm4 = ode_system(c + dt * dc3, m + dt * dm3,
+                              F_in, F_out, Cin, params)
 
         c += (dt / 6.0) * (dc1 + 2.0*dc2 + 2.0*dc3 + dc4)
         m += (dt / 6.0) * (dm1 + 2.0*dm2 + 2.0*dm3 + dm4)
@@ -111,7 +120,7 @@ def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
         for i in range(n_reactors):
             for j in range(15):
                 if c[i, j] < 1e-8:
-                     c[i, j] = 1e-8
+                    c[i, j] = 1e-8
             if m[i] < 1.0:
                 m[i] = 1.0
 

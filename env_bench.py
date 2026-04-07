@@ -42,7 +42,8 @@ class FermentationEnvBench:
         # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit + 3 Structural Limits] = 25 per reactor.
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
         self.stateDim = 28
-        self.params = np.array([_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
+        self.params = np.array(
+            [_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
         # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Drain]
@@ -132,11 +133,14 @@ class FermentationEnvBench:
         # 3. One-Hot Encode Reactor Stages (5 stages: 0–4)
         # Each reactor gets a binary indicator vector of length n_stage.
         # e.g. stage 0 → [1,0,0,0,0], stage 2 → [0,0,1,0,0]
-        stage_onehot = np.eye(self.n_stage, dtype=np.float32)[self.current_stage]
+        stage_onehot = np.eye(self.n_stage, dtype=np.float32)[
+            self.current_stage]
         # 4. Normalize Stage Credits
-        current_base_credits = self.base_credits[self.current_stage].reshape(-1, 1)
-        norm_credit_rem = (self.stage_credits.reshape(-1, 1) / current_base_credits)
-        
+        current_base_credits = self.base_credits[self.current_stage].reshape(
+            -1, 1)
+        norm_credit_rem = (
+            self.stage_credits.reshape(-1, 1) / current_base_credits)
+
         # 4.5 Normalize Structural Limits (Heterogeneous capabilities exposed to the network)
         norm_Mmax = (self.Mmax.reshape(-1, 1) / 220000.0)
         norm_Fmax_LF = (self.max_flow_LF.reshape(-1, 1) / (2487/3600 * 4.0))
@@ -149,11 +153,13 @@ class FermentationEnvBench:
         norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
 
         # Form the shared global observation state
-        global_state = np.concatenate([norm_S, norm_LF_stock, norm_C5_stock]).astype(np.float32)
+        global_state = np.concatenate(
+            [norm_S, norm_LF_stock, norm_C5_stock]).astype(np.float32)
         global_state_tiled = np.tile(global_state, (self.n_reactors, 1))
 
         # --- Grouping Per Reactor ---
-        reactor_states = np.hstack([norm_C, norm_M, stage_onehot, norm_credit_rem, norm_Mmax, norm_Fmax_LF, norm_Fmax_C5]).astype(np.float32)
+        reactor_states = np.hstack([norm_C, norm_M, stage_onehot, norm_credit_rem,
+                                   norm_Mmax, norm_Fmax_LF, norm_Fmax_C5]).astype(np.float32)
 
         # Batch-shaped state output: (n_reactors, 28)
         state = np.hstack([reactor_states, global_state_tiled])
@@ -170,7 +176,8 @@ class FermentationEnvBench:
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[i, self.idx['Cell']] = init_cell_conc
         self.stage_credits[i] = self.base_credits[0]
-        self.prev_eth_total[i] = 0.0  # reset dense-reward baseline for new batch
+        # reset dense-reward baseline for new batch
+        self.prev_eth_total[i] = 0.0
 
     def _get_full_internal_state(self):
         """Diagnostic state grab for seamless trajectory resumption."""
@@ -197,7 +204,6 @@ class FermentationEnvBench:
         self.S_mass = state_dict['S_mass']
         self.time_step_count = state_dict['time_step_count']
         self.prev_flow_action = state_dict['prev_flow_action'].copy()
-
 
     def _step_internal(self, action, is_first=True):
         """
@@ -243,7 +249,7 @@ class FermentationEnvBench:
         instability_detected = False
 
         # Determine strict synchronization standard for the simulation loop
-        # All vectorized reactors must step at the frequency of the most turbulent reactor 
+        # All vectorized reactors must step at the frequency of the most turbulent reactor
         # to ensure mathematical stability in the 2D ODE integration.
         current_n_steps = self.n_inner_steps_stable
         for i in range(self.n_reactors):
@@ -260,10 +266,13 @@ class FermentationEnvBench:
             f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
             f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
 
-            max_possible_f = max(0.0, (self.M[i] - 10.0) / self.time_step_duration)
-            f_out_reac = min(a_reshaped[i, 3] * self.max_flow_out_reac, max_possible_f)
+            max_possible_f = max(
+                0.0, (self.M[i] - 10.0) / self.time_step_duration)
+            f_out_reac = min(a_reshaped[i, 3] *
+                             self.max_flow_out_reac, max_possible_f)
 
-            total_harvested_eth += (f_out_reac * self.C[i, self.idx['Eth']]) * self.time_step_duration
+            total_harvested_eth += (f_out_reac *
+                                    self.C[i, self.idx['Eth']]) * self.time_step_duration
             total_reactor_outflow += f_out_reac
 
             act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
@@ -276,10 +285,12 @@ class FermentationEnvBench:
 
             F_ins[i] = f_lf_act + f_c5_act
             F_outs[i] = f_out_reac
-            Cins[i] = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / F_ins[i] if F_ins[i] > 0 else np.zeros(15)
+            Cins[i] = ((f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / F_ins[i]
+                        if F_ins[i] > 0 else np.zeros(15))
 
         c_new, m_new, instability_detected = integrate_rk4(
-            self.C.astype(np.float64), self.M.astype(np.float64), F_ins, F_outs, Cins, self.params, simulation_dt, current_n_steps
+            self.C.astype(np.float64), self.M.astype(
+                np.float64), F_ins, F_outs, Cins, self.params, simulation_dt, current_n_steps
         )
         self.C = c_new
         self.M = m_new
@@ -299,13 +310,17 @@ class FermentationEnvBench:
         barrier_sum = np.zeros(self.n_reactors)
         spike_sum = np.zeros(self.n_reactors)
         constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
+        constraint_violated = False
+        violation_id = 0
+        violated_constraints = set()
 
         # Physical capacity barriers (local scaling)
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
 
             if 0.95 < m_ratio < 1.0:
-                barrier_sum[i] += barrier_coef * (-np.log(1.0 - m_ratio + 1e-6))
+                barrier_sum[i] += barrier_coef * \
+                    (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
                 spike_sum[i] += spike_coef * (1.0 + m_ratio - 1.0)
                 constraint_violated = True
@@ -315,9 +330,11 @@ class FermentationEnvBench:
 
             kg_above_floor = self.M[i] - 10.0
             if 0.0 < kg_above_floor < 500.0:
-                barrier_sum[i] += barrier_coef * (-np.log(kg_above_floor / 500.0 + 1e-6))
+                barrier_sum[i] += barrier_coef * \
+                    (-np.log(kg_above_floor / 500.0 + 1e-6))
             elif self.M[i] < 9.99:
-                spike_sum[i] += spike_coef * (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
+                spike_sum[i] += spike_coef * \
+                    (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
                 constraint_violated_local[i] = True
                 violation_id = 2
@@ -325,17 +342,21 @@ class FermentationEnvBench:
 
         # Central Hub Boundaries (Global penalty, spread evenly)
         storage_warning_band = 0.05 * self.S_max
-        storage_underflow_violation = max(0.0, (self.S_min - self.S_mass) / self.S_max)
-        storage_overflow_violation = max(0.0, (self.S_mass - self.S_max) / self.S_max)
-        
+        storage_underflow_violation = max(
+            0.0, (self.S_min - self.S_mass) / self.S_max)
+        storage_overflow_violation = max(
+            0.0, (self.S_mass - self.S_max) / self.S_max)
+
         global_barrier = 0.0
         global_spike = 0.0
 
         kg_above_smin = self.S_mass - self.S_min
         if 0.0 < kg_above_smin < storage_warning_band:
-            global_barrier += barrier_coef * (-np.log(kg_above_smin / storage_warning_band + 1e-6))
+            global_barrier += barrier_coef * \
+                (-np.log(kg_above_smin / storage_warning_band + 1e-6))
         elif self.S_mass < self.S_min:
-            global_spike += spike_coef * (1.0 + (self.S_min - self.S_mass) / self.S_max)
+            global_spike += spike_coef * \
+                (1.0 + (self.S_min - self.S_mass) / self.S_max)
             constraint_violated = True
             violation_id = 3
             violated_constraints.add(3)
@@ -344,7 +365,8 @@ class FermentationEnvBench:
         if 0.95 < s_ratio < 1.0:
             global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
         elif self.S_mass >= self.S_max:
-            global_spike += spike_coef * (1.0 + (self.S_mass - self.S_max) / self.S_max)
+            global_spike += spike_coef * \
+                (1.0 + (self.S_mass - self.S_max) / self.S_max)
             constraint_violated = True
             violation_id = 4
             violated_constraints.add(4)
@@ -359,8 +381,10 @@ class FermentationEnvBench:
 
         # Constraint penalty with NO LAGRANGIAN dual shaping — static coefficients only
         # Array shaping per reactor
-        global_constraint_penalty = (global_barrier * 0.25 + global_spike) / self.n_reactors
-        constraint_penalty_arr = barrier_sum * 0.25 + spike_sum + global_constraint_penalty
+        global_constraint_penalty = (
+            global_barrier * 0.25 + global_spike) / self.n_reactors
+        constraint_penalty_arr = barrier_sum * 0.25 + \
+            spike_sum + global_constraint_penalty
 
         # Penalize lazy harvesting
         eff_penalty_arr = np.zeros(self.n_reactors)
@@ -373,7 +397,8 @@ class FermentationEnvBench:
             current_flow_action = a_clipped.reshape(self.n_reactors, 4)[:, 1:4]
             prev_flow = self.prev_flow_action.reshape(self.n_reactors, 3)
             # localise smoothing
-            smoothing_penalty_arr = self.smoothing_coef * np.mean(np.square(current_flow_action - prev_flow), axis=1)
+            smoothing_penalty_arr = self.smoothing_coef * \
+                np.mean(np.square(current_flow_action - prev_flow), axis=1)
             self.prev_flow_action = current_flow_action.flatten().copy()
         else:
             smoothing_penalty_arr = np.zeros(self.n_reactors)
@@ -391,12 +416,15 @@ class FermentationEnvBench:
         stage_progress_bonus_arr = np.zeros(self.n_reactors)
         for i in range(self.n_reactors):
             if self.current_stage[i] == 2:
-                elapsed_frac = 1.0 - self.stage_credits[i] / self.base_credits[2]
-                stage_progress_bonus_arr[i] = stage_coef * max(0.0, elapsed_frac)
+                elapsed_frac = 1.0 - \
+                    self.stage_credits[i] / self.base_credits[2]
+                stage_progress_bonus_arr[i] = stage_coef * \
+                    max(0.0, elapsed_frac)
 
         # Fold all components into total reward (no SE-RL gate penalty or Lagrangian term)
-        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
-        
+        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
+                                                        constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
+
         self.time_step_count += 1
 
         done = (self.time_step_count >= self.max_steps or instability_detected)
@@ -431,58 +459,64 @@ class FermentationEnvBench:
         total_smoothing = 0.0
         total_eff = 0.0
         total_reward = np.zeros(self.n_reactors)
-        
+
         total_harvested_eth_accum = 0.0
         dense_eth_accum = 0.0
         dense_stage_accum = 0.0
 
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
-        
+
         hard_violation_accum = False
         constraint_violated_accum = False
         violation_id_accum = 0
         violation_count_accum = 0
         violation_ids_accum = set()
-        
+
         actual_a_reshaped_first = None
         lf_remaining_last = 0.0
         c5_remaining_last = 0.0
 
         for idx in range(self.control_action_interval):
-            state, reward, done, info = self._step_internal(action, is_first=(idx == 0))
-            
+            state, reward, done, info = self._step_internal(
+                action, is_first=(idx == 0))
+
             total_prod += info.get("prod", 0.0)
             total_constraint += info.get("constraint", 0.0)
             total_smoothing += info.get("smoothing", 0.0)
             total_eff += info.get("eff", 0.0)
             total_reward += reward
-            
+
             total_harvested_eth_accum += info.get("eth_harvested", 0.0)
             dense_eth_accum += info.get("dense_eth", 0.0)
             dense_stage_accum += info.get("dense_stage", 0.0)
 
-            max_storage_overflow = max(max_storage_overflow, info.get("storage_overflow_violation", 0.0))
-            max_storage_underflow = max(max_storage_underflow, info.get("storage_underflow_violation", 0.0))
+            max_storage_overflow = max(max_storage_overflow, info.get(
+                "storage_overflow_violation", 0.0))
+            max_storage_underflow = max(max_storage_underflow, info.get(
+                "storage_underflow_violation", 0.0))
 
-            hard_violation_accum = hard_violation_accum or info.get("hard_violation", False)
-            constraint_violated_accum = constraint_violated_accum or info.get("constraint_violated", False)
+            hard_violation_accum = hard_violation_accum or info.get(
+                "hard_violation", False)
+            constraint_violated_accum = constraint_violated_accum or info.get(
+                "constraint_violated", False)
             if info.get("violation_id", 0) > 0:
-                violation_id_accum = max(violation_id_accum, info["violation_id"])
+                violation_id_accum = max(
+                    violation_id_accum, info["violation_id"])
             if "violated_constraints" in info:
                 violation_ids_accum.update(info["violated_constraints"])
             if info.get("hard_violation", False) or info.get("constraint_violated", False):
                 violation_count_accum += 1
-                
+
             lf_remaining_last = info.get("lf_remaining", 0.0)
             c5_remaining_last = info.get("c5_remaining", 0.0)
-            
+
             if idx == 0:
                 actual_a_reshaped_first = info.get("actual_a_reshaped")
 
             if done:
                 break
-                
+
         info_out = {
             "prod": total_prod,
             "constraint": total_constraint,

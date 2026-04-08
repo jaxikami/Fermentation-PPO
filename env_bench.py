@@ -84,6 +84,10 @@ class FermentationEnvBench:
         self.n_inner_steps_stable = 40
         self.smoothing_coef = 0.005
 
+        # Episode-end numerical stability guardrail via mass conservation residual.
+        self.mass_balance_abs_tol = 5.0
+        self.mass_balance_rel_tol = 1e-6
+
         self.max_steps = 600
 
         self.reset()
@@ -119,7 +123,14 @@ class FermentationEnvBench:
         # Dense reward: track per-reactor ethanol mass for Δ computation
         self.prev_eth_total = np.zeros(self.n_reactors)
 
+        self.episode_mass_discharged = 0.0
+        self.episode_initial_total_mass = self._compute_total_tracked_mass()
+
         return self.get_state_norm()
+
+    def _compute_total_tracked_mass(self):
+        """Tracked in-system mass in kg (reactors + storage + remaining feedstocks)."""
+        return float(np.sum(self.M) + self.S_mass + self.total_lf + self.total_c5)
 
     def get_state_norm(self):
         """
@@ -191,6 +202,8 @@ class FermentationEnvBench:
             'S_mass': self.S_mass,
             'time_step_count': self.time_step_count,
             'prev_flow_action': self.prev_flow_action.copy(),
+            'episode_mass_discharged': self.episode_mass_discharged,
+            'episode_initial_total_mass': self.episode_initial_total_mass,
         }
 
     def _set_full_internal_state(self, state_dict):
@@ -204,6 +217,8 @@ class FermentationEnvBench:
         self.S_mass = state_dict['S_mass']
         self.time_step_count = state_dict['time_step_count']
         self.prev_flow_action = state_dict['prev_flow_action'].copy()
+        self.episode_mass_discharged = state_dict['episode_mass_discharged']
+        self.episode_initial_total_mass = state_dict['episode_initial_total_mass']
 
     def _step_internal(self, action, is_first=True):
         """
@@ -296,9 +311,13 @@ class FermentationEnvBench:
         self.M = m_new
 
         # ==================== Phase 4: Tank Storage Update ====================
+        prev_s_mass = self.S_mass
         self.S_mass += (total_reactor_outflow * self.time_step_duration -
-                        self.S_out_rate * self.time_step_duration)
+                self.S_out_rate * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
+        # Track outlet discharge actually removed from the in-system inventory.
+        self.episode_mass_discharged += max(0.0, prev_s_mass +
+                            total_reactor_outflow * self.time_step_duration - self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
         reward_coef = 0.5 / 30.0
@@ -536,4 +555,29 @@ class FermentationEnvBench:
             "violation_count": violation_count_accum,
             "actual_a_reshaped": actual_a_reshaped_first,
         }
+
+        # End-of-episode mass balance check to catch long-horizon numerical drift.
+        if done:
+            current_total_mass = self._compute_total_tracked_mass()
+            expected_total_mass = self.episode_initial_total_mass - self.episode_mass_discharged
+            mass_balance_error = current_total_mass - expected_total_mass
+            mass_balance_tol = max(
+                self.mass_balance_abs_tol,
+                self.mass_balance_rel_tol * max(self.episode_initial_total_mass, 1.0)
+            )
+            mass_balance_ok = abs(mass_balance_error) <= mass_balance_tol
+
+            info_out["mass_balance_error"] = float(mass_balance_error)
+            info_out["mass_balance_tol"] = float(mass_balance_tol)
+            info_out["mass_balance_ok"] = bool(mass_balance_ok)
+
+            if not mass_balance_ok:
+                info_out["hard_violation"] = True
+                info_out["constraint_violated"] = True
+                info_out["violation_id"] = max(int(info_out["violation_id"]), 6)
+                violation_ids = set(info_out.get("violation_ids", []))
+                violation_ids.add(6)
+                info_out["violation_ids"] = list(violation_ids)
+                info_out["violation_count"] = int(info_out.get("violation_count", 0)) + 1
+
         return state, total_reward, done, info_out

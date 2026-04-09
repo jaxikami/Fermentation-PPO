@@ -180,7 +180,23 @@ class FermentationEnvBench:
         """
         Reinitializes a singular reactor upon completing Cleanup Stage (4).
         Prepares the vessel for the next seamless batch integration.
+
+        Mass-balance accounting:
+          The cleanup physically empties the vessel (all M[i] kg exits the system)
+          and then re-charges it with 10,000 kg of fresh inoculum from outside.
+          Net effect on the system mass ledger = M[i] - 10,000 (signed).
+
+          - M[i] > 10,000 → net positive discharge (more left than re-added)
+          - M[i] < 10,000 → net negative discharge (inoculum adds mass into system)
+
+          Using a signed accumulation keeps `episode_mass_discharged` in sync with
+          the actual change in tracked in-system mass so the episode-end balance
+          check (violation ID 6) does not fire spuriously.
         """
+        # Signed net discharge: positive = mass left system, negative = mass added from outside.
+        net_discharge = float(self.M[i]) - 10000.0
+        self.episode_mass_discharged += net_discharge
+
         self.M[i] = 10000.0
         self.C[i, :] = 0.0
 

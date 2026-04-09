@@ -89,13 +89,22 @@ def calculate_rates_numba(C, params):
 
 @njit(fastmath=True, cache=True)
 def ode_system(C, M, F_in, F_out, Cin, params):
-    R = calculate_rates_numba(C, params)
-    dCdt = np.zeros_like(C)
-    dMdt = F_in - F_out
-    for i in range(C.shape[0]):
+    # Ensure physical bounds for intermediate RK4 step stability to prevent ZeroDivisionError
+    n_reactors = C.shape[0]
+    C_safe = np.empty_like(C)
+    M_safe = np.empty_like(M)
+    for i in range(n_reactors):
+        M_safe[i] = M[i] if M[i] > 1.0 else 1.0
         for j in range(15):
-            dCdt[i, j] = (F_in[i] * (Cin[i, j] - C[i, j])) / \
-                (M[i] + 1e-8) + R[i, j]
+            C_safe[i, j] = C[i, j] if C[i, j] > 1e-8 else 1e-8
+
+    R = calculate_rates_numba(C_safe, params)
+    dCdt = np.zeros_like(C_safe)
+    dMdt = F_in - F_out
+    for i in range(n_reactors):
+        for j in range(15):
+            dCdt[i, j] = (F_in[i] * (Cin[i, j] - C_safe[i, j])) / \
+                (M_safe[i] + 1e-8) + R[i, j]
     return dCdt, dMdt
 
 

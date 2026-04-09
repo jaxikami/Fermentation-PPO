@@ -20,7 +20,7 @@ import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
-RUN_BASELINE = False
+RUN_BASELINE = True   # If True, trains and evaluates the baseline PPO without safety layer or projection network.
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(

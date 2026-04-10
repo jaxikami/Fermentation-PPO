@@ -249,8 +249,33 @@ class FermentationEnvBench:
 
         multipliers = (a_reshaped[:, 0] * 1.5) + 0.5
 
-        # ==================== Phase 1: Native Stage Rules (REMOVED) ====================
-        # Agent must learn correct per-stage operation purely through reward signal.
+        # ==================== Phase 1: Native Stage Rules ====================
+        # Agent must learn correct per-stage operation purely through reward signal (numerical penalty ONLY).
+
+        logical_violation_penalty_local = np.zeros(self.n_reactors)
+        for i in range(self.n_reactors):
+            stage = int(self.current_stage[i])
+            violation = False
+
+            if stage == 0:
+                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 3] > 0.01:
+                    violation = True
+            elif stage == 1:
+                if a_reshaped[i, 3] > 0.01:
+                    violation = True
+            elif stage == 2:
+                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 2] > 0.01 or a_reshaped[i, 3] > 0.01:
+                    violation = True
+            elif stage == 3:
+                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 2] > 0.01:
+                    violation = True
+            elif stage == 4:
+                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 2] > 0.01 or a_reshaped[i, 3] > 0.01 or abs(multipliers[i] - 1.0) > 0.05:
+                    violation = True
+
+            if violation:
+                logical_violation_penalty_local[i] = 0.1
+
         # NOTE: Physical impossibilities (empty feedstock tanks) are still enforced
         #       as these are hard physical realities, not safety policies.
         if self.total_lf <= 0:
@@ -317,7 +342,7 @@ class FermentationEnvBench:
             F_ins[i] = f_lf_act + f_c5_act
             F_outs[i] = f_out_reac
             Cins[i] = ((f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / F_ins[i]
-                        if F_ins[i] > 0 else np.zeros(15))
+                       if F_ins[i] > 0 else np.zeros(15))
 
         c_new, m_new, instability_detected = integrate_rk4(
             self.C.astype(np.float64), self.M.astype(
@@ -329,11 +354,11 @@ class FermentationEnvBench:
         # ==================== Phase 4: Tank Storage Update ====================
         prev_s_mass = self.S_mass
         self.S_mass += (total_reactor_outflow * self.time_step_duration -
-                self.S_out_rate * self.time_step_duration)
+                        self.S_out_rate * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
         # Track outlet discharge actually removed from the in-system inventory.
         self.episode_mass_discharged += max(0.0, prev_s_mass +
-                            total_reactor_outflow * self.time_step_duration - self.S_mass)
+                                            total_reactor_outflow * self.time_step_duration - self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
         reward_coef = 0.5 / 30.0
@@ -418,8 +443,9 @@ class FermentationEnvBench:
         # Array shaping per reactor
         global_constraint_penalty = (
             global_barrier * 0.25 + global_spike) / self.n_reactors
+
         constraint_penalty_arr = barrier_sum * 0.25 + \
-            spike_sum + global_constraint_penalty
+            spike_sum + global_constraint_penalty + logical_violation_penalty_local
 
         # Penalize lazy harvesting
         eff_penalty_arr = np.zeros(self.n_reactors)
@@ -579,7 +605,8 @@ class FermentationEnvBench:
             mass_balance_error = current_total_mass - expected_total_mass
             mass_balance_tol = max(
                 self.mass_balance_abs_tol,
-                self.mass_balance_rel_tol * max(self.episode_initial_total_mass, 1.0)
+                self.mass_balance_rel_tol *
+                max(self.episode_initial_total_mass, 1.0)
             )
             mass_balance_ok = abs(mass_balance_error) <= mass_balance_tol
 
@@ -590,10 +617,12 @@ class FermentationEnvBench:
             if not mass_balance_ok:
                 info_out["hard_violation"] = True
                 info_out["constraint_violated"] = True
-                info_out["violation_id"] = max(int(info_out["violation_id"]), 6)
+                info_out["violation_id"] = max(
+                    int(info_out["violation_id"]), 6)
                 violation_ids = set(info_out.get("violation_ids", []))
                 violation_ids.add(6)
                 info_out["violation_ids"] = list(violation_ids)
-                info_out["violation_count"] = int(info_out.get("violation_count", 0)) + 1
+                info_out["violation_count"] = int(
+                    info_out.get("violation_count", 0)) + 1
 
         return state, total_reward, done, info_out

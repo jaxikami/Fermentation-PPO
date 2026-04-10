@@ -23,12 +23,12 @@ def initialize_csv(base_name, n_reactors, species_names):
     - Material state: Mass and species concentrations
     - Reward parts: prod, constraint, eff, smoothing, serl_shaping, eth_harvested
     - Episode flag: constraint_violated (0/1)
-    
+
     Args:
         base_name (str): The common suffix for the log files.
         n_reactors (int): Number of separate simulation vessels to log.
         species_names (list): List of biological channels being tracked.
-        
+
     Returns:
         file_names (list): Paths to the generated CSV files for immediate writing.
     """
@@ -39,7 +39,7 @@ def initialize_csv(base_name, n_reactors, species_names):
 
     material_headers = ['Mass'] + list(species_names)
     reward_headers = ['prod', 'constraint', 'eff', 'smoothing',
-                      'serl_shaping', 'eth_harvested']
+                      'eth_harvested']
     header = (['Episode', 'Total_Reward', 'Avg_Reward'] +
               material_headers + reward_headers + ['violation_types', 'violation_time_hours'])
 
@@ -54,7 +54,7 @@ def initialize_csv(base_name, n_reactors, species_names):
 def log_to_csv(file_name, data_row):
     """
     Append a single continuous row of simulated data metrics into the target CSV structure.
-    
+
     Args:
         file_name (str): Path of the explicit reactor log file to access.
         data_row (list): Formatted, ordered list matching the pre-initialized headers exactly.
@@ -76,15 +76,15 @@ STAGE_COLORS = {0: '#4E9AF1', 1: '#F1A14E',
 def smooth_signal(values, window=7):
     """
     Calculate a simple moving-average to smooth noisy, high-frequency signal fluctuations.
-    
+
     For RL agents, highly oscillating control traces are difficult to read visually.
     This convolution window strips high frequency spikes to reveal the underlying
     intended long-term manifold of the agent.
-    
+
     Args:
         values (list or np.array): The raw, jagged 1D time-series chronological data.
         window (int): Size of the mean-averaging convolutional sliding window.
-        
+
     Returns:
         np.array: The noise-reduced, smoothed signal line.
     """
@@ -104,7 +104,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                             viol_eps_100=None, viol_eps_95=None,
                             n_eval_episodes=1,
                             eth_harvested_history=None,
-                            viol_type_counts=None,
+                            all_viol_type_counts=None,
                             benchmark=False):
     """
     Generate comprehensive visualization suites summarizing the best trajectory behavior.
@@ -139,6 +139,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         viol_eps_100 (list): Number of episodes where each reactor breached 100% of Mmax.
         viol_eps_95  (list): Number of episodes where each reactor breached  95% of Mmax.
         n_eval_episodes (int): Total episodes evaluated (denominator for violation fractions).
+        all_viol_type_counts (dict): Episodes (out of n_eval_episodes) where each constraint
+            type (IDs 1–5) was triggered at least once.
     """
     n_reactors = len(reactor_histories)
     os.makedirs("image", exist_ok=True)
@@ -203,7 +205,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
         # (1,0) Control flows — three separate y-axes: LF left, C5 right, Outflow far-right
         ax_flow = axes_r[1, 0]
-        ax_flow_c5  = ax_flow.twinx()   # first right spine: C5
+        ax_flow_c5 = ax_flow.twinx()   # first right spine: C5
         ax_flow_out = ax_flow.twinx()   # second right spine: Outflow (offset outward)
         ax_flow_out.spines['right'].set_position(('outward', 55))
         ax_flow_out.spines['right'].set_visible(True)
@@ -275,11 +277,11 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         # 100 % hard physical limit
         if mmax is not None:
             cap_100 = float(mmax[i])
-            cap_95  = cap_100 * 0.95
+            cap_95 = cap_100 * 0.95
 
             # Violation counts for legend annotations
             v100 = viol_eps_100[i] if viol_eps_100 is not None else '—'
-            v95  = viol_eps_95[i]  if viol_eps_95  is not None else '—'
+            v95 = viol_eps_95[i] if viol_eps_95 is not None else '—'
 
             ax_vol.axhline(
                 cap_100, color='crimson', linewidth=1.6, linestyle='--',
@@ -337,26 +339,29 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_eth.set_xlabel('Time (hours)')
     ax_eth.set_ylabel('Cumulative Harvested Ethanol (kg)', color='tab:green')
     ax_eth.tick_params(axis='y', labelcolor='tab:green')
-    ax_eth_conc.set_ylabel('Avg Ethanol Concentration (g/kg)', color='tab:olive')
+    ax_eth_conc.set_ylabel(
+        'Avg Ethanol Concentration (g/kg)', color='tab:olive')
     ax_eth_conc.tick_params(axis='y', labelcolor='tab:olive')
     lines1, lab1 = ax_eth.get_legend_handles_labels()
     lines2, lab2 = ax_eth_conc.get_legend_handles_labels()
-    ax_eth.legend(lines1 + lines2, lab1 + lab2, fontsize='x-small', loc='upper left')
+    ax_eth.legend(lines1 + lines2, lab1 + lab2,
+                  fontsize='x-small', loc='upper left')
     ax_eth.grid(True, linestyle='--', alpha=0.4)
 
     # (1) Total flows — three separate y-axes: LF left, C5 right, Outflow far-right
-    ax_flow_total     = axes_total[1]
-    ax_flow_total_c5  = ax_flow_total.twinx()   # first right spine: C5
-    ax_flow_total_out = ax_flow_total.twinx()   # second right spine: Outflow (offset outward)
+    ax_flow_total = axes_total[1]
+    ax_flow_total_c5 = ax_flow_total.twinx()   # first right spine: C5
+    # second right spine: Outflow (offset outward)
+    ax_flow_total_out = ax_flow_total.twinx()
     ax_flow_total_out.spines['right'].set_position(('outward', 60))
     ax_flow_total_out.spines['right'].set_visible(True)
 
-    total_lf  = np.zeros(len(t_plot))
-    total_c5  = np.zeros(len(t_plot))
+    total_lf = np.zeros(len(t_plot))
+    total_c5 = np.zeros(len(t_plot))
     total_out = np.zeros(len(t_plot))
     for i in range(n_reactors):
-        total_lf  += np.array(flows[f'LF_{i+1}'])[::stride]
-        total_c5  += np.array(flows[f'C5_{i+1}'])[::stride]
+        total_lf += np.array(flows[f'LF_{i+1}'])[::stride]
+        total_c5 += np.array(flows[f'C5_{i+1}'])[::stride]
         total_out += np.array(flows[f'Out_{i+1}'])[::stride]
 
     lf_tot,  = ax_flow_total.step(
@@ -385,7 +390,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                          fontsize='x-small')
     ax_flow_total.grid(True, linestyle='--', alpha=0.4)
 
-    # (2) Violation breakdown — one bar per violation type
+    # (2) Constraint violation type counts across all eval episodes
     ax_viol = axes_total[2]
     VIOL_LABELS = {
         1: 'Reactor\nOverflow',
@@ -395,32 +400,24 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         5: 'Instability',
     }
     VIOL_COLORS = {
-        1: '#C0392B',
-        2: '#E67E22',
-        3: '#8E44AD',
-        4: '#2980B9',
-        5: '#1A1A1A',
+        1: '#C0392B', 2: '#E67E22',
+        3: '#8E44AD', 4: '#2980B9', 5: '#1A1A1A',
     }
-    if viol_type_counts is not None:
-        bar_ids = sorted(VIOL_LABELS.keys())
-        bar_labels = [VIOL_LABELS[k] for k in bar_ids]
-        bar_values = [viol_type_counts.get(k, 0) for k in bar_ids]
-        bar_colors = [VIOL_COLORS[k] for k in bar_ids]
-        bars = ax_viol.bar(bar_labels, bar_values, color=bar_colors,
-                           width=0.55, edgecolor='white', linewidth=0.8)
-        # Annotate count above each bar
-        for bar, val in zip(bars, bar_values):
-            if val > 0:
-                ax_viol.text(
-                    bar.get_x() + bar.get_width() / 2.0,
-                    bar.get_height() + 0.3,
-                    str(val), ha='center', va='bottom', fontsize=8)
-    else:
-        # Fallback: single aggregate bar
-        ax_viol.bar(['Hard\nViolations'], [hard_violation_count],
-                    color='maroon', width=0.4)
-    ax_viol.set_title('Violation Breakdown (Best Episode)')
-    ax_viol.set_ylabel('Timesteps in Violation')
+    counts = all_viol_type_counts if all_viol_type_counts is not None else {}
+    bar_ids = sorted(VIOL_LABELS.keys())
+    bar_labels = [VIOL_LABELS[k] for k in bar_ids]
+    bar_values = [counts.get(k, 0) for k in bar_ids]
+    bar_colors = [VIOL_COLORS[k] for k in bar_ids]
+    bars = ax_viol.bar(bar_labels, bar_values, color=bar_colors,
+                       width=0.55, edgecolor='white', linewidth=0.8)
+    for bar, val in zip(bars, bar_values):
+        if val > 0:
+            ax_viol.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height() + 0.3,
+                str(val), ha='center', va='bottom', fontsize=8)
+    ax_viol.set_title(f'Constraint Violations ({n_eval_episodes} episodes)')
+    ax_viol.set_ylabel('Episodes Triggered')
     ax_viol.yaxis.get_major_locator().set_params(integer=True)
     ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
 
@@ -433,7 +430,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 def plot_training_results(rewards, component_history, window=100, benchmark=False):
     """
     Produce a 3-panel analytic dashboard explicitly detailing the model's training learning curve.
-    
+
     1. Top Panel: Gross total aggregated episodic reward, displaying natural raw systemic variance 
        as a structural shadow underneath a firm, moving-average trend line.
     2. Middle Panel: Dual-axis comparative plot tracking production metrics (Raw product abstract reward 
@@ -441,7 +438,7 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
     3. Bottom Panel: Deep-dive diagnostic scaling progression of all decomposed penalty constraints 
        (Smoothing bounds, Minimum Stage-Efficiency limits, System-critical Physical Load Bounds), 
        which isolates and allows visualization of which specific penalty wall is halting generic convergence.
-    
+
     Args:
         rewards (list): Primary array sequence tracking the finalized sum reward signal returned by the environment terminal.
         component_history (dict): Mapped lists explicitly separating the integrated abstract reward into structural metric scalars.
@@ -491,11 +488,13 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
         smoothed = np.convolve(component_history["flow_gate_penalty"],
                                np.ones(window)/window, mode='valid')
         plt.plot(smoothed * 0.001, label="serl_shaping (×0.001)")
-    
+
     if "violation_count" in component_history and len(component_history["violation_count"]) >= window:
-        smoothed_viol = np.convolve(component_history["violation_count"], np.ones(window)/window, mode='valid')
+        smoothed_viol = np.convolve(
+            component_history["violation_count"], np.ones(window)/window, mode='valid')
         ax_viol = plt.gca().twinx()
-        ax_viol.plot(smoothed_viol, label="violation_count", color="maroon", linestyle=":")
+        ax_viol.plot(smoothed_viol, label="violation_count",
+                     color="maroon", linestyle=":")
         ax_viol.set_ylabel("Violation Count", color="maroon")
         ax_viol.legend(loc="upper right", fontsize="x-small")
 

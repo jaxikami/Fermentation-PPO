@@ -193,6 +193,37 @@ class FermentationEnv:
         state = np.hstack([reactor_states, global_state_tiled])
         return state
 
+    @staticmethod
+    def get_action_mask(state_tensor):
+        """
+        Calculates the SE-RL discrete logistic constraint mask directly from the normalized state tensor.
+        A return value of 1.0 means the flow action is structurally allowed for that reactor and stage.
+        A return value of 0.0 means the action is 'greyed out' and forced to a safe baseline.
+        """
+        import torch
+        # state_tensor shape is [..., 28]
+        # stage_onehot is at indices 16:21.
+        stage_0 = state_tensor[..., 16]
+        stage_1 = state_tensor[..., 17]
+        stage_2 = state_tensor[..., 18]
+        stage_3 = state_tensor[..., 19]
+        stage_4 = state_tensor[..., 20]
+
+        # Time multiplier (index 0) is allowed except in Stage 4 (Cleanup) where it is fixed to 1.0
+        mask_time = 1.0 - stage_4
+
+        # LF (index 1) is allowed in Stage 1
+        mask_lf = stage_1
+
+        # C5 (index 2) is allowed in Stage 0 and 1
+        mask_c5 = stage_0 + stage_1
+
+        # Outflow drain (index 3) is allowed in Stage 3
+        mask_out = stage_3
+
+        mask = torch.stack([mask_time, mask_lf, mask_c5, mask_out], dim=-1)
+        return mask
+
     def _reset_single_reactor(self, i):
         """
         Reinitializes a singular reactor upon completing Cleanup Stage (4).
@@ -269,40 +300,16 @@ class FermentationEnv:
         multipliers = (a_reshaped[:, 0] * 1.5) + 0.5
         original_a_reshaped = a_reshaped.copy()
 
-        # ==================== Phase 1: Native Stage Rules (SE-RL) ====================
-        for i in range(self.n_reactors):
-            stage = self.current_stage[i]
+        # ==================== Phase 1: Native Stage Rules (SE-RL Failsafe DEMOUNTED) ====================
+        # Enforced solely by PyTorch probability masking boundary constraints to permit true leaky-actuator simulations.
 
-            if stage == 0:    # Feed C5
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 3] = 0.0
-            elif stage == 1:  # Feed LF and C5
-                a_reshaped[i, 3] = 0.0
-            elif stage == 2:  # Reaction Sequence
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 2] = 0.0
-                a_reshaped[i, 3] = 0.0
-            elif stage == 3:  # Yield Harvest
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 2] = 0.0
-            elif stage == 4:  # Mechanical Cleanup
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 2] = 0.0
-                a_reshaped[i, 3] = 0.0
-                multipliers[i] = 1.0
-
-        # Master Stock Constraint check
+        # Master stock constraints remain local to the physical environment payload:
         if self.total_lf <= 0:
             a_reshaped[:, 1] = 0.0
         if self.total_c5 <= 0:
             a_reshaped[:, 2] = 0.0
 
-        # Assess awareness gap between intent and logical reality
-        original_mults = (original_a_reshaped[:, 0] * 1.5) + 0.5
-        mults_penalty = np.mean((original_mults - multipliers)**2)
-        flow_penalty = np.mean(
-            (original_a_reshaped[:, 1:] - a_reshaped[:, 1:])**2)
-        flow_gate_penalty = mults_penalty + flow_penalty
+        # Removed SE-RL explicit penalty mapping as constraints are strictly upheld by the agent mask
 
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
         dt_hours = self.time_step_duration / 3600.0
@@ -472,9 +479,7 @@ class FermentationEnv:
         else:
             smoothing_penalty_arr = np.zeros(self.n_reactors)
 
-        flow_gate_penalty_local = np.mean(
-            (original_a_reshaped[:, 1:] - a_reshaped[:, 1:])**2, axis=1) + (original_mults - multipliers)**2
-        serl_shaping_arr = 0.001 * flow_gate_penalty_local
+
 
         # ==================== Dense Reward Shaping ====================
         # 1. Ethanol Accumulation Bonus: reward Δ(C_Eth · M) per reactor, positives only.
@@ -494,7 +499,7 @@ class FermentationEnv:
                 stage_progress_bonus_arr[i] = stage_coef * max(0.0, elapsed_frac)
 
         # Equal share of global product reward plus dense shaping signals
-        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr + serl_shaping_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
+        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
 
         self.time_step_count += 1
 
@@ -519,7 +524,6 @@ class FermentationEnv:
             "dense_stage": float(np.sum(stage_progress_bonus_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
-            "flow_gate_penalty": float(np.sum(flow_gate_penalty_local)),
             "storage_lagrange_penalty": float(storage_lagrange_penalty_global),
             "storage_overflow_violation": float(storage_overflow_violation),
             "storage_underflow_violation": float(storage_underflow_violation),
@@ -547,7 +551,6 @@ class FermentationEnv:
         max_storage_underflow = 0.0
 
         lagrange_penalty_accum = 0.0
-        flow_gate_penalty_accum = 0.0
         dense_eth_accum = 0.0
         dense_stage_accum = 0.0
 
@@ -584,7 +587,6 @@ class FermentationEnv:
 
             # Accumulate penalties — will be normalised below
             lagrange_penalty_accum += info.get("storage_lagrange_penalty", 0.0)
-            flow_gate_penalty_accum += info.get("flow_gate_penalty", 0.0)
             dense_eth_accum += info.get("dense_eth", 0.0)
             dense_stage_accum += info.get("dense_stage", 0.0)
 
@@ -634,7 +636,6 @@ class FermentationEnv:
             "actual_a_reshaped": actual_a_reshaped_first,
             # Divide by steps_completed so per-decision magnitude stays consistent
             # with the original 1-hour control regime regardless of interval length.
-            "flow_gate_penalty": float(flow_gate_penalty_accum / norm),
             "storage_lagrange_penalty": float(lagrange_penalty_accum / norm),
         }
 

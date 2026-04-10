@@ -3,6 +3,13 @@ import torch.nn as nn
 from torch.distributions import Normal
 import numpy as np
 import os
+from collections import deque
+from env import FermentationEnv
+
+# Apply backend fixes for AMD ROCm/HIP on Windows to prevent C++ compiler failure
+torch.backends.cudnn.enabled = False
+if hasattr(torch.backends, 'miopen'):
+    torch.backends.miopen.enabled = False
 
 # Detect hardware acceleration
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -91,7 +98,6 @@ class PPOMemory:
         self.logprobs = []
         self.rewards = []
         self.is_terminals = []
-        self.flow_gate_penalties = []  # NEW: Tracks the SE-RL penalty from the environment
 
     def clear(self):
         del self.states[:]
@@ -99,7 +105,6 @@ class PPOMemory:
         del self.logprobs[:]
         del self.rewards[:]
         del self.is_terminals[:]
-        del self.flow_gate_penalties[:]
 
 
 class ActorCritic(nn.Module):
@@ -140,16 +145,30 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         mean = self.actor_latent_mean(base_output)
 
+        # Get discrete logistic constraints mask from the environment defined logic
+        mask = FermentationEnv.get_action_mask(state)
+
+        # Default intent vector forcing actions to specific boundaries
+        # Time (idx 0) is forced to -0.34657359 to equal 1.0 multiplier.
+        # Flows (idx 1, 2, 3) are forced to -10.0 to equal 0.0 flow.
+        default_intent = torch.zeros_like(mean)
+        default_intent[..., 0] = -0.34657359
+        default_intent[..., 1:] = -10.0
+
+        masked_mean = mean * mask + default_intent * (1 - mask)
+
         # Standard deviation with clamping for stability
         std = torch.exp(torch.clamp(
             self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
-        dist = Normal(mean, std)
 
-        # Sample raw intent (z). 8 and 10 are now distinct.
+        # Extinguish exploratory variance on masked channels
+        masked_std = std * mask + 1e-8 * (1 - mask)
+
+        dist = Normal(masked_mean, masked_std)
         z = dist.sample()
 
-        # Log-probability for a standard Normal distribution
-        log_prob = dist.log_prob(z).sum(dim=-1)
+        # Log-probability for a standard Normal distribution, zeroed for ignored dimensions
+        log_prob = (dist.log_prob(z) * mask).sum(dim=-1)
 
         return z.detach(), log_prob.detach()
 
@@ -158,13 +177,22 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         mean = self.actor_latent_mean(base_output)
 
+        mask = FermentationEnv.get_action_mask(state)
+        default_intent = torch.zeros_like(mean)
+        default_intent[..., 0] = -0.34657359
+        default_intent[..., 1:] = -10.0
+
+        masked_mean = mean * mask + default_intent * (1 - mask)
+
         std = torch.exp(torch.clamp(
             self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
-        dist = Normal(mean, std)
+        masked_std = std * mask + 1e-8 * (1 - mask)
 
-        # Log-probability and entropy of the Gaussian
-        log_probs = dist.log_prob(z_sampled).sum(dim=-1)
-        dist_entropy = dist.entropy().sum(dim=-1)
+        dist = Normal(masked_mean, masked_std)
+
+        # Log-probability and entropy of the Gaussian, zeroed for ignored dimensions
+        log_probs = (dist.log_prob(z_sampled) * mask).sum(dim=-1)
+        dist_entropy = (dist.entropy() * mask).sum(dim=-1)
         state_values = self.critic(state)
 
         return log_probs, state_values, dist_entropy
@@ -237,8 +265,7 @@ class PPO_Agent:
                 final_action = final_action_batch.squeeze(0)
             else:
                 final_action = unsafe_action_squashed.clone()
-                # 1. Topological Masking
-                # Ensure the abstract time multiplier (Index 0 of every reactor) is identically masked
+                # Topological Masking
                 final_action[:, 0] = 0.0
 
         return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
@@ -279,8 +306,10 @@ class PPO_Agent:
         old_logprobs = torch.tensor(
             np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
 
-        rewards = memory.rewards            # List[np.ndarray], shape each: (n_reactors,)
-        is_terminals = memory.is_terminals  # List[float], 1.0 at episode end else 0.0
+        # List[np.ndarray], shape each: (n_reactors,)
+        rewards = memory.rewards
+        # List[float], 1.0 at episode end else 0.0
+        is_terminals = memory.is_terminals
         # ── STEP 2: Generalized Advantage Estimation (GAE) — vectorized over reactors ─
         # GAE computes a smooth, low-variance estimate of the advantage A(s,a) = Q(s,a) - V(s).
         # We run it ONCE here over the full rollout buffer, before any gradient updates,
@@ -302,7 +331,8 @@ class PPO_Agent:
             rewards_arr = np.array(rewards, dtype=np.float32)
 
             advantages = np.zeros_like(rewards_arr, dtype=np.float32)
-            gae = np.zeros(values.shape[1], dtype=np.float32)  # Running GAE accumulator
+            # Running GAE accumulator
+            gae = np.zeros(values.shape[1], dtype=np.float32)
 
             # Backward pass through time: GAE is computed in reverse so that
             # each step can reuse the already-computed gae of the NEXT step.
@@ -357,7 +387,8 @@ class PPO_Agent:
                 batch_idx = indices[start:end]
 
                 b_states = old_states[batch_idx]        # (B, state_dim)
-                b_latents = old_latents[batch_idx]      # (B, n_reactors, latent_dim)
+                # (B, n_reactors, latent_dim)
+                b_latents = old_latents[batch_idx]
                 b_logprobs = old_logprobs[batch_idx]    # (B,) — log π_old(z|s)
                 b_adv_minibatch = b_advs[batch_idx]     # (B, n_reactors)
                 b_ret_minibatch = b_returns[batch_idx]  # (B, n_reactors)

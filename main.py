@@ -20,14 +20,15 @@ import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
-RUN_BASELINE = True   # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-EVAL_ONLY = False
+# If True, trains and evaluates the baseline PPO without safety layer or projection network.
+RUN_BASELINE = False
+EVAL_ONLY = True
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
     'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
-EVAL_NOISE_MODE = 'state'  # Options: 'action', 'state', 'all', 'none'
+EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
 
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
@@ -77,6 +78,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     viol_eps_100 = [0] * env.n_reactors
     # episodes that breached  95% in reactor i
     viol_eps_95 = [0] * env.n_reactors
+    # episodes that triggered each constraint type (IDs 1–5) at least once
+    all_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -143,12 +146,17 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 action, _, _ = agent.select_action(observed_state)
 
             noisy_action = action.copy()
-            # Inject actuator noise onto feed and product lines
+            # Inject actuator noise onto feed and product lines (Multiplicative to physical flow)
             if noise_mode in ['action', 'all']:
                 for i in range(env.n_reactors):
                     for d in FEED_DIMS:
-                        noisy_action[i, d] += np.random.normal(0.0, NOISE_STD)
-                noisy_action = np.clip(noisy_action, -1.0, 1.0)
+                        # Move from raw [-1, 1] actuator scaling to [0, 1] physical ratio
+                        flow_ratio = (noisy_action[i, d] + 1.0) / 2.0
+                        # Multiply by noise (0 intent * noise = 0 leak)
+                        flow_ratio *= 1.0 + np.random.normal(0.0, NOISE_STD)
+                        # Re-encode into the [-1, 1] bounds structure
+                        noisy_action[i, d] = np.clip(
+                            (flow_ratio * 2.0) - 1.0, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
             step_eth = info.get("eth_harvested", 0.0)
@@ -170,6 +178,11 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 viol_eps_100[i] += 1
             if np.any(arr > mass_limit_95[i]):
                 viol_eps_95[i] += 1
+
+        # Accumulate per-type counts across all episodes
+        for vid, cnt in ep_viol_type_counts.items():
+            if cnt > 0:
+                all_viol_type_counts[vid] += 1
 
         if ep_reward > best_reward:
             best_reward = ep_reward
@@ -226,7 +239,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             viol_eps_95=viol_eps_95,
             n_eval_episodes=n_eval_episodes,
             eth_harvested_history=t.get('eth_harvested_history'),
-            viol_type_counts=t.get('viol_type_counts'),
+            all_viol_type_counts=all_viol_type_counts,
             benchmark=RUN_BASELINE,
         )
     finally:
@@ -241,7 +254,8 @@ def train():
     collection rollouts, and executes batch gradient descent optimization. 
     Performance is tracked and recorded to CSV, automatically saving the best actor models.
     """
-    print(f"--- Training AM-PPO (Device: {device}) ---")
+    algo_label = "Standard PPO" if RUN_BASELINE else "Safe PPO"
+    print(f"--- Training {algo_label} (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
 
@@ -301,7 +315,7 @@ def train():
 
     # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
-                  "flow_gate_penalty", "eth_harvested", "dense_eth", "dense_stage",
+                  "eth_harvested", "dense_eth", "dense_stage",
                   "is_feasible", "violation_count"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
@@ -365,8 +379,6 @@ def train():
 
             memory.rewards.append(reward)
             memory.is_terminals.append(done)
-            memory.flow_gate_penalties.append(
-                info.get("flow_gate_penalty", 0.0))
             ep_reward += np.sum(reward)
             global_step += 1
 
@@ -407,7 +419,6 @@ def train():
             'Cons': f'{ep_components["constraint"]:.4f}',
             'Eff': f'{ep_components["eff"]:.2f}',
             'Smth': f'{ep_components["smoothing"]:.2f}',
-            'SERLShp': f'{0.001 * ep_components["flow_gate_penalty"]:.2f}',
             'ActStd': f'{ep_action_std:.2f}',
             'CV_type': cv_type_str,
             'CV_cnt': int(ep_components.get("violation_count", 0)),
@@ -435,7 +446,6 @@ def train():
                     ep_components.get("constraint",       0.0),
                     ep_components.get("eff",              0.0),
                     ep_components.get("smoothing",        0.0),
-                    ep_components.get("flow_gate_penalty", 0.0) * 0.001,
                     ep_components.get("eth_harvested",    0.0),
                 ]
                 if ep_violation_ids:
@@ -460,9 +470,12 @@ def train():
                       f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
+
+
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     torch.save(agent.policy.state_dict(), MODEL_PATH)
-    plot_training_results(all_rewards, full_comp_history, benchmark=RUN_BASELINE)
+    plot_training_results(all_rewards, full_comp_history,
+                          benchmark=RUN_BASELINE)
     run_evaluation(env, agent, noise_mode=EVAL_NOISE_MODE)
 
 
@@ -473,7 +486,8 @@ def evaluate_only():
     from the target model file, completely bypasses the training routines, 
     and directly executes the rigorous `run_evaluation` noise-testing procedure.
     """
-    print(f"--- Evaluate-Only Mode (Device: {device}) ---")
+    algo_label = "Standard PPO" if RUN_BASELINE else "Safe PPO"
+    print(f"--- Evaluating {algo_label} (Device: {device}) ---")
 
     cfg = get_main_reactor_config()
     EnvClass = FermentationEnvBench if RUN_BASELINE else FermentationEnv

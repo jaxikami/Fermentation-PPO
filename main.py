@@ -8,6 +8,7 @@ from agent import PPO_Agent, PPOMemory, device
 from env import FermentationEnv
 from env_config import get_main_reactor_config
 from env_bench import FermentationEnvBench
+from train_forecaster import run_pretraining
 from collections import deque
 import tqdm
 import numpy as np
@@ -22,13 +23,19 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
 RUN_BASELINE = False
-EVAL_ONLY = True
+EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
     'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
 EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
+
+# Periodically retrain the Storage Forecaster to adapt to the evolving policy.
+# Set to 0 to disable incremental retraining entirely.
+FORECASTER_RETRAIN_START = 1000    # Initial stabilization period before beginning fine-tuning
+FORECASTER_RETRAIN_INTERVAL = 500  # episodes between incremental retrain sessions
+FORECASTER_INCREMENTAL_EPOCHS = 200  # gradient epochs per incremental session
 
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
@@ -87,6 +94,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
     for ep in tqdm.trange(n_eval_episodes, desc="Eval episodes"):
         state = env.reset()
+        agent.reset()  # Clear SF buffer so past episodes don't leak into the forecaster
         done = False
         ep_reward = 0.0
         ep_hard_violations = 0
@@ -198,52 +206,50 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 'viol_type_counts': dict(ep_viol_type_counts),
             }
 
-    try:
-        print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
-        print(
-            f"  Total control violation timesteps across all eval episodes: {total_eval_violations}")
-        for i in range(env.n_reactors):
-            print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
-                  f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
-        t = best_trajectory
+    print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
+    print(
+        f"  Total control violation timesteps across all eval episodes: {total_eval_violations}")
+    for i in range(env.n_reactors):
+        print(f"  Reactor {i+1} | Episodes breaching 100% cap: {viol_eps_100[i]}/{n_eval_episodes} "
+              f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
+    t = best_trajectory
 
-        # Build min/max band arrays aligned to the best-episode time axis.
-        # Pad shorter episodes to the length of the best episode so stacking works.
-        best_len = len(t['time_hours'])
-        mass_band_min = []
-        mass_band_max = []
-        for i in range(env.n_reactors):
-            stacked = []
-            for arr in all_mass_histories[i]:
-                if len(arr) >= best_len:
-                    stacked.append(arr[:best_len])
-                else:
-                    # Pad with the last known value so shorter episodes don't drag the band to 0.
-                    padded = np.pad(arr, (0, best_len - len(arr)), mode='edge')
-                    stacked.append(padded)
-            stacked = np.array(stacked)   # shape: (n_eval_episodes, best_len)
-            mass_band_min.append(stacked.min(axis=0))
-            mass_band_max.append(stacked.max(axis=0))
-        plot_evaluation_results(
-            t['time_hours'],
-            t['reactor_histories'],
-            t['flows'],
-            t['mass_histories'],
-            t['storage_history'],
-            t['stage_histories'],
-            t['hard_violation_count'],
-            mmax=env.Mmax,
-            mass_band_min=mass_band_min,
-            mass_band_max=mass_band_max,
-            viol_eps_100=viol_eps_100,
-            viol_eps_95=viol_eps_95,
-            n_eval_episodes=n_eval_episodes,
-            eth_harvested_history=t.get('eth_harvested_history'),
-            all_viol_type_counts=all_viol_type_counts,
-            benchmark=RUN_BASELINE,
-        )
-    finally:
-        env.lagrange_updates_enabled = lagrange_updates_prev
+    # Build min/max band arrays aligned to the best-episode time axis.
+    # Pad shorter episodes to the length of the best episode so stacking works.
+    best_len = len(t['time_hours'])
+    mass_band_min = []
+    mass_band_max = []
+    for i in range(env.n_reactors):
+        stacked = []
+        for arr in all_mass_histories[i]:
+            if len(arr) >= best_len:
+                stacked.append(arr[:best_len])
+            else:
+                # Pad with the last known value so shorter episodes don't drag the band to 0.
+                padded = np.pad(arr, (0, best_len - len(arr)), mode='edge')
+                stacked.append(padded)
+        stacked = np.array(stacked)   # shape: (n_eval_episodes, best_len)
+        mass_band_min.append(stacked.min(axis=0))
+        mass_band_max.append(stacked.max(axis=0))
+    plot_evaluation_results(
+        t['time_hours'],
+        t['reactor_histories'],
+        t['flows'],
+        t['mass_histories'],
+        t['storage_history'],
+        t['stage_histories'],
+        t['hard_violation_count'],
+        mmax=env.Mmax,
+        mass_band_min=mass_band_min,
+        mass_band_max=mass_band_max,
+        viol_eps_100=viol_eps_100,
+        viol_eps_95=viol_eps_95,
+        n_eval_episodes=n_eval_episodes,
+        eth_harvested_history=t.get('eth_harvested_history'),
+        all_viol_type_counts=all_viol_type_counts,
+        benchmark=RUN_BASELINE,
+    )
+    env.lagrange_updates_enabled = lagrange_updates_prev
 
 
 def train():
@@ -345,6 +351,7 @@ def train():
             (initial_entropy - min_entropy) * cos_frac
 
         state = env.reset()
+        agent.reset()  # Clear SF buffer at the start of each episode
         ep_reward = 0
         ep_components = {k: 0.0 for k in track_keys}
         ep_violation_id = 0
@@ -470,7 +477,30 @@ def train():
                       f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
-
+        # Periodic incremental forecaster retrain to adapt to the evolving policy.
+        # Runs silently (incremental=True) so it does not block the tqdm progress bar.
+        if (not RUN_BASELINE
+                and FORECASTER_RETRAIN_INTERVAL > 0
+                and episode >= FORECASTER_RETRAIN_START
+                and episode % FORECASTER_RETRAIN_INTERVAL == 0
+                and agent.storage_forecaster is not None):
+            print(
+                f"\n[Forecaster] Incremental retrain triggered at episode {episode}...")
+            run_pretraining(
+                incremental=True,
+                incremental_epochs=FORECASTER_INCREMENTAL_EPOCHS,
+                load=True,
+            )
+            # Reload the freshly fine-tuned weights into the live agent.
+            sf_path = os.path.join("policy", "storage_forecaster.pth")
+            if os.path.exists(sf_path):
+                from storage_forecaster import StorageForecaster
+                new_sf = StorageForecaster().to(device)
+                new_sf.load_state_dict(
+                    torch.load(sf_path, map_location=device, weights_only=True))
+                new_sf.eval()
+                agent.storage_forecaster = new_sf
+                print("[Forecaster] Weights refreshed in live agent.")
 
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     torch.save(agent.policy.state_dict(), MODEL_PATH)

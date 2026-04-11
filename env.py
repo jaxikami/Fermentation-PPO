@@ -10,10 +10,11 @@ from env_config import (
 # ENVIRONMENT CLASS DEFINITION
 # =============================================================================
 
+
 class FermentationEnv:
     """
     The full Reinforcement Learning environment wrapping the biochemical physics.
-    Manages state framing, observation generation, reward shaping, and Lagrange boundaries.
+    Manages state framing, observation generation, and reward shaping.
     """
     @staticmethod
     def _array_expand(arr, default_value, size):
@@ -39,7 +40,8 @@ class FermentationEnv:
         # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit + 3 Structural Limits] = 25 per reactor.
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
         self.stateDim = 28
-        self.params = np.array([_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
+        self.params = np.array(
+            [_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
         # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Drain]
@@ -75,21 +77,22 @@ class FermentationEnv:
         self.base_credits = BASE_CREDITS.copy()
         self.time_step_duration = TIME_STEP_DURATION
 
-        # Fixed RK4 sub-steps used for every control tick regardless of stage.
+        # RK4 sub-steps per 1-hour control tick.
+        # 60 sub-steps
+        # while remaining numerically stable for this fermentation system.
         self.n_inner_steps = 60
         self.smoothing_coef = 0.005
 
         # ---------------- Lagrangian Multiplier Logic ----------------
-        # Ensures that constraint violations persist through the dual space variables
+        self.lagrange_lr = 100.0
+        self.lagrange_decay = 0.005 / 600.0
+        self.lagrange_target_slack = 0.0
+        self.lagrange_max = 200.0
+
+        self.storage_overflow_lambda = 0.0
         self.storage_underflow_lambda = 0.0
-
-        # Gradient ascent step rates
-        self.storage_underflow_lambda_lr = 100.0
-
-        # Descent decay mapping
-        self.storage_lambda_decay = 0.005 / 600.0
-        self.storage_lambda_target_slack = 0.0
-        self.storage_lambda_max = 200.0
+        self.reactor_overflow_lambda = np.zeros(self.n_reactors)
+        self.reactor_underflow_lambda = np.zeros(self.n_reactors)
 
         self.lagrange_updates_enabled = True
         self.reset_lambdas_per_episode = False
@@ -105,7 +108,6 @@ class FermentationEnv:
     def reset(self):
         """
         Hard-resets the biological state and flow tracking for a new episode.
-        Does NOT necessarily wipe persistent Lagrangian awareness.
         """
         self.time_step_count = 0
 
@@ -116,7 +118,10 @@ class FermentationEnv:
 
         # 2. Per-episode Lagrange multiplier reset
         if self.reset_lambdas_per_episode:
+            self.storage_overflow_lambda = 0.0
             self.storage_underflow_lambda = 0.0
+            self.reactor_overflow_lambda = np.zeros(self.n_reactors)
+            self.reactor_underflow_lambda = np.zeros(self.n_reactors)
 
         # 3. Reactor State Initialization
         self.M = np.full(self.n_reactors, 10000.0)
@@ -160,7 +165,8 @@ class FermentationEnv:
         # 3. One-Hot Encode Reactor Stages (5 stages: 0–4)
         # Each reactor gets a binary indicator vector of length n_stage.
         # e.g. stage 0 → [1,0,0,0,0], stage 2 → [0,0,1,0,0]
-        stage_onehot = np.eye(self.n_stage, dtype=np.float32)[self.current_stage]
+        stage_onehot = np.eye(self.n_stage, dtype=np.float32)[
+            self.current_stage]
 
         # 4. Normalize Stage Credits
         # Calculates the percentage of credit remaining relative to the base credit for the CURRENT stage.
@@ -168,7 +174,7 @@ class FermentationEnv:
             -1, 1)
         norm_credit_rem = (
             self.stage_credits.reshape(-1, 1) / current_base_credits)
-            
+
         # 4.5 Normalize Structural Limits (Heterogeneous capabilities exposed to the network)
         norm_Mmax = (self.Mmax.reshape(-1, 1) / 220000.0)
         norm_Fmax_LF = (self.max_flow_LF.reshape(-1, 1) / (2487/3600 * 4.0))
@@ -182,7 +188,8 @@ class FermentationEnv:
         norm_C5_stock = np.array([self.total_c5 / self.initial_c5])
 
         # Form the shared global observation state
-        global_state = np.concatenate([norm_S, norm_LF_stock, norm_C5_stock]).astype(np.float32)
+        global_state = np.concatenate(
+            [norm_S, norm_LF_stock, norm_C5_stock]).astype(np.float32)
         global_state_tiled = np.tile(global_state, (self.n_reactors, 1))
 
         # --- Grouping Per Reactor ---
@@ -251,7 +258,8 @@ class FermentationEnv:
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[i, self.idx['Cell']] = init_cell_conc
         self.stage_credits[i] = self.base_credits[0]
-        self.prev_eth_total[i] = 0.0  # reset dense-reward baseline for new batch
+        # reset dense-reward baseline for new batch
+        self.prev_eth_total[i] = 0.0
 
     # --- INTERNAL STATE MANAGEMENT ---
 
@@ -267,9 +275,12 @@ class FermentationEnv:
             'S_mass': self.S_mass,
             'time_step_count': self.time_step_count,
             'prev_flow_action': self.prev_flow_action.copy(),
-            'storage_underflow_lambda': self.storage_underflow_lambda,
             'episode_mass_discharged': self.episode_mass_discharged,
             'episode_initial_total_mass': self.episode_initial_total_mass,
+            'storage_overflow_lambda': self.storage_overflow_lambda,
+            'storage_underflow_lambda': self.storage_underflow_lambda,
+            'reactor_overflow_lambda': self.reactor_overflow_lambda.copy(),
+            'reactor_underflow_lambda': self.reactor_underflow_lambda.copy(),
         }
 
     def _set_full_internal_state(self, state_dict):
@@ -283,9 +294,14 @@ class FermentationEnv:
         self.S_mass = state_dict['S_mass']
         self.time_step_count = state_dict['time_step_count']
         self.prev_flow_action = state_dict['prev_flow_action'].copy()
-        self.storage_underflow_lambda = state_dict['storage_underflow_lambda']
         self.episode_mass_discharged = state_dict['episode_mass_discharged']
         self.episode_initial_total_mass = state_dict['episode_initial_total_mass']
+        self.storage_overflow_lambda = state_dict['storage_overflow_lambda']
+        self.storage_underflow_lambda = state_dict['storage_underflow_lambda']
+        self.reactor_overflow_lambda = state_dict['reactor_overflow_lambda'].copy(
+        )
+        self.reactor_underflow_lambda = state_dict['reactor_underflow_lambda'].copy(
+        )
 
     def _step_internal(self, action, is_first=True):
         """
@@ -344,8 +360,13 @@ class FermentationEnv:
             f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
             f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
 
+            # Outflow floor at 50 kg (not 10 kg) to give RK4 a biological-mass-loss buffer.
+            # CO2 evaporation during the 60 integration sub-steps can remove 5–40 kg/hr at
+            # peak fermentation, which could push M below the 10 kg hard floor if we drain
+            # to exactly 10 kg first.  The agent's action mask already prevents outflow in
+            # stages 0–2, so this cap only meaningfully activates in stage 3.
             max_possible_f = max(
-                0.0, (self.M[i] - 10.0) / self.time_step_duration)
+                0.0, (self.M[i] - 50.0) / self.time_step_duration)
             f_out_reac = min(a_reshaped[i, 3] *
                              self.max_flow_out_reac, max_possible_f)
 
@@ -363,10 +384,12 @@ class FermentationEnv:
 
             F_ins[i] = f_lf_act + f_c5_act
             F_outs[i] = f_out_reac
-            Cins[i] = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / F_ins[i] if F_ins[i] > 0 else np.zeros(15)
+            Cins[i] = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / \
+                F_ins[i] if F_ins[i] > 0 else np.zeros(15)
 
         c_new, m_new, instability_detected = integrate_rk4(
-            self.C.astype(np.float64), self.M.astype(np.float64), F_ins, F_outs, Cins, self.params, simulation_dt, current_n_steps
+            self.C.astype(np.float64), self.M.astype(
+                np.float64), F_ins, F_outs, Cins, self.params, simulation_dt, current_n_steps
         )
         self.C = c_new
         self.M = m_new
@@ -374,97 +397,154 @@ class FermentationEnv:
         # ==================== Phase 4: Tank Storage Update ====================
         prev_s_mass = self.S_mass
         self.S_mass += (total_reactor_outflow * self.time_step_duration -
-                self.S_out_rate * self.time_step_duration)
+                        self.S_out_rate * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
         # Track outlet discharge actually removed from the in-system inventory.
         self.episode_mass_discharged += max(0.0, prev_s_mass +
-                            total_reactor_outflow * self.time_step_duration - self.S_mass)
+                                            total_reactor_outflow * self.time_step_duration - self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
         reward_coef = 0.5
         prod_reward = reward_coef * (total_harvested_eth/1e7)
 
-        barrier_coef = 0.005
-        spike_coef = 0.1
-        total_target_eth = 0.0
-        barrier_sum = np.zeros(self.n_reactors)
-        spike_sum = np.zeros(self.n_reactors)
-        constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
+        # Base spike coefficient: a guaranteed, lambda-independent penalty that fires
+        # the moment any hard constraint is violated. Without this, a fresh Lagrangian
+        # multiplier starting at 0 produces zero penalty on the first violation, giving
+        # the PPO gradient no signal at all until the lambda has accumulated.
+        BASE_SPIKE = 0.1
 
         # Default state: no violation this step
         constraint_violated = False
         violation_id = 0
         violated_constraints = set()
+        constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
 
-        # Physical capacity barriers (local scaling)
+        # Lagrangian State Update Blocks
+        lagrange_penalty_local = np.zeros(self.n_reactors)
+        storage_lagrange_penalty_global = 0.0
+
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
-            if 0.95 < m_ratio < 1.0:
-                barrier_sum[i] += barrier_coef * (-np.log(1.0 - m_ratio + 1e-6))
-            elif m_ratio >= 1.0:
-                spike_sum[i] += spike_coef * (1.0 + m_ratio - 1.0)
+
+            # Reactor Overflow
+            r_overflow = max(0.0, m_ratio - 1.0)
+            if r_overflow > 0:
                 constraint_violated = True
                 constraint_violated_local[i] = True
                 violation_id = 1
                 violated_constraints.add(1)
 
-            kg_above_floor = self.M[i] - 10.0
-            if 0.0 < kg_above_floor < 500.0:
-                barrier_sum[i] += barrier_coef * (-np.log(kg_above_floor / 500.0 + 1e-6))
-            elif self.M[i] < 9.99:
-                spike_sum[i] += spike_coef * (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
+            lagrange_r_overflow = max(
+                0.0, r_overflow - self.lagrange_target_slack)
+            lagrange_penalty_local[i] += self.reactor_overflow_lambda[i] * \
+                lagrange_r_overflow
+            if r_overflow > 0:
+                # Base spike ensures a nonzero penalty from the very first violation,
+                # before the lambda has had time to accumulate any magnitude.
+                lagrange_penalty_local[i] += BASE_SPIKE * (1.0 + r_overflow)
+
+            if self.lagrange_updates_enabled:
+                if lagrange_r_overflow > 0.0:
+                    new_u = self.reactor_overflow_lambda[i] + \
+                        self.lagrange_lr * lagrange_r_overflow
+                else:
+                    new_u = self.reactor_overflow_lambda[i] * \
+                        (1.0 - self.lagrange_decay)
+                self.reactor_overflow_lambda[i] = min(
+                    self.lagrange_max, max(0.0, new_u))
+
+            # Reactor Underflow
+            r_underflow = max(0.0, (10.0 - self.M[i]) / self.Mmax[i])
+            if r_underflow > 0:
                 constraint_violated = True
                 constraint_violated_local[i] = True
                 violation_id = 2
                 violated_constraints.add(2)
 
-        # Central Hub Boundaries (Global penalty, spread evenly)
-        storage_warning_band = 0.05 * self.S_max
-        storage_underflow_violation = max(0.0, (self.S_min - self.S_mass) / self.S_max)
-        storage_overflow_violation = max(0.0, (self.S_mass - self.S_max) / self.S_max)
+            lagrange_r_underflow = max(
+                0.0, r_underflow - self.lagrange_target_slack)
+            lagrange_penalty_local[i] += self.reactor_underflow_lambda[i] * \
+                lagrange_r_underflow
+            if r_underflow > 0:
+                lagrange_penalty_local[i] += BASE_SPIKE * (1.0 + r_underflow)
 
-        global_barrier = 0.0
-        global_spike = 0.0
+            if self.lagrange_updates_enabled:
+                if lagrange_r_underflow > 0.0:
+                    new_u = self.reactor_underflow_lambda[i] + \
+                        self.lagrange_lr * lagrange_r_underflow
+                else:
+                    new_u = self.reactor_underflow_lambda[i] * \
+                        (1.0 - self.lagrange_decay)
+                self.reactor_underflow_lambda[i] = min(
+                    self.lagrange_max, max(0.0, new_u))
 
-        s_ratio = self.S_mass / self.S_max
-        if 0.95 < s_ratio < 1.0:
-            global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
-        elif self.S_mass >= self.S_max:
-            global_spike += spike_coef * (1.0 + (self.S_mass - self.S_max) / self.S_max)
+        # Central Hub Boundaries
+        storage_overflow_violation = max(
+            0.0, (self.S_mass - self.S_max) / self.S_max)
+        if storage_overflow_violation > 0:
             constraint_violated = True
             violation_id = 3
             violated_constraints.add(3)
 
-        kg_above_smin = self.S_mass - self.S_min
-        if 0.0 < kg_above_smin < storage_warning_band:
-            global_barrier += barrier_coef * (-np.log(kg_above_smin / storage_warning_band + 1e-6))
-        elif self.S_mass < self.S_min:
-            global_spike += spike_coef * (1.0 + (self.S_min - self.S_mass) / self.S_max)
+        lagrange_s_overflow = max(
+            0.0, storage_overflow_violation - self.lagrange_target_slack)
+        storage_lagrange_penalty_global += self.storage_overflow_lambda * lagrange_s_overflow
+        if storage_overflow_violation > 0:
+            storage_lagrange_penalty_global += BASE_SPIKE * \
+                (1.0 + storage_overflow_violation)
+
+        if self.lagrange_updates_enabled:
+            if lagrange_s_overflow > 0.0:
+                new_u = self.storage_overflow_lambda + self.lagrange_lr * lagrange_s_overflow
+            else:
+                new_u = self.storage_overflow_lambda * (
+                    1.0 - self.lagrange_decay)
+            self.storage_overflow_lambda = min(
+                self.lagrange_max, max(0.0, new_u))
+
+        storage_underflow_violation = max(
+            0.0, (self.S_min - self.S_mass) / self.S_max)
+        if storage_underflow_violation > 0:
             constraint_violated = True
             violation_id = 4
             violated_constraints.add(4)
 
-        lagrange_underflow = max(0.0, storage_underflow_violation - self.storage_lambda_target_slack)
-        storage_lagrange_penalty_global = self.storage_underflow_lambda * lagrange_underflow
+        lagrange_s_underflow = max(
+            0.0, storage_underflow_violation - self.lagrange_target_slack)
+        storage_lagrange_penalty_global += self.storage_underflow_lambda * lagrange_s_underflow
+        if storage_underflow_violation > 0:
+            storage_lagrange_penalty_global += BASE_SPIKE * \
+                (1.0 + storage_underflow_violation)
 
         if self.lagrange_updates_enabled:
-            if lagrange_underflow > 0.0:
-                new_u = self.storage_underflow_lambda + self.storage_underflow_lambda_lr * lagrange_underflow
+            if lagrange_s_underflow > 0.0:
+                new_u = self.storage_underflow_lambda + self.lagrange_lr * lagrange_s_underflow
             else:
-                new_u = self.storage_underflow_lambda * (1.0 - self.storage_lambda_decay)
-            self.storage_underflow_lambda = min(self.storage_lambda_max, max(0.0, new_u))
+                new_u = self.storage_underflow_lambda * (
+                    1.0 - self.lagrange_decay)
+            self.storage_underflow_lambda = min(
+                self.lagrange_max, max(0.0, new_u))
 
+        global_constraint_penalty = storage_lagrange_penalty_global / self.n_reactors
+        constraint_penalty_arr = lagrange_penalty_local + global_constraint_penalty
+
+        total_lagrange_penalty = np.sum(
+            lagrange_penalty_local) + storage_lagrange_penalty_global
+
+        # Feedstock low-supply barrier (independent of Lagrangian, pure soft penalty)
         lf_ratio = self.total_lf / self.initial_lf
         c5_ratio = self.total_c5 / self.initial_c5
+        feedstock_barrier = 0.0
+        _feedstock_barrier_coef = 0.005
         if 0.0 < lf_ratio < 0.01:
-            global_barrier += barrier_coef * (-np.log(lf_ratio + 0.001))
+            feedstock_barrier += _feedstock_barrier_coef * \
+                (-np.log(lf_ratio + 0.001))
         if 0.0 < c5_ratio < 0.01:
-            global_barrier += barrier_coef * (-np.log(c5_ratio + 0.001))
+            feedstock_barrier += _feedstock_barrier_coef * \
+                (-np.log(c5_ratio + 0.001))
+        if feedstock_barrier > 0.0:
+            constraint_penalty_arr += feedstock_barrier / self.n_reactors
 
-        # Array shaping per reactor
-        global_constraint_penalty = (global_barrier * 0.25 + global_spike + storage_lagrange_penalty_global) / self.n_reactors
-        constraint_penalty_arr = barrier_sum * 0.25 + spike_sum + global_constraint_penalty
-        
         eff_penalty_arr = np.zeros(self.n_reactors)
         for i in range(self.n_reactors):
             if self.current_stage[i] == 3:
@@ -474,12 +554,11 @@ class FermentationEnv:
             current_flow_action = a_clipped.reshape(self.n_reactors, 4)[:, 1:4]
             prev_flow = self.prev_flow_action.reshape(self.n_reactors, 3)
             # localise smoothing
-            smoothing_penalty_arr = self.smoothing_coef * np.mean(np.square(current_flow_action - prev_flow), axis=1)
+            smoothing_penalty_arr = self.smoothing_coef * \
+                np.mean(np.square(current_flow_action - prev_flow), axis=1)
             self.prev_flow_action = current_flow_action.flatten().copy()
         else:
             smoothing_penalty_arr = np.zeros(self.n_reactors)
-
-
 
         # ==================== Dense Reward Shaping ====================
         # 1. Ethanol Accumulation Bonus: reward Δ(C_Eth · M) per reactor, positives only.
@@ -495,14 +574,16 @@ class FermentationEnv:
         stage_progress_bonus_arr = np.zeros(self.n_reactors)
         for i in range(self.n_reactors):
             if self.current_stage[i] == 2:
-                elapsed_frac = 1.0 - self.stage_credits[i] / self.base_credits[2]
-                stage_progress_bonus_arr[i] = stage_coef * max(0.0, elapsed_frac)
+                elapsed_frac = 1.0 - \
+                    self.stage_credits[i] / self.base_credits[2]
+                stage_progress_bonus_arr[i] = stage_coef * \
+                    max(0.0, elapsed_frac)
 
         # Equal share of global product reward plus dense shaping signals
-        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
+        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
+                                                        constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
 
         self.time_step_count += 1
-
 
         # Episode completion logic
         done = (self.time_step_count >= self.max_steps or instability_detected)
@@ -524,9 +605,9 @@ class FermentationEnv:
             "dense_stage": float(np.sum(stage_progress_bonus_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
-            "storage_lagrange_penalty": float(storage_lagrange_penalty_global),
             "storage_overflow_violation": float(storage_overflow_violation),
             "storage_underflow_violation": float(storage_underflow_violation),
+            "total_lagrange_penalty": float(total_lagrange_penalty),
             "hard_violation": hard_violation,
             "constraint_violated": constraint_violated,
             "violation_id": violation_id,
@@ -586,7 +667,7 @@ class FermentationEnv:
                 "storage_underflow_violation", 0.0))
 
             # Accumulate penalties — will be normalised below
-            lagrange_penalty_accum += info.get("storage_lagrange_penalty", 0.0)
+            lagrange_penalty_accum += info.get("total_lagrange_penalty", 0.0)
             dense_eth_accum += info.get("dense_eth", 0.0)
             dense_stage_accum += info.get("dense_stage", 0.0)
 
@@ -611,10 +692,6 @@ class FermentationEnv:
             if done:
                 break
 
-        # Normalise additive penalty terms by the number of completed inner steps.
-        # The Lagrangian dual updates fire every 1-hour tick, so without this division
-        # the constraint pressure seen by the PPO gradient would grow ~5x versus the
-        # original 1-hour control regime, destabilising learning.
         norm = max(steps_completed, 1)
         info_out = {
             "prod": total_prod,
@@ -646,7 +723,8 @@ class FermentationEnv:
             mass_balance_error = current_total_mass - expected_total_mass
             mass_balance_tol = max(
                 self.mass_balance_abs_tol,
-                self.mass_balance_rel_tol * max(self.episode_initial_total_mass, 1.0)
+                self.mass_balance_rel_tol *
+                max(self.episode_initial_total_mass, 1.0)
             )
             mass_balance_ok = abs(mass_balance_error) <= mass_balance_tol
 
@@ -657,10 +735,12 @@ class FermentationEnv:
             if not mass_balance_ok:
                 info_out["hard_violation"] = True
                 info_out["constraint_violated"] = True
-                info_out["violation_id"] = max(int(info_out["violation_id"]), 6)
+                info_out["violation_id"] = max(
+                    int(info_out["violation_id"]), 6)
                 violation_ids = set(info_out.get("violation_ids", []))
                 violation_ids.add(6)
                 info_out["violation_ids"] = list(violation_ids)
-                info_out["violation_count"] = int(info_out.get("violation_count", 0)) + 1
+                info_out["violation_count"] = int(
+                    info_out.get("violation_count", 0)) + 1
 
         return state, total_reward, done, info_out

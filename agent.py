@@ -6,6 +6,22 @@ import os
 from collections import deque
 from env import FermentationEnv
 
+from storage_forecaster import (
+    StorageForecaster, extract_features, compute_severity, 
+    WINDOW_SIZE as SF_WINDOW
+)
+
+# Minimum number of control steps (5 hr each) that must have elapsed in the current
+# episode before the Storage Forecaster phase-shift override is allowed to fire.
+# 100 hours / 5 hours per step = 20 steps — prevents false-positive underflow
+# interventions during the reactor startup phase when storage is naturally low.
+SF_MIN_EPISODE_STEPS = 20  # ≡ 100 hours
+
+# Run the GRU forecaster every N control steps and cache the severity in between.
+# This avoids a full GRU forward pass on every single agent call (120+/episode)
+# while keeping the intervention latency bounded to N×5 = 15 hours max.
+SF_INFER_EVERY = 3  # steps between full GRU forward passes
+
 # Apply backend fixes for AMD ROCm/HIP on Windows to prevent C++ compiler failure
 torch.backends.cudnn.enabled = False
 if hasattr(torch.backends, 'miopen'):
@@ -244,10 +260,48 @@ class PPO_Agent:
                 print(
                     "WARNING: action_projection_network.pth not found in policy folder. Actions will be unmapped.")
 
+        # 3. Load Storage Forecaster safeguard (if active)
+        self.storage_forecaster = None
+        self._sf_buffer = deque(maxlen=SF_WINDOW)
+        self._sf_cached_severity = 0.0   # severity from the last GRU forward pass
+        self._sf_steps_since_infer = 0   # steps elapsed since last GRU call
+        if self.use_safeguard:
+            sf_path = os.path.join("policy", "storage_forecaster.pth")
+            if os.path.exists(sf_path):
+                self.storage_forecaster = StorageForecaster().to(device)
+                self.storage_forecaster.load_state_dict(
+                    torch.load(sf_path, map_location=device, weights_only=True))
+                self.storage_forecaster.eval()
+                print("Successfully loaded Storage Forecaster Safeguard.")
+
         self.valueLoss = nn.SmoothL1Loss()
 
+    def reset(self):
+        """Clears the StorageForecaster sliding-window buffer at episode boundaries.
+
+        Must be called immediately after env.reset() in both the training and
+        evaluation loops to prevent state leakage from the previous trajectory.
+        """
+        self._sf_buffer.clear()
+        self._sf_cached_severity = 0.0
+        self._sf_steps_since_infer = 0
+
     def select_action(self, state):
-        """Selects an unsafe action proposition, then maps it to a physical safe action."""
+        """Selects an unsafe action proposition, then maps it to a physical safe action.
+
+        The pipeline is:
+          1. Actor samples a raw latent intent z from the Gaussian policy.
+          2. Intent is Tanh-squashed to [-1, 1].
+          3. (NEW) StorageForecaster phase-shift blend: if the SF buffer has
+             accumulated at least SF_WINDOW steps, the forecaster predicts the
+             normalized storage mass HORIZON steps ahead.  If that prediction
+             falls below BUFFER_ZONE, the squashed action is linearly blended
+             toward a survival action proportional to the severity:
+               - Stages 0–2: accelerate Time Multiplier (Action Index 0 → 1.0).
+               - Stage  3  : maximize Outflow Drain    (Action Index 3 → 1.0).
+          4. ActionProjectionNetwork maps the (possibly blended) intent to a
+             physically feasible action via a learned residual delta.
+        """
         with torch.no_grad():
             state_t = torch.FloatTensor(state).to(device)
             # A. Agent picks 'unsafe intent' (previously latent z)
@@ -256,7 +310,68 @@ class PPO_Agent:
             # Squashing to match safety filter [-1, 1] requirement
             unsafe_action_squashed = torch.tanh(unsafe_action)
 
-            # B. Feasibility Policy maps unsafe intent to physical safety via delta
+            # B. StorageForecaster Phase-Shift Override
+            # Feed the current feature vector into the sliding window buffer.
+            # extract_features returns shape [1, FEATURE_DIM].
+            if self.storage_forecaster is not None:
+                from storage_forecaster import extract_features, compute_severity, HORIZON, ACTION_DIM_TOTAL
+                feat_now = extract_features(state_t).squeeze(0).cpu()   # [FEATURE_DIM]
+                self._sf_buffer.append(feat_now)
+                self._sf_steps_since_infer += 1
+
+                if len(self._sf_buffer) >= SF_WINDOW and len(self._sf_buffer) >= SF_MIN_EPISODE_STEPS:
+                    # Only run the GRU forward every SF_INFER_EVERY steps to avoid paying
+                    # the full inference cost on every agent call (120+ times per episode).
+                    # The cached severity is still applied every step so the blend stays active.
+                    if self._sf_steps_since_infer >= SF_INFER_EVERY:
+                        self._sf_steps_since_infer = 0
+                        win = torch.stack(list(self._sf_buffer), dim=0).unsqueeze(0).to(device)  # [1, W, F]
+                        act_flat = unsafe_action_squashed.reshape(1, -1)[:, :ACTION_DIM_TOTAL].to(device)
+                        pred_s = self.storage_forecaster(win, act_flat)  # [1, 1]
+                        self._sf_cached_severity = float(compute_severity(pred_s.squeeze()))
+
+                    severity = self._sf_cached_severity
+
+                    if severity > 0.0:
+                        # Determine the reactor-level stage (indices 16-20 are stage one-hot)
+                        # state_t shape: [n_reactors, state_dim]
+                        stage_indices = torch.argmax(state_t[:, 16:21], dim=-1)  # [n_reactors]
+
+                        # Build the per-reactor survival override target in squashed space.
+                        # tanh(5.0) ≈ 0.9999  — used for time/feed overrides where max is safe.
+                        # tanh(1.5) ≈ 0.9051  — capped outflow target: ~90% of max flow rate,
+                        #   giving the env's (M[i]-10)/dt clamp enough headroom to prevent the
+                        #   RK4 integrator from numerically drifting below the 9.99 kg floor (CV 2).
+                        OVERRIDE_POSITIVE  = torch.tanh(torch.tensor(5.0))
+                        OVERRIDE_OUTFLOW   = torch.tanh(torch.tensor(1.5))  # ~90% — safe harvest cap
+                        override_target = unsafe_action_squashed.clone()
+                        for r in range(state_t.shape[0]):
+                            s = int(stage_indices[r].item())
+                            if s == 0:
+                                # Seed phase: accelerate time — no feed is permitted in this stage.
+                                override_target[r, 0] = OVERRIDE_POSITIVE
+                            elif s == 1:
+                                # C5-feed phase: accelerate time AND push C5 feed up so the
+                                # reactor receives adequate substrate during the fast advance.
+                                override_target[r, 0] = OVERRIDE_POSITIVE
+                                override_target[r, 2] = OVERRIDE_POSITIVE   # C5 feed
+                            elif s == 2:
+                                # LF-feed phase: accelerate time AND push LF feed up to keep
+                                # the reactor fed while rushing toward the harvest stage.
+                                override_target[r, 0] = OVERRIDE_POSITIVE
+                                override_target[r, 1] = OVERRIDE_POSITIVE   # LF feed
+                            else:
+                                # Stage 3 (harvest): drain outflow, but cap at ~90% so the
+                                # physics clamp (M[i]-10)/dt has enough room to act safely.
+                                override_target[r, 3] = OVERRIDE_OUTFLOW
+
+                        # Linear blend: α=severity blends toward survival action
+                        unsafe_action_squashed = (
+                            (1.0 - severity) * unsafe_action_squashed
+                            + severity * override_target
+                        ).clamp(-1.0, 1.0)
+
+            # C. Feasibility Policy maps unsafe intent to physical safety via delta
             if self.use_safeguard and self.feasibility_net is not None:
                 state_batch = state_t.unsqueeze(0)
                 unsafe_batch = unsafe_action_squashed.unsqueeze(0)

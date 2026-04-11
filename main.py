@@ -33,8 +33,9 @@ EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
 
 # Periodically retrain the Storage Forecaster to adapt to the evolving policy.
 # Set to 0 to disable incremental retraining entirely.
-FORECASTER_RETRAIN_START = 1000    # Initial stabilization period before beginning fine-tuning
-FORECASTER_RETRAIN_INTERVAL = 500  # episodes between incremental retrain sessions
+# Initial stabilization period before beginning fine-tuning
+FORECASTER_RETRAIN_START = 1000
+FORECASTER_RETRAIN_INTERVAL = 0    # disabled
 FORECASTER_INCREMENTAL_EPOCHS = 200  # gradient epochs per incremental session
 
 

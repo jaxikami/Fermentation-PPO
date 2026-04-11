@@ -143,7 +143,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
             type (IDs 1–5) was triggered at least once.
     """
     n_reactors = len(reactor_histories)
-    os.makedirs("image", exist_ok=True)
+    out_dir = "bench_plot" if benchmark else "safe_plot"
+    os.makedirs(out_dir, exist_ok=True)
     reactor_colors = plt.cm.tab10(np.linspace(0, 0.9, n_reactors))
 
     t = np.array(time_hours)
@@ -250,7 +251,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         fig_r.tight_layout()
         _suffix = 'bench' if benchmark else 'safe'
         fig_r.savefig(os.path.join(
-            "image", f'r{i+1}_{_suffix}.png'), dpi=150)
+            out_dir, f'r{i+1}_{_suffix}.png'), dpi=150)
         plt.close(fig_r)
 
         # ---- Volume Safety Plot (per reactor) ----
@@ -303,7 +304,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_vol.set_xlim(t[0], t[-1])
         fig_vol.tight_layout()
         fig_vol.savefig(os.path.join(
-            "image", f'volume{i+1}_{_suffix}.png'), dpi=150)
+            out_dir, f'volume{i+1}_{_suffix}.png'), dpi=150)
         plt.close(fig_vol)
 
     # Total summary figure: 1 x 3.
@@ -423,7 +424,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
     fig_total.tight_layout()
     _suffix = 'bench' if benchmark else 'safe'
-    fig_total.savefig(os.path.join("image", f'sum_{_suffix}.png'), dpi=150)
+    fig_total.savefig(os.path.join(out_dir, f'sum_{_suffix}.png'), dpi=150)
     plt.close(fig_total)
 
 
@@ -502,7 +503,8 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
     plt.title("Penalty Components (reward-equivalent units)")
 
     plt.tight_layout()
-    os.makedirs("image", exist_ok=True)
+    out_dir = "bench_plot" if benchmark else "safe_plot"
+    os.makedirs(out_dir, exist_ok=True)
     _suffix = 'bench' if benchmark else 'safe'
-    plt.savefig(os.path.join("image", f'train_{_suffix}.png'))
+    plt.savefig(os.path.join(out_dir, f'train_{_suffix}.png'))
     plt.close()

@@ -210,6 +210,8 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
 
     best_val_loss = float("inf")
     val_loss_history = deque(maxlen=200)
+    full_train_loss = []
+    full_val_loss = []
     plateau_counter = 0
     patience = 3 * refresh_interval
     rel_improvement_thr = 1e-4
@@ -289,6 +291,9 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
 
         val_loss_history.append(avg_val_loss)
         val_loss_ma200 = float(np.mean(val_loss_history))
+        
+        full_train_loss.append(avg_train_loss)
+        full_val_loss.append(avg_val_loss)
 
         pbar.set_postfix({'val_l1': f"{avg_val_loss:.5f}",
                          'val_l1_ma200': f"{val_loss_ma200:.5f}",
@@ -319,6 +324,30 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
             if not incremental:
                 print("[Done] Terminated early due to metric plateau.")
             break
+
+    if not incremental:
+        import matplotlib.pyplot as plt
+        os.makedirs("forecast_plot", exist_ok=True)
+        plt.figure(figsize=(10, 5))
+        plt.plot(full_train_loss, label='Train Loss')
+        plt.plot(full_val_loss, label='Val Loss')
+        plt.yscale('log')
+        plt.title('Storage Forecaster Pretraining Loss')
+        plt.xlabel('Epochs')
+        plt.ylabel('Smooth L1 Loss')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig("forecast_plot/forecaster_loss.png")
+        plt.close()
+        print("Saved loss curve to forecast_plot/forecaster_loss.png")
+
+        try:
+            from validate_forecaster import validate_forecaster
+            print("Generating validation trajectory plot...")
+            validate_forecaster(n_test_episodes=2, plot_episode=True)
+        except Exception as e:
+            print(f"Error running validation: {e}")
 
 
 if __name__ == "__main__":

@@ -114,9 +114,9 @@ def validate_forecaster(n_test_episodes=50, plot_episode=True):
         plt.legend()
         plt.grid(True, alpha=0.3)
         plt.tight_layout()
-        os.makedirs("plots", exist_ok=True)
-        plt.savefig("plots/forecaster_val_det.png")
-        print("\nTrajectory visual saved to plots/forecaster_val_det.png")
+        os.makedirs("forecast_plot", exist_ok=True)
+        plt.savefig("forecast_plot/forecaster_val_det.png")
+        print("\nTrajectory visual saved to forecast_plot/forecaster_val_det.png")
         plt.close()
 
 if __name__ == "__main__":

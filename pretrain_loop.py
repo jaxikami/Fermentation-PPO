@@ -406,8 +406,8 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     plt.title("Safeguard Convergence: 500-Epoch Moving Averages")
     ax1.grid(True, which="both", linestyle="--", alpha=0.5)
     plt.tight_layout()
-    os.makedirs("image", exist_ok=True)
-    plt.savefig(os.path.join("image", "manifold_convergence.png"))
+    os.makedirs("am_plot", exist_ok=True)
+    plt.savefig(os.path.join("am_plot", "am_loss.png"))
     plt.close()
 
 

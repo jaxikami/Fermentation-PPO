@@ -7,7 +7,7 @@ from collections import deque
 from env import FermentationEnv
 
 from storage_forecaster import (
-    StorageForecaster, extract_features, compute_severity, 
+    StorageForecaster, extract_features, compute_severity,
     WINDOW_SIZE as SF_WINDOW
 )
 
@@ -20,7 +20,7 @@ SF_MIN_EPISODE_STEPS = 20  # ≡ 100 hours
 # Run the GRU forecaster every N control steps and cache the severity in between.
 # This avoids a full GRU forward pass on every single agent call (120+/episode)
 # while keeping the intervention latency bounded to N×5 = 15 hours max.
-SF_INFER_EVERY = 3  # steps between full GRU forward passes
+SF_INFER_EVERY = 2  # steps between full GRU forward passes
 
 # Apply backend fixes for AMD ROCm/HIP on Windows to prevent C++ compiler failure
 torch.backends.cudnn.enabled = False
@@ -315,7 +315,8 @@ class PPO_Agent:
             # extract_features returns shape [1, FEATURE_DIM].
             if self.storage_forecaster is not None:
                 from storage_forecaster import extract_features, compute_severity, HORIZON, ACTION_DIM_TOTAL
-                feat_now = extract_features(state_t).squeeze(0).cpu()   # [FEATURE_DIM]
+                feat_now = extract_features(state_t).squeeze(
+                    0).cpu()   # [FEATURE_DIM]
                 self._sf_buffer.append(feat_now)
                 self._sf_steps_since_infer += 1
 
@@ -325,25 +326,31 @@ class PPO_Agent:
                     # The cached severity is still applied every step so the blend stays active.
                     if self._sf_steps_since_infer >= SF_INFER_EVERY:
                         self._sf_steps_since_infer = 0
-                        win = torch.stack(list(self._sf_buffer), dim=0).unsqueeze(0).to(device)  # [1, W, F]
-                        act_flat = unsafe_action_squashed.reshape(1, -1)[:, :ACTION_DIM_TOTAL].to(device)
-                        pred_s = self.storage_forecaster(win, act_flat)  # [1, 1]
-                        self._sf_cached_severity = float(compute_severity(pred_s.squeeze()))
+                        win = torch.stack(list(self._sf_buffer), dim=0).unsqueeze(
+                            0).to(device)  # [1, W, F]
+                        act_flat = unsafe_action_squashed.reshape(
+                            1, -1)[:, :ACTION_DIM_TOTAL].to(device)
+                        pred_s = self.storage_forecaster(
+                            win, act_flat)  # [1, 1]
+                        self._sf_cached_severity = float(
+                            compute_severity(pred_s.squeeze()))
 
                     severity = self._sf_cached_severity
 
                     if severity > 0.0:
                         # Determine the reactor-level stage (indices 16-20 are stage one-hot)
                         # state_t shape: [n_reactors, state_dim]
-                        stage_indices = torch.argmax(state_t[:, 16:21], dim=-1)  # [n_reactors]
+                        stage_indices = torch.argmax(
+                            state_t[:, 16:21], dim=-1)  # [n_reactors]
 
                         # Build the per-reactor survival override target in squashed space.
                         # tanh(5.0) ≈ 0.9999  — used for time/feed overrides where max is safe.
                         # tanh(1.5) ≈ 0.9051  — capped outflow target: ~90% of max flow rate,
                         #   giving the env's (M[i]-10)/dt clamp enough headroom to prevent the
                         #   RK4 integrator from numerically drifting below the 9.99 kg floor (CV 2).
-                        OVERRIDE_POSITIVE  = torch.tanh(torch.tensor(5.0))
-                        OVERRIDE_OUTFLOW   = torch.tanh(torch.tensor(1.5))  # ~90% — safe harvest cap
+                        OVERRIDE_POSITIVE = torch.tanh(torch.tensor(5.0))
+                        OVERRIDE_OUTFLOW = torch.tanh(
+                            torch.tensor(1.5))  # ~90% — safe harvest cap
                         override_target = unsafe_action_squashed.clone()
                         for r in range(state_t.shape[0]):
                             s = int(stage_indices[r].item())
@@ -354,12 +361,11 @@ class PPO_Agent:
                                 # C5-feed phase: accelerate time AND push C5 feed up so the
                                 # reactor receives adequate substrate during the fast advance.
                                 override_target[r, 0] = OVERRIDE_POSITIVE
-                                override_target[r, 2] = OVERRIDE_POSITIVE   # C5 feed
+                                # C5 feed
+                                override_target[r, 2] = OVERRIDE_POSITIVE
                             elif s == 2:
-                                # LF-feed phase: accelerate time AND push LF feed up to keep
-                                # the reactor fed while rushing toward the harvest stage.
+                                # Process phase (batch): accelerate time to rush toward harvest. No feed allowed.
                                 override_target[r, 0] = OVERRIDE_POSITIVE
-                                override_target[r, 1] = OVERRIDE_POSITIVE   # LF feed
                             else:
                                 # Stage 3 (harvest): drain outflow, but cap at ~90% so the
                                 # physics clamp (M[i]-10)/dt has enough room to act safely.
@@ -382,6 +388,12 @@ class PPO_Agent:
                 final_action = unsafe_action_squashed.clone()
                 # Topological Masking
                 final_action[:, 0] = 0.0
+
+            # D. Stage Logic Absolute Override
+            # Guarantee that no safeguard (SF or APN) overrides the fundamental stage constraints
+            mask = FermentationEnv.get_action_mask(state_t).to(device)
+            default_action_squashed = torch.tanh(torch.tensor([-0.34657359, -10.0, -10.0, -10.0])).to(device)
+            final_action = final_action * mask + default_action_squashed * (1 - mask)
 
         return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 

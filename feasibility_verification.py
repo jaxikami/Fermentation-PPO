@@ -30,7 +30,7 @@ import os
 import torch
 import numpy as np
 from pretrain_loop import ActionProjectionNetwork
-from env import FermentationEnv
+from env_safe import FermentationEnv
 from env_config import get_main_reactor_config
 from data_gen import get_fresh_batch_dataset
 

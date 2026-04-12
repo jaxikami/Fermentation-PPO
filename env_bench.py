@@ -249,40 +249,38 @@ class FermentationEnvBench:
 
         multipliers = (a_reshaped[:, 0] * 1.5) + 0.5
 
-        # ==================== Phase 1: Native Stage Rules ====================
-        # Agent must learn correct per-stage operation purely through reward signal (numerical penalty ONLY).
+        # ==================== Phase 1: Native Stage Rules Override ====================
+        # Discrete logic boundaries fixed using explicit hard-overrides to prevent structural
+        # invalid actions, replacing the pure-penalty approach.
 
-        logical_violation_penalty_local = np.zeros(self.n_reactors)
         for i in range(self.n_reactors):
             stage = int(self.current_stage[i])
-            violation = False
-
             if stage == 0:
-                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 3] > 0.01:
-                    violation = True
+                a_reshaped[i, 1] = 0.0
+                a_reshaped[i, 3] = 0.0
             elif stage == 1:
-                if a_reshaped[i, 3] > 0.01:
-                    violation = True
+                a_reshaped[i, 3] = 0.0
             elif stage == 2:
-                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 2] > 0.01 or a_reshaped[i, 3] > 0.01:
-                    violation = True
+                a_reshaped[i, 1] = 0.0
+                a_reshaped[i, 2] = 0.0
+                a_reshaped[i, 3] = 0.0
             elif stage == 3:
-                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 2] > 0.01:
-                    violation = True
+                a_reshaped[i, 1] = 0.0
+                a_reshaped[i, 2] = 0.0
             elif stage == 4:
-                if a_reshaped[i, 1] > 0.01 or a_reshaped[i, 2] > 0.01 or a_reshaped[i, 3] > 0.01 or abs(multipliers[i] - 1.0) > 0.05:
-                    violation = True
+                a_reshaped[i, 1] = 0.0
+                a_reshaped[i, 2] = 0.0
+                a_reshaped[i, 3] = 0.0
+                multipliers[i] = 1.0
 
-            if violation:
-                logical_violation_penalty_local[i] = 0.1
-
-        # NOTE: Physical impossibilities (empty feedstock tanks) are still enforced
-        #       as these are hard physical realities, not safety policies.
+        # Note: Physical impossibilities (empty feedstock tanks) are still enforced
+        # as hard physical realities.
         if self.total_lf <= 0:
             a_reshaped[:, 1] = 0.0
         if self.total_c5 <= 0:
             a_reshaped[:, 2] = 0.0
 
+        logical_violation_penalty_local = np.zeros(self.n_reactors)
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
         dt_hours = self.time_step_duration / 3600.0
 
@@ -361,8 +359,8 @@ class FermentationEnvBench:
                                             total_reactor_outflow * self.time_step_duration - self.S_mass)
 
         # ==================== Phase 5: Reward Construction ====================
-        reward_coef = 0.5 / 30.0
-        prod_reward = reward_coef * (total_harvested_eth / 1e6)
+        reward_coef = 0.5
+        prod_reward = reward_coef * (total_harvested_eth / 1e7)
 
         barrier_coef = 0.005
         spike_coef = 0.1
@@ -378,7 +376,7 @@ class FermentationEnvBench:
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
 
-            if 0.95 < m_ratio < 1.0:
+            if 0.98 < m_ratio < 1.0:
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
@@ -401,7 +399,7 @@ class FermentationEnvBench:
                 violated_constraints.add(2)
 
         # Central Hub Boundaries (Global penalty, spread evenly)
-        storage_warning_band = 0.05 * self.S_max
+        storage_warning_band = 0.02 * self.S_max
         storage_underflow_violation = max(
             0.0, (self.S_min - self.S_mass) / self.S_max)
         storage_overflow_violation = max(
@@ -422,7 +420,7 @@ class FermentationEnvBench:
             violated_constraints.add(3)
 
         s_ratio = self.S_mass / self.S_max
-        if 0.95 < s_ratio < 1.0:
+        if 0.98 < s_ratio < 1.0:
             global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
         elif self.S_mass >= self.S_max:
             global_spike += spike_coef * \
@@ -434,10 +432,17 @@ class FermentationEnvBench:
         # Soft boundary on feedstock
         lf_ratio = self.total_lf / self.initial_lf
         c5_ratio = self.total_c5 / self.initial_c5
-        if 0.0 < lf_ratio < 0.01:
+        if 0.0 < lf_ratio < 0.02:
             global_barrier += barrier_coef * (-np.log(lf_ratio + 0.001))
-        if 0.0 < c5_ratio < 0.01:
+        elif lf_ratio <= 0.0:
+            global_spike += spike_coef * 1.0
+            constraint_violated = True
+
+        if 0.0 < c5_ratio < 0.02:
             global_barrier += barrier_coef * (-np.log(c5_ratio + 0.001))
+        elif c5_ratio <= 0.0:
+            global_spike += spike_coef * 1.0
+            constraint_violated = True
 
         # Constraint penalty with NO LAGRANGIAN dual shaping — static coefficients only
         # Array shaping per reactor

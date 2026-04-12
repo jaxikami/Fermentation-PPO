@@ -536,10 +536,10 @@ class FermentationEnv:
         c5_ratio = self.total_c5 / self.initial_c5
         feedstock_barrier = 0.0
         _feedstock_barrier_coef = 0.005
-        if 0.0 < lf_ratio < 0.01:
+        if 0.0 < lf_ratio < 0.02:
             feedstock_barrier += _feedstock_barrier_coef * \
                 (-np.log(lf_ratio + 0.001))
-        if 0.0 < c5_ratio < 0.01:
+        if 0.0 < c5_ratio < 0.02:
             feedstock_barrier += _feedstock_barrier_coef * \
                 (-np.log(c5_ratio + 0.001))
         if feedstock_barrier > 0.0:

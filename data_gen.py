@@ -1,6 +1,6 @@
 import torch
 import numpy as np
-from env import FermentationEnv
+from env_safe import FermentationEnv
 from env_config import get_main_reactor_config
 
 """
@@ -80,7 +80,7 @@ def get_fresh_batch_dataset(num_samples, bias=0.5):
     CONTROL_INTERVAL = (env.time_step_duration / 3600.0) * \
         env.control_action_interval
     # Matches env.py's log-barrier onset at 95% of M_MAX, ensuring the projection
-    SAFE_BUFFER = 0.95
+    SAFE_BUFFER = 0.98
     # network intervenes at the exact same boundary the RL reward structure begins penalising.
     # The absolute minimum mass allowed in a reactor to prevent crashing the kinetics code.
     DRY_FLOOR = 10.0 * 1.05

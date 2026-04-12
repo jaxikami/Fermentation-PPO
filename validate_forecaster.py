@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 
 from tqdm import tqdm
 
-from env import FermentationEnv
+from env_safe import FermentationEnv
 from env_config import get_main_reactor_config
 from storage_forecaster import StorageForecaster, extract_features, WINDOW_SIZE, HORIZON
 

@@ -5,7 +5,7 @@ from utils import (
     plot_training_results
 )
 from agent import PPO_Agent, PPOMemory, device
-from env import FermentationEnv
+from env_safe import FermentationEnv
 from env_config import get_main_reactor_config
 from env_bench import FermentationEnvBench
 from train_forecaster import run_pretraining
@@ -22,7 +22,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-RUN_BASELINE = False
+RUN_BASELINE = True
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(

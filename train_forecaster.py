@@ -9,7 +9,7 @@ import multiprocessing
 from collections import deque
 
 from env_config import get_main_reactor_config
-from env import FermentationEnv
+from env_safe import FermentationEnv
 from storage_forecaster import StorageForecaster, WINDOW_SIZE, HORIZON, FEATURE_DIM, ACTION_DIM_TOTAL, extract_features
 
 # Prevent C++ compiler crash on AMD Windows

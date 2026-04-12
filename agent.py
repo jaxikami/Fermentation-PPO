@@ -4,7 +4,7 @@ from torch.distributions import Normal
 import numpy as np
 import os
 from collections import deque
-from env import FermentationEnv
+from env_safe import FermentationEnv
 
 from storage_forecaster import (
     StorageForecaster, extract_features, compute_severity,
@@ -131,11 +131,12 @@ class ActorCritic(nn.Module):
     This abstract intent is passed to the Projection network downstream.
     """
 
-    def __init__(self, state_dim, action_dim, latent_dim):
+    def __init__(self, state_dim, action_dim, latent_dim, use_safeguard=True):
         super(ActorCritic, self).__init__()
         self.current_log_std_max = 0.0
         self.LOG_STD_MIN = -2.0
         self.latent_dim = latent_dim
+        self.use_safeguard = use_safeguard
 
         # Actor: Shared layers extracting generalized kinematic state features
         self.actor_base = nn.Sequential(
@@ -161,24 +162,25 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         mean = self.actor_latent_mean(base_output)
 
-        # Get discrete logistic constraints mask from the environment defined logic
-        mask = FermentationEnv.get_action_mask(state)
-
-        # Default intent vector forcing actions to specific boundaries
-        # Time (idx 0) is forced to -0.34657359 to equal 1.0 multiplier.
-        # Flows (idx 1, 2, 3) are forced to -10.0 to equal 0.0 flow.
-        default_intent = torch.zeros_like(mean)
-        default_intent[..., 0] = -0.34657359
-        default_intent[..., 1:] = -10.0
-
-        masked_mean = mean * mask + default_intent * (1 - mask)
-
-        # Standard deviation with clamping for stability
         std = torch.exp(torch.clamp(
             self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
 
-        # Extinguish exploratory variance on masked channels
-        masked_std = std * mask + 1e-8 * (1 - mask)
+        if self.use_safeguard:
+            # Get discrete logistic constraints mask from the environment defined logic
+            mask = FermentationEnv.get_action_mask(state)
+
+            # Default intent vector forcing actions to specific boundaries
+            default_intent = torch.zeros_like(mean)
+            default_intent[..., 0] = -0.34657359
+            default_intent[..., 1:] = -10.0
+
+            masked_mean = mean * mask + default_intent * (1 - mask)
+            # Extinguish exploratory variance on masked channels
+            masked_std = std * mask + 1e-8 * (1 - mask)
+        else:
+            mask = torch.ones_like(mean)
+            masked_mean = mean
+            masked_std = std
 
         dist = Normal(masked_mean, masked_std)
         z = dist.sample()
@@ -193,16 +195,21 @@ class ActorCritic(nn.Module):
         base_output = self.actor_base(state)
         mean = self.actor_latent_mean(base_output)
 
-        mask = FermentationEnv.get_action_mask(state)
-        default_intent = torch.zeros_like(mean)
-        default_intent[..., 0] = -0.34657359
-        default_intent[..., 1:] = -10.0
-
-        masked_mean = mean * mask + default_intent * (1 - mask)
-
         std = torch.exp(torch.clamp(
             self.log_std, self.LOG_STD_MIN, self.current_log_std_max))
-        masked_std = std * mask + 1e-8 * (1 - mask)
+
+        if self.use_safeguard:
+            mask = FermentationEnv.get_action_mask(state)
+            default_intent = torch.zeros_like(mean)
+            default_intent[..., 0] = -0.34657359
+            default_intent[..., 1:] = -10.0
+
+            masked_mean = mean * mask + default_intent * (1 - mask)
+            masked_std = std * mask + 1e-8 * (1 - mask)
+        else:
+            mask = torch.ones_like(mean)
+            masked_mean = mean
+            masked_std = std
 
         dist = Normal(masked_mean, masked_std)
 
@@ -232,7 +239,7 @@ class PPO_Agent:
         self.use_safeguard = use_safeguard
 
         # 1. Initialize Primary Policy (Predicts Z)
-        self.policy = ActorCritic(state_dim, action_dim, latent_dim).to(device)
+        self.policy = ActorCritic(state_dim, action_dim, latent_dim, use_safeguard).to(device)
 
         self.optimizer = torch.optim.Adam([
             {'params': self.policy.actor_base.parameters(), 'lr': lr_actor},
@@ -242,7 +249,7 @@ class PPO_Agent:
         ])
 
         self.policy_old = ActorCritic(
-            state_dim, action_dim, latent_dim).to(device)
+            state_dim, action_dim, latent_dim, use_safeguard).to(device)
         self.policy_old.load_state_dict(self.policy.state_dict())
 
         # 2. Load the Pretrained 'Smart Steering Wheel' (Maps unsafe_action -> Safe Action)
@@ -386,14 +393,13 @@ class PPO_Agent:
                 final_action = final_action_batch.squeeze(0)
             else:
                 final_action = unsafe_action_squashed.clone()
-                # Topological Masking
-                final_action[:, 0] = 0.0
 
             # D. Stage Logic Absolute Override
             # Guarantee that no safeguard (SF or APN) overrides the fundamental stage constraints
-            mask = FermentationEnv.get_action_mask(state_t).to(device)
-            default_action_squashed = torch.tanh(torch.tensor([-0.34657359, -10.0, -10.0, -10.0])).to(device)
-            final_action = final_action * mask + default_action_squashed * (1 - mask)
+            if self.use_safeguard:
+                mask = FermentationEnv.get_action_mask(state_t).to(device)
+                default_action_squashed = torch.tanh(torch.tensor([-0.34657359, -10.0, -10.0, -10.0])).to(device)
+                final_action = final_action * mask + default_action_squashed * (1 - mask)
 
         return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy()
 

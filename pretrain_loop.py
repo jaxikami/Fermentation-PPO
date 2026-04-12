@@ -18,7 +18,7 @@ import concurrent.futures
 from tqdm import tqdm
 from torch.amp import autocast, GradScaler
 from data_gen import get_fresh_batch_dataset
-from env import FermentationEnv
+from env_safe import FermentationEnv
 
 # Suppress OpenMP library warnings when running deep learning models concurrently
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"

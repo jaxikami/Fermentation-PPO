@@ -456,9 +456,12 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
         avg_rew = np.convolve(rewards, np.ones(window)/window, mode='valid')
         plt.plot(np.arange(window-1, len(rewards)), avg_rew, color='red')
 
-        # Keep y-axis focused on trend so spikes do not hide progress.
-        pad = (max(avg_rew) - min(avg_rew)) * 0.1
-        plt.ylim(min(avg_rew) - max(1.0, pad), max(avg_rew) + max(1.0, pad))
+        # Use robust percentiles to keep y-axis focused on the primary upward trend,
+        # preventing extreme temporary crashes from flattening the visual scale.
+        p_low = np.percentile(avg_rew, 5.0)
+        p_high = np.percentile(avg_rew, 99.0)
+        pad = (p_high - p_low) * 0.15
+        plt.ylim(p_low - pad, max(avg_rew) + pad)
     plt.title("Total Reward")
 
     # Middle: production components on dual axes

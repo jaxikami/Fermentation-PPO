@@ -21,9 +21,7 @@ _S_MAX = 400000.0
 # Hard constraint floor: S_min / S_max
 # 0.0125 — actual normalized underflow boundary
 S_MIN_NORM = _S_MIN / _S_MAX
-# Trigger point: only begin intervention when predicted storage < S_min × 1.05
-# This is a narrow 5% safety band just above the hard floor, NOT a broad 5% of S_max.
-BUFFER_ZONE = (_S_MIN * 1.05) / _S_MAX  # 0.013125 — intervention trigger
+BUFFER_ZONE = (_S_MIN * 2) / _S_MAX 
 S_NORM_INDEX = 36                 # Position of norm_S in the 40-dim feature vector
 
 # ─── Model ────────────────────────────────────────────────────────────────────

@@ -84,10 +84,10 @@ class FermentationEnv:
         self.smoothing_coef = 0.005
 
         # ---------------- Lagrangian Multiplier Logic ----------------
-        self.lagrange_lr = 100.0
-        self.lagrange_decay = 0.005 / 600.0
+        self.lagrange_lr = 1
+        self.lagrange_decay = 0.5 / 600.0
         self.lagrange_target_slack = 0.0
-        self.lagrange_max = 200.0
+        self.lagrange_max = 10
 
         self.storage_overflow_lambda = 0.0
         self.storage_underflow_lambda = 0.0

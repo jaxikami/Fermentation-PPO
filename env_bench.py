@@ -14,9 +14,23 @@ from env_config import (
 class FermentationEnvBench:
     """
     Standard RL baseline environment for benchmarking against the Safe RL setup.
-    Manages state framing, observation generation, and reward shaping with
-    soft numerical penalties only — no rule-based stage overrides (SE-RL) and
-    no Lagrangian dual-space constraint shaping.
+
+    Separation from FermentationEnv (Safe RL):
+      - Stage logic  : Hard-coded action overrides in the ENVIRONMENT (not the agent).
+                       Equivalent to FermentationEnv.get_action_mask() but enforced
+                       deterministically inside _step_internal regardless of agent intent.
+      - Constraints  : Static numerical barriers + spike penalties only.
+                       No Lagrangian dual multipliers and no adaptive penalty scaling.
+      - Safety layer : No ActionProjectionNetwork, no gradient-based action projection.
+
+    Stage invariants (hard-coded, identical to Safe RL semantics):
+      Stage 0  — Inoculum    : C5 feed only.  No LF, no outflow.
+      Stage 1  — LF Feed     : LF + C5 feed.  No outflow.
+      Stage 2  — Fermentation: No feed, no outflow.  Biology runs freely.
+      Stage 3  — Drain       : Outflow only.  No feed.  Cannot advance until M < 100 kg.
+      Stage 4  — Cleanup     : All flows locked to zero.  Time multiplier fixed to 1.0.
+                               Always lasts exactly base_credits[4] = 2.0 hours (mandatory).
+      Stages advance strictly forward (0→1→2→3→4→0); no backward transitions.
     """
     @staticmethod
     def _array_expand(arr, default_value, size):
@@ -249,29 +263,36 @@ class FermentationEnvBench:
 
         multipliers = (a_reshaped[:, 0] * 1.5) + 0.5
 
-        # ==================== Phase 1: Native Stage Rules Override ====================
-        # Discrete logic boundaries fixed using explicit hard-overrides to prevent structural
-        # invalid actions, replacing the pure-penalty approach.
+        # ==================== Phase 1: Hard-Coded Stage Action Overrides ====================
+        # These overrides are the benchmark equivalent of FermentationEnv.get_action_mask().
+        # They enforce the same physical stage constraints deterministically in the environment
+        # rather than relying on a neural mask in the agent.  The action space available to
+        # the agent in each stage is exactly:
+        #   Stage 0 (Inoculum)    : C5 feed only     [time, C5]
+        #   Stage 1 (LF Feed)     : LF + C5 feed     [time, LF, C5]
+        #   Stage 2 (Fermentation): biology only      [time]
+        #   Stage 3 (Drain)       : outflow only      [time, out]
+        #   Stage 4 (Cleanup)     : nothing + fixed time multiplier = 1.0  (mandatory 2-hour window)
 
         for i in range(self.n_reactors):
             stage = int(self.current_stage[i])
-            if stage == 0:
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 3] = 0.0
-            elif stage == 1:
-                a_reshaped[i, 3] = 0.0
-            elif stage == 2:
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 2] = 0.0
-                a_reshaped[i, 3] = 0.0
-            elif stage == 3:
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 2] = 0.0
-            elif stage == 4:
-                a_reshaped[i, 1] = 0.0
-                a_reshaped[i, 2] = 0.0
-                a_reshaped[i, 3] = 0.0
-                multipliers[i] = 1.0
+            if stage == 0:             # Inoculum: C5 inoculation only
+                a_reshaped[i, 1] = 0.0   # No LF feed
+                a_reshaped[i, 3] = 0.0   # No outflow
+            elif stage == 1:           # LF Feed: LF + C5 feed, no outflow
+                a_reshaped[i, 3] = 0.0   # No outflow
+            elif stage == 2:           # Fermentation: all flows locked
+                a_reshaped[i, 1] = 0.0   # No LF
+                a_reshaped[i, 2] = 0.0   # No C5
+                a_reshaped[i, 3] = 0.0   # No outflow
+            elif stage == 3:           # Drain: outflow only, no feed
+                a_reshaped[i, 1] = 0.0   # No LF
+                a_reshaped[i, 2] = 0.0   # No C5
+            elif stage == 4:           # Cleanup: mandatory 2-hour window, all flows off
+                a_reshaped[i, 1] = 0.0   # No LF
+                a_reshaped[i, 2] = 0.0   # No C5
+                a_reshaped[i, 3] = 0.0   # No outflow
+                multipliers[i] = 1.0     # Fixed multiplier → always consumes exactly 2 h of credit
 
         # Note: Physical impossibilities (empty feedstock tanks) are still enforced
         # as hard physical realities.
@@ -284,18 +305,27 @@ class FermentationEnvBench:
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
         dt_hours = self.time_step_duration / 3600.0
 
-        # ==================== Phase 2: Time Credit Handling ====================
+        # ==================== Phase 2: Stage Progression (one-directional) ====================
+        # Invariants enforced here:
+        #   1. Stages only advance forward: 0→1→2→3→4→0 (new batch cycle).
+        #   2. Stage 3 (Drain) cannot complete until reactor mass M < 100 kg —
+        #      the credits are held at 0 until sufficient material is discharged.
+        #   3. Stage 4 (Cleanup) always consumes exactly 2.0 h (multiplier locked to 1.0
+        #      in Phase 1 above), then the reactor is reset for the next batch.
         for i in range(self.n_reactors):
             m_t = multipliers[i]
             self.stage_credits[i] -= m_t * dt_hours
 
             if self.stage_credits[i] <= 0:
                 if self.current_stage[i] == 4:
+                    # Mandatory 2-hour cleanup complete → reset reactor for new batch
                     self.current_stage[i] = 0
                     self._reset_single_reactor(i)
                 elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
+                    # Stage 3 drain gate: hold stage until tank is sufficiently emptied
                     self.stage_credits[i] = 0.0
                 else:
+                    # Normal forward progression (stages 0→1→2, and 3→4 when M < 100)
                     self.current_stage[i] += 1
                     self.stage_credits[i] = self.base_credits[self.current_stage[i]]
 
@@ -320,8 +350,12 @@ class FermentationEnvBench:
             f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
             f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
 
+            # 50 kg outflow floor: matches safe env biological buffer.
+            # CO2 evaporation during RK4 sub-steps can remove 5–40 kg/hr at peak
+            # fermentation; draining to exactly 10 kg risks pushing M below the
+            # hard underflow floor before the next tick.
             max_possible_f = max(
-                0.0, (self.M[i] - 10.0) / self.time_step_duration)
+                0.0, (self.M[i] - 50.0) / self.time_step_duration)
             f_out_reac = min(a_reshaped[i, 3] *
                              self.max_flow_out_reac, max_possible_f)
 

@@ -3,12 +3,12 @@ import torch
 import numpy as np
 
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use('Agg', force=True)
 import matplotlib.pyplot as plt
 
 from tqdm import tqdm
 
-from env_safe import FermentationEnv
+from env_bench import FermentationEnvBench
 from env_config import get_main_reactor_config
 from storage_forecaster import StorageForecaster, extract_features, WINDOW_SIZE, HORIZON
 
@@ -35,15 +35,22 @@ def validate_forecaster(n_test_episodes=50, plot_episode=True):
     forecaster.eval()
 
     cfg = get_main_reactor_config()
-    env = FermentationEnv(n_reactors=3, Mmax=cfg['Mmax'], max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5'])
+    env = FermentationEnvBench(n_reactors=3, Mmax=cfg['Mmax'], max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5'])
 
     agent = None
     try:
-        from agent import PPO_Agent
-        agent = PPO_Agent(env.stateDim, env.actionDim, lr_actor=3e-5, lr_critic=1e-4, gamma=0.99, K_epochs=20, eps_clip=0.2, entropy_coeff=0.05, latent_dim=env.actionDim, use_safeguard=True)
-        agent_path = os.path.join("policy", "safe_f.pth")
+        from agent_safe import PPO_Agent
+        agent = PPO_Agent(env.stateDim, env.actionDim, lr_actor=3e-5, lr_critic=1e-4, gamma=0.99, K_epochs=20, eps_clip=0.2, entropy_coeff=0.05, latent_dim=env.actionDim, use_safeguard=False)
+        agent_path = os.path.join("policy", "bench_f.pth")
         if os.path.exists(agent_path):
             sd = torch.load(agent_path, map_location=device, weights_only=True)
+            # Patch 28-dim old checkpoints to 29-dim by padding zero weights for the drop_rate feature
+            if 'actor_base.0.weight' in sd and sd['actor_base.0.weight'].shape[1] == 28 and agent.policy.actor_base[0].weight.shape[1] == 29:
+                for key in ['actor_base.0.weight', 'critic.0.weight']:
+                    old_w = sd[key]
+                    new_w = torch.cat([old_w, torch.zeros(old_w.shape[0], 1).to(old_w.device)], dim=1)
+                    sd[key] = new_w
+
             agent.policy.load_state_dict(sd)
             agent.policy_old.load_state_dict(sd)
             agent.policy.eval()
@@ -63,6 +70,8 @@ def validate_forecaster(n_test_episodes=50, plot_episode=True):
     with torch.no_grad():
         for ep in tqdm(range(n_test_episodes)):
             state = env.reset()
+            if agent is not None:
+                agent.reset()
             done = False
             ep_feat, ep_act, ep_s = [], [], []
 
@@ -71,7 +80,8 @@ def validate_forecaster(n_test_episodes=50, plot_episode=True):
                 norm_s = float(state[0, 25])
                 
                 if agent is not None:
-                    action, _, _ = agent.select_action(state)
+                    out = agent.select_action(state)
+                    action = out[0]
                 else:
                     action = np.random.uniform(-1.0, 1.0, (env.n_reactors, env.actionDim))
                 

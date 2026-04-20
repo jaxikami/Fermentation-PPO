@@ -3,14 +3,18 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import concurrent.futures
+import matplotlib
 from tqdm import tqdm
 import numpy as np
 import multiprocessing
 from collections import deque
 
 from env_config import get_main_reactor_config
-from env_safe import FermentationEnv
+from env_bench import FermentationEnvBench
 from storage_forecaster import StorageForecaster, WINDOW_SIZE, HORIZON, FEATURE_DIM, ACTION_DIM_TOTAL, extract_features
+
+# Always use a headless backend for file-only plots to avoid Tkinter thread shutdown errors.
+matplotlib.use('Agg', force=True)
 
 # Prevent C++ compiler crash on AMD Windows
 torch.backends.cudnn.enabled = False
@@ -24,6 +28,8 @@ def _run_episode(env, agent, epsilon):
     Uses e-greedy exploration (epsilon).
     """
     state_t = env.reset()
+    if agent is not None:
+        agent.reset()
     done = False
 
     ep_features = []
@@ -42,7 +48,8 @@ def _run_episode(env, agent, epsilon):
 
         if agent is not None and np.random.rand() > epsilon:
             with torch.no_grad():
-                action, _, _ = agent.select_action(state_t)
+                out = agent.select_action(state_t)
+                action = out[0]
         else:
             action = np.random.uniform(-1.0, 1.0,
                                        (env.n_reactors, env.actionDim))
@@ -82,7 +89,7 @@ def get_fresh_buffer(n_episodes=200, use_policy=True, provided_agent=None, show_
 
     def _task_worker(eps):
         cfg = get_main_reactor_config()
-        local_env = FermentationEnv(
+        local_env = FermentationEnvBench(
             n_reactors=3, Mmax=cfg['Mmax'],
             max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
         )
@@ -168,14 +175,16 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
 
     provided_agent = None
     try:
-        from agent import PPO_Agent
+        from agent_safe import PPO_Agent
         from env_config import get_main_reactor_config
         cfg = get_main_reactor_config()
-        dummy_env = FermentationEnv(
+        # Use the benchmark environment for data generation — no safety layer or
+        # forecaster feedback loop, giving cleaner physics-representative trajectories.
+        dummy_env = FermentationEnvBench(
             n_reactors=3, Mmax=cfg['Mmax'], max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5'])
         provided_agent = PPO_Agent(dummy_env.stateDim, dummy_env.actionDim, lr_actor=3e-5, lr_critic=1e-4, gamma=0.99,
-                                   K_epochs=20, eps_clip=0.2, entropy_coeff=0.05, latent_dim=dummy_env.actionDim, use_safeguard=True)
-        policy_path = os.path.join("policy", "safe_f.pth")
+                                   K_epochs=20, eps_clip=0.2, entropy_coeff=0.05, latent_dim=dummy_env.actionDim, use_safeguard=False)
+        policy_path = os.path.join("policy", "bench_f.pth")
         if os.path.exists(policy_path):
             sd = torch.load(policy_path, map_location=device,
                             weights_only=True)
@@ -183,12 +192,12 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
             provided_agent.policy_old.load_state_dict(sd)
             provided_agent.policy.eval()
             provided_agent.policy_old.eval()
-            provided_agent.storage_forecaster = None  # don't recurse
+            provided_agent.storage_forecaster = None  # no forecaster in benchmark mode
             if not incremental:
-                print("[Load] Resumed PPO Agent for data generation.")
+                print("[Load] Resumed Benchmark PPO Agent for data generation.")
     except Exception as e:
         if not incremental:
-            print(f"[Warning] Could not initialize PPO Agent: {e}")
+            print(f"[Warning] Could not initialize Benchmark PPO Agent: {e}")
 
     model = StorageForecaster().to(device)
     ckpt_path = os.path.join("policy", "storage_forecaster.pth")
@@ -213,10 +222,11 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
     full_train_loss = []
     full_val_loss = []
     plateau_counter = 0
-    patience = 3 * refresh_interval
+    patience = 2 * refresh_interval
     rel_improvement_thr = 1e-4
     success_count = 0
-    required_success_epochs = 30
+    required_success_epochs = 200
+    success_mae_kg_threshold = 4000.0
     # Burn-in guard: skipped entirely during incremental sessions.
     min_training_epochs = 0 if incremental else 2 * refresh_interval
 
@@ -304,15 +314,15 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
         if best_val_loss == float("inf") or val_loss_ma200 < best_val_loss * (1.0 - rel_improvement_thr):
             best_val_loss = val_loss_ma200
             plateau_counter = 0
-            os.makedirs("policy", exist_ok=True)
-            torch.save(model.state_dict(), ckpt_path)
         elif epoch >= min_training_epochs:
             plateau_counter += 1
         else:
             # Keep counter at zero during the mandatory burn-in period
             plateau_counter = 0
 
-        if avg_val_loss < 5e-5 and epoch >= min_training_epochs:
+        # Success criterion: keep validation MAE below 7,500 kg for 200 consecutive epochs.
+        # (counter resets whenever training data buffer is refreshed).
+        if val_mae_kg < success_mae_kg_threshold and epoch >= min_training_epochs:
             success_count += 1
             if success_count >= required_success_epochs:
                 print(f"[Done] Converged successfully at epoch {epoch}")
@@ -324,6 +334,15 @@ def run_pretraining(epochs=8000, batch_size=2048, n_episodes=500, refresh_interv
             if not incremental:
                 print("[Done] Terminated early due to metric plateau.")
             break
+
+    if future_buffer is not None and not future_buffer.done():
+        future_buffer.cancel()
+    executor.shutdown(wait=True, cancel_futures=True)
+
+    os.makedirs("policy", exist_ok=True)
+    torch.save(model.state_dict(), ckpt_path)
+    if not incremental:
+        print(f"Saved model to {ckpt_path}")
 
     if not incremental:
         import matplotlib.pyplot as plt

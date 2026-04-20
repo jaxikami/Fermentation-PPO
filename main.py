@@ -4,11 +4,12 @@ from utils import (
     plot_evaluation_results,
     plot_training_results
 )
-from agent import PPO_Agent, PPOMemory, device
+from agent_safe import PPO_Agent as SafePPO_Agent, PPOMemory, device
+from agent_bench import PPO_Agent as BenchPPO_Agent
 from env_safe import FermentationEnv
 from env_config import get_main_reactor_config
 from env_bench import FermentationEnvBench
-from train_forecaster import run_pretraining
+from storage_forecaster import extract_features
 from collections import deque
 import tqdm
 import numpy as np
@@ -30,14 +31,6 @@ MODEL_PATH = os.path.join(
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
 EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
-
-# Periodically retrain the Storage Forecaster to adapt to the evolving policy.
-# Set to 0 to disable incremental retraining entirely.
-# Initial stabilization period before beginning fine-tuning
-FORECASTER_RETRAIN_START = 1000
-FORECASTER_RETRAIN_INTERVAL = 0    # disabled
-FORECASTER_INCREMENTAL_EPOCHS = 200  # gradient epochs per incremental session
-
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     """
@@ -152,7 +145,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                         0.0, NOISE_STD, size=env.n_reactors)
 
             with torch.no_grad():
-                action, _, _ = agent.select_action(observed_state)
+                action, _, _, _ = agent.select_action(observed_state)
 
             noisy_action = action.copy()
             # Inject actuator noise onto feed and product lines (Multiplicative to physical flow)
@@ -276,12 +269,12 @@ def train():
 
     # ---------------- PPO and scheduler hyperparameters ----------------
     update_timestep = int(env.max_steps / env.control_action_interval) * 5
-    K_epochs = 20
+    K_epochs = 10
     eps_clip = 0.2
     gamma = 0.99
-    lr_actor_init = 3e-5
-    lr_actor_min = 1e-5
-    lr_critic_init = 1e-4
+    lr_actor_init = 1e-5
+    lr_actor_min = 3e-6
+    lr_critic_init = 5e-5
     initial_entropy = 0.05
     min_entropy = 1e-5
     LR_T_0 = 2000
@@ -294,18 +287,32 @@ def train():
     no_improve_count = 0
 
     # ---------------- Agent and memory ----------------
-    agent = PPO_Agent(
-        env.stateDim,
-        env.actionDim,
-        lr_actor_init,
-        lr_critic_init,
-        gamma,
-        K_epochs,
-        eps_clip,
-        initial_entropy,
-        latent_dim=env.actionDim,
-        use_safeguard=not RUN_BASELINE
-    )
+    AgentClass = BenchPPO_Agent if RUN_BASELINE else SafePPO_Agent
+    if RUN_BASELINE:
+        agent = AgentClass(
+            env.stateDim,
+            env.actionDim,
+            lr_actor_init,
+            lr_critic_init,
+            gamma,
+            K_epochs,
+            eps_clip,
+            initial_entropy,
+            latent_dim=env.actionDim,
+        )
+    else:
+        agent = AgentClass(
+            env.stateDim,
+            env.actionDim,
+            lr_actor_init,
+            lr_critic_init,
+            gamma,
+            K_epochs,
+            eps_clip,
+            initial_entropy,
+            latent_dim=env.actionDim,
+            use_safeguard=True,
+        )
     memory = PPOMemory()
 
     # ---------------- LR scheduler ----------------
@@ -362,13 +369,19 @@ def train():
 
         while not done:
             # 1) Agent action selection.
-            action, latent_z, log_prob = agent.select_action(state)
+            action, latent_z, log_prob, state_aug = agent.select_action(state)
             episode_safe_actions.append(action)
 
             # 2) Store rollout experience.
-            memory.states.append(state)
+            memory.states.append(state_aug)
             memory.actions.append(latent_z)
             memory.logprobs.append(np.atleast_1d(log_prob))
+            memory.safe_actions.append(action)
+            
+            if not RUN_BASELINE:
+                feat = extract_features(state).squeeze(0).numpy()
+                s_mass = state[0, 25]  # norm_S
+                agent.store_sf_transition(feat, action.flatten(), s_mass)
 
             # 3) Environment step with mapped physical action.
             state, reward, done, info = env.step(action)
@@ -478,31 +491,6 @@ def train():
                       f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
-        # Periodic incremental forecaster retrain to adapt to the evolving policy.
-        # Runs silently (incremental=True) so it does not block the tqdm progress bar.
-        if (not RUN_BASELINE
-                and FORECASTER_RETRAIN_INTERVAL > 0
-                and episode >= FORECASTER_RETRAIN_START
-                and episode % FORECASTER_RETRAIN_INTERVAL == 0
-                and agent.storage_forecaster is not None):
-            print(
-                f"\n[Forecaster] Incremental retrain triggered at episode {episode}...")
-            run_pretraining(
-                incremental=True,
-                incremental_epochs=FORECASTER_INCREMENTAL_EPOCHS,
-                load=True,
-            )
-            # Reload the freshly fine-tuned weights into the live agent.
-            sf_path = os.path.join("policy", "storage_forecaster.pth")
-            if os.path.exists(sf_path):
-                from storage_forecaster import StorageForecaster
-                new_sf = StorageForecaster().to(device)
-                new_sf.load_state_dict(
-                    torch.load(sf_path, map_location=device, weights_only=True))
-                new_sf.eval()
-                agent.storage_forecaster = new_sf
-                print("[Forecaster] Weights refreshed in live agent.")
-
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     torch.save(agent.policy.state_dict(), MODEL_PATH)
     plot_training_results(all_rewards, full_comp_history,
@@ -530,18 +518,32 @@ def evaluate_only():
     )
 
     # Create agent with the same architecture and hparams as training.
-    agent = PPO_Agent(
-        env.stateDim,
-        env.actionDim,
-        lr_actor=3e-5,
-        lr_critic=1e-4,
-        gamma=0.99,
-        K_epochs=20,
-        eps_clip=0.2,
-        entropy_coeff=0.05,
-        latent_dim=env.actionDim,
-        use_safeguard=not RUN_BASELINE
-    )
+    AgentClass = BenchPPO_Agent if RUN_BASELINE else SafePPO_Agent
+    if RUN_BASELINE:
+        agent = AgentClass(
+            env.stateDim,
+            env.actionDim,
+            lr_actor=3e-5,
+            lr_critic=1e-4,
+            gamma=0.99,
+            K_epochs=20,
+            eps_clip=0.2,
+            entropy_coeff=0.05,
+            latent_dim=env.actionDim,
+        )
+    else:
+        agent = AgentClass(
+            env.stateDim,
+            env.actionDim,
+            lr_actor=3e-5,
+            lr_critic=1e-4,
+            gamma=0.99,
+            K_epochs=20,
+            eps_clip=0.2,
+            entropy_coeff=0.05,
+            latent_dim=env.actionDim,
+            use_safeguard=True,
+        )
 
     if not os.path.exists(MODEL_PATH):
         raise FileNotFoundError(

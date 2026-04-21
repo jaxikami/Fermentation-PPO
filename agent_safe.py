@@ -452,7 +452,14 @@ class PPO_Agent:
                     at_upper_bound = (a_var.data >= 0.9999) & (grad > 0)
                     grad[at_lower_bound | at_upper_bound] = 0.0
 
-                    grad_norm = grad.norm(dim=-1, keepdim=True)
+                    # Per-dimension sign-based stepping: each active action dimension
+                    # advances by a full step independently. This prevents high-capacity
+                    # dimensions (e.g., LF in Reactor 2, which has 4× flow rate) from
+                    # monopolizing the L2-normalized gradient direction and starving
+                    # lower-capacity dims (C5) of gradient signal. With sign-based
+                    # stepping, LF and C5 each receive the full step_tensor displacement
+                    # per iteration regardless of their gradient magnitude ratio.
+                    grad_dir = grad.sign()
 
                     # Adaptive step sizing: bigger updates for very unsafe points,
                     # smaller updates near the decision boundary, with decay by step.
@@ -460,9 +467,6 @@ class PPO_Agent:
                     severity_scale = 0.35 + 1.65 * unsafe_ratio
                     decay = 1.0 / np.sqrt(step + 1.0)
 
-                    # Keep directional normalization, but modulate magnitude by gradient
-                    # strength so we don't force identical jump lengths every iteration.
-                    grad_dir = grad / (grad_norm + 1e-8)
                     step_tensor = lr * severity_scale * decay
                     a_new = a_var.data + step_tensor * grad_dir
                     a_new = torch.clamp(a_new, -1.0, 1.0)

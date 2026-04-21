@@ -81,7 +81,7 @@ class ActionProjectionNetwork(nn.Module):
 
         # Classifier head: single logit → p(safe)
         self.classifier_head = nn.Linear(latent_dim, 1)
-        
+
         # Margin head: predicts continuous distance to the nearest physical constraint limit
         self.margin_head = nn.Linear(latent_dim, 1)
 
@@ -157,12 +157,16 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     # lower start LR, gentler decay envelope, and stronger L2 regularization.
     initial_lr = 5e-4
     weight_decay = 1e-4
-    optimizer = optim.Adam(model.parameters(), lr=initial_lr, weight_decay=weight_decay)
+    optimizer = optim.Adam(
+        model.parameters(), lr=initial_lr, weight_decay=weight_decay)
 
     # Uses Binary Cross-Entropy with Logits to process raw model logits,
     # ensuring numerical stability through internal sigmoid application.
+    # No pos_weight needed — class balance is handled at the data level:
+    # am_data_gen.py generates a 55% safe / 45% unsafe split, which gives
+    # the model sufficient safe-side exposure without requiring loss reweighting.
     bce_loss = nn.BCEWithLogitsLoss()
-    
+
     # Smooth L1 Loss for training the continuous physics margin prediction head.
     margin_loss = nn.SmoothL1Loss()
 
@@ -192,17 +196,17 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     margin_focus_epochs = 8000
 
     # Stopping thresholds
-    early_stop_threshold = 0.995    # Maintain accuracy > 99.5%
+    early_stop_threshold = 0.990    # Target 98% overall accuracy
     required_success_per_buffer = 8000  # For 8000 consecutive epochs
     buffer_success_count = 0
 
     # Anti-stall plateau tracking
     best_moving_avg = float('inf')
     plateau_counter = 0
-    patience = 5000
+    patience = 3000
     window_size = 200
     improvement_threshold = 1e-4
-    min_training = 15000
+    min_training = 5000
 
     pbar = tqdm(range(epochs), desc="Training Safety Classifier")
 
@@ -254,7 +258,8 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
             b_s = b_s_raw[batch_idx]       # [batch, n_reactors, state_dim]
             b_a = b_a_raw[batch_idx]       # [batch, n_reactors, action_dim]
             b_y = b_labels[batch_idx]      # [batch] — 1.0 safe, 0.0 unsafe
-            b_m = b_margins[batch_idx]     # [batch] — continuous physical margin
+            # [batch] — continuous physical margin
+            b_m = b_margins[batch_idx]
 
             optimizer.zero_grad()
 

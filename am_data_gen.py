@@ -341,17 +341,23 @@ def get_fresh_batch_dataset(num_samples, bias=0.8):
     Build one synthetic training batch for the safety boundary classifier
     with a 55% safe / 45% unsafe split:
 
-    Safe (55%):
-      - 25% regular safe   — states drawn from the general operational volume,
-                             no proximity to any physical constraint.
-      - 30% near-boundary safe — states close to overflow, underflow, or storage
-                             limits, but actions that keep the system safe.
+        Safe (55%):
+            - 25% regular safe       — states from the general operational volume,
+                                       far from any physical constraint.
+            - 30% near-boundary safe — states close to overflow, underflow, or
+                                       storage limits, but with actions that keep
+                                       the system safe.
 
-    Unsafe (45%):
-      - Randomly distributed across single-reactor and multi-reactor constraint
-        violations (overflow, underflow, storage overflow, and combinations).
-        No fixed sub-category split is enforced; natural generation bias controls
-        the mixture.
+        Unsafe (45%):
+            - Randomly distributed across single-reactor and multi-reactor constraint
+              violations (overflow, underflow, storage overflow, and combinations).
+              No fixed sub-category split is enforced; natural generation bias
+              controls the mixture.
+
+    The 55/45 split gives the classifier enough safe-side exposure to learn a
+    precise boundary without defaulting to an unsafe prior. Projection quality
+    (gradient direction) is governed separately by the sign-based gradient update
+    in the projection loop and is independent of this class ratio.
 
     Args:
         num_samples (int): Total number of samples to generate.

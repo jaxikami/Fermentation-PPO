@@ -146,17 +146,24 @@ def project_to_safe(model, state, action, max_steps=200, lr=0.25, threshold=0.85
                 at_upper_bound = (a_var.data >= 0.9999) & (grad > 0)
                 grad[at_lower_bound | at_upper_bound] = 0.0
 
-                grad_norm = grad.norm(dim=-1, keepdim=True)
+                # Per-dimension sign-based stepping: each active action dimension
+                # advances by a full step independently. This prevents high-capacity
+                # dimensions (e.g., LF in Reactor 2, which has 4× flow rate) from
+                # monopolizing the L2-normalized gradient direction and starving
+                # lower-capacity dims (C5) of gradient signal — which is specifically
+                # what caused Stage 1 overflow projection to fail while Stage 3 tests
+                # (single active dim) passed. With sign-based stepping, both LF and C5
+                # receive the full step_tensor displacement per iteration.
+                grad_dir = grad.sign()
 
                 unsafe_ratio = max(0.0, (threshold - p_min) / max(threshold, 1e-6))
                 severity_scale = 0.35 + 1.65 * unsafe_ratio
                 decay = 1.0 / np.sqrt(step + 1.0)
 
-                grad_dir = grad / (grad_norm + 1e-8)
                 step_tensor = lr * severity_scale * decay
                 a_new = a_var.data + step_tensor * grad_dir
                 a_new = torch.clamp(a_new, -1.0, 1.0)
-                
+
                 # Freeze actions for samples that have collectively reached safety threshold
                 safe_mask = (p >= threshold).unsqueeze(-1).unsqueeze(-1)
                 a = torch.where(safe_mask, a_var.data, a_new)

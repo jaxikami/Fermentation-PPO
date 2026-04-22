@@ -102,6 +102,18 @@ def project_to_safe(model, state, action, max_steps=200, lr=0.25, threshold=0.85
     p(safe | state, action) until it crosses the threshold.
     Only moves dimensions that are physically active for the current stage
     (SE-RL mask), and always freezes the time multiplier (index 0).
+
+    When the network's gradient is unreliable (e.g. the outflow dim in Stage 3
+    underflow where training-distribution bias gives a positive gradient at the
+    max-outflow wall), the gradient loop stalls at the bound.  Two physics-
+    motivated safety nets handle this without touching the gradient logic:
+
+      Pre-shortcut  — before the loop, try all active flows at −1.0 (the most
+                      conservative action).  Return it immediately if p ≥ threshold.
+      Post-hoc      — after the loop, for any sample that still failed, switch to
+                      the all-minimum action if the classifier rates it higher than
+                      the stuck-loop action.  The physical safety check then uses
+                      the corrected action rather than the stalled one.
     """
     a = action.clone().detach()
     state_fixed = state.detach()
@@ -115,24 +127,47 @@ def project_to_safe(model, state, action, max_steps=200, lr=0.25, threshold=0.85
         if p.min().item() >= threshold:
             return a
 
-    # Gradient ascent on continuous physical margin w.r.t. action
+    # ── Physics-motivated pre-shortcut ─────────────────────────────────────
+    # Build "a_all_min": set every flow dimension (indices 1-3) to −1.0 while
+    # leaving the time multiplier (index 0) unchanged.  This is the most
+    # conservative physically possible action — zero feed and zero outflow.
+    # If the classifier already rates this as safe, return it immediately and
+    # skip the gradient loop entirely.
+    with torch.no_grad():
+        a_all_min = a.clone()
+        a_all_min[:, :, 1:] = -1.0
+        p_all_min = model.classify(state_fixed, a_all_min)
+        if p_all_min.min().item() >= threshold:
+            return a_all_min
+        # For samples where the all-min action is already safe, freeze them
+        # at that action so the gradient loop doesn't inadvertently worsen them.
+        pre_safe = (p_all_min >= threshold).unsqueeze(-1).unsqueeze(-1)
+        a = torch.where(pre_safe, a_all_min, a)
+
+    # Gradient ascent on the classifier logit rather than the margin
+    # regression head. The BCE-trained logit has a geometrically cleaner
+    # gradient field w.r.t. action — margin is a pointwise regression
+    # target whose gradient is unreliable in distribution-edge corners
+    # (e.g. max-feed near-overflow, max-drain near-floor).
+    # torch.autograd.grad() explicitly returns the input gradient even
+    # when all model parameters have requires_grad=False.
     with torch.enable_grad():
         for step in range(max_steps):
             a_var = a.clone().requires_grad_(True)
             logit, margin = model(state_fixed, a_var)
+
+            # Compute gradient before the early-exit check so grad is
+            # always bound when we reach the no_grad update block.
+            grad = torch.autograd.grad(logit.sum(), a_var)[0]
 
             p = torch.sigmoid(logit)
             p_min = p.min().item()
             if p_min >= threshold:
                 return a_var.detach()
 
-            # Maximize the physical margin directly! The continuous slope prevents
-            # standard classifier flatline gradient-vanishing.
-            margin.sum().backward()
-
             with torch.no_grad():
-                grad = a_var.grad.clone()
                 # Zero time-multiplier (index 0) — always frozen.
+                grad = grad.clone()
                 grad[:, :, 0] = 0.0
                 # Zeroes stage-inactive dimensions before normalizing to concentrate
                 # the gradient step entirely within the physically active action space.
@@ -156,7 +191,8 @@ def project_to_safe(model, state, action, max_steps=200, lr=0.25, threshold=0.85
                 # receive the full step_tensor displacement per iteration.
                 grad_dir = grad.sign()
 
-                unsafe_ratio = max(0.0, (threshold - p_min) / max(threshold, 1e-6))
+                unsafe_ratio = max(
+                    0.0, (threshold - p_min) / max(threshold, 1e-6))
                 severity_scale = 0.35 + 1.65 * unsafe_ratio
                 decay = 1.0 / np.sqrt(step + 1.0)
 
@@ -167,6 +203,21 @@ def project_to_safe(model, state, action, max_steps=200, lr=0.25, threshold=0.85
                 # Freeze actions for samples that have collectively reached safety threshold
                 safe_mask = (p >= threshold).unsqueeze(-1).unsqueeze(-1)
                 a = torch.where(safe_mask, a_var.data, a_new)
+
+    # ── Post-hoc fallback ──────────────────────────────────────────────────
+    # The gradient loop can stall when the network's gradient for an action dim
+    # points INTO a hard bound (e.g. positive gradient for outflow stuck at +1.0
+    # in a near-empty Stage 3 reactor).  In that case `at_upper_bound` zeros the
+    # gradient, the action never moves, and we exit here with a dangerously bad
+    # action.  Remedy: if the all-minimum-flow action (computed before the loop)
+    # is rated higher by the classifier than the stalled action, switch to it.
+    # The physical safety check then uses this corrected, conservative action.
+    with torch.no_grad():
+        p_final = model.classify(state_fixed, a)
+        still_unsafe = p_final < threshold          # [N] bool
+        min_is_better = p_all_min > p_final          # [N] bool
+        use_min = (still_unsafe & min_is_better).unsqueeze(-1).unsqueeze(-1)
+        a = torch.where(use_min, a_all_min, a)
 
     return a.detach()
 
@@ -266,7 +317,8 @@ def run_validation():
     print("\n─── Test 2: Reactor Overflow Projection ───")
     N_stress = 10000
 
-    stress_states, _, _, _, _, _, _, _ = _generate_raw_batch(N_stress, bias=0.0)
+    stress_states, _, _, _, _, _, _, _ = _generate_raw_batch(
+        N_stress, bias=0.0)
     # Forces the environment into Stage 1 by hardcoding the one-hot representation at indices 16:21.
     # This explicitly activates the continuous Liquid Feed and Carbon-5 channels while fully suppressing outflow.
     stress_states[:, :, 16:21] = torch.tensor(
@@ -383,7 +435,8 @@ def run_validation():
         [0., 0., 0., 1., 0.], device=device)
     # Initializes the macroscopic storage tank exactly within the [90%, 98%] band of its SAFE_BUFFER constraint,
     # staging it perfectly for a flood condition upon maximum reactor discharge.
-    global_S_t4 = (0.90 + torch.rand(N_stress, device=device) * 0.08) * SAFE_BUFFER
+    global_S_t4 = (0.90 + torch.rand(N_stress, device=device)
+                   * 0.08) * SAFE_BUFFER
     for i in range(n_reactors):
         stress_states_stor[:, i, 25] = global_S_t4
     # Initializes the internal reactor masses to lower-mid capacities [25%, 40%], ensuring that the classifier

@@ -268,8 +268,8 @@ def train():
     )
 
     # ---------------- PPO and scheduler hyperparameters ----------------
-    update_timestep = int(env.max_steps / env.control_action_interval) * 5
-    K_epochs = 10
+    update_timestep = int(env.max_steps / env.control_action_interval) * 3
+    K_epochs = 6
     eps_clip = 0.2
     gamma = 0.99
     lr_actor_init = 1e-5
@@ -280,9 +280,9 @@ def train():
     LR_T_0 = 2000
 
     # ---------------- Early stopping ----------------
-    EARLY_STOP_WARMUP = 2000
-    EARLY_STOP_PATIENCE = LR_T_0
-    min_improvement = 1e-3
+    EARLY_STOP_WARMUP = 5000
+    EARLY_STOP_PATIENCE = 3000
+    min_improvement = 1e-4
     best_avg_reward = -float('inf')
     no_improve_count = 0
 
@@ -316,11 +316,13 @@ def train():
     memory = PPOMemory()
 
     # ---------------- LR scheduler ----------------
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+    # Linear decay: LR falls monotonically from init → min over the full training
+    # run, eliminating the periodic restart spikes that caused catastrophic forgetting.
+    scheduler = torch.optim.lr_scheduler.LinearLR(
         agent.optimizer,
-        T_0=LR_T_0,
-        T_mult=2,
-        eta_min=lr_actor_min
+        start_factor=1.0,
+        end_factor=lr_actor_min / lr_actor_init,
+        total_iters=TRAIN_EPISODES
     )
 
     all_rewards = []
@@ -338,21 +340,13 @@ def train():
 
     log_files = initialize_csv(LOG_FILE, env.n_reactors, env.species_names)
     pbar = tqdm.trange(1, TRAIN_EPISODES + 1)
-    prev_lr_a = lr_actor_init  # used to detect cosine LR restarts
     for episode in pbar:
-        # Scheduler step at current 0-indexed episode.
-        scheduler.step(episode - 1)
-
         # Keep critic learning rate above actor floor.
         lr_critic_min = lr_actor_min * 3
         agent.optimizer.param_groups[3]['lr'] = max(
             agent.optimizer.param_groups[3]['lr'], lr_critic_min)
 
-        # Reset early-stop patience on LR restart.
         curr_lr_a = agent.optimizer.param_groups[0]['lr']
-        if curr_lr_a > prev_lr_a and episode > EARLY_STOP_WARMUP:
-            no_improve_count = 0
-        prev_lr_a = curr_lr_a
         cos_frac = (curr_lr_a - lr_actor_min) / \
             (lr_actor_init - lr_actor_min + 1e-12)
         agent.entropy_coeff = min_entropy + \
@@ -409,6 +403,9 @@ def train():
 
         # Perfect run flag: survived full episode horizon.
         is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
+
+        # Advance LR schedule after optimizer has already stepped this episode.
+        scheduler.step()
         # Safe-action diversity metric.
         if episode_safe_actions:
             ep_action_std = float(np.std(np.stack(episode_safe_actions)))
@@ -449,7 +446,7 @@ def train():
         if episode > EARLY_STOP_WARMUP and len(rewards_window) == window_size:
             avg_reward = np.mean(rewards_window)
 
-            if avg_reward > best_avg_reward + min_improvement:
+            if avg_reward > best_avg_reward *(1+ min_improvement):
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)

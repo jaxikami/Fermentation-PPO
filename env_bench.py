@@ -396,9 +396,8 @@ class FermentationEnvBench:
         reward_coef = 0.5
         prod_reward = reward_coef * (total_harvested_eth / 1e7)
 
-        barrier_coef = 0.005
-        spike_coef = 0.1
-        total_target_eth = 0.0
+        barrier_coef = 0.001
+        spike_coef = 0.005
         barrier_sum = np.zeros(self.n_reactors)
         spike_sum = np.zeros(self.n_reactors)
         constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
@@ -410,7 +409,7 @@ class FermentationEnvBench:
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
 
-            if 0.98 < m_ratio < 1.0:
+            if 0.99 < m_ratio < 1.0:
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
@@ -421,9 +420,9 @@ class FermentationEnvBench:
                 violated_constraints.add(1)
 
             kg_above_floor = self.M[i] - 10.0
-            if 0.0 < kg_above_floor < 500.0:
+            if 0.0 < kg_above_floor < 200.0:
                 barrier_sum[i] += barrier_coef * \
-                    (-np.log(kg_above_floor / 500.0 + 1e-6))
+                    (-np.log(kg_above_floor / 200.0 + 1e-6))
             elif self.M[i] < 9.99:
                 spike_sum[i] += spike_coef * \
                     (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
@@ -433,7 +432,7 @@ class FermentationEnvBench:
                 violated_constraints.add(2)
 
         # Central Hub Boundaries (Global penalty, spread evenly)
-        storage_warning_band = 0.02 * self.S_max
+        storage_warning_band = 0.01 * self.S_max
         storage_underflow_violation = max(
             0.0, (self.S_min - self.S_mass) / self.S_max)
         storage_overflow_violation = max(
@@ -454,7 +453,7 @@ class FermentationEnvBench:
             violated_constraints.add(3)
 
         s_ratio = self.S_mass / self.S_max
-        if 0.98 < s_ratio < 1.0:
+        if 0.99 < s_ratio < 1.0:
             global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
         elif self.S_mass >= self.S_max:
             global_spike += spike_coef * \

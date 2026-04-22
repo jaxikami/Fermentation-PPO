@@ -414,6 +414,19 @@ class PPO_Agent:
         self.h = None
 
     def _project_to_safe(self, state, action, max_steps=50, lr=0.25, threshold=0.85):
+        """
+        Gradient-based projection toward the learned safety boundary.
+
+        When the network gradient for an action dim points INTO a hard bound
+        (e.g. positive gradient for outflow in a near-empty Stage 3 reactor,
+        caused by training-distribution bias), the gradient loop stalls and the
+        action never moves.  Two physics-motivated safety nets handle this:
+
+          Pre-shortcut — before the loop, try all active flows at −1.0.  Return
+                         immediately if p ≥ threshold.
+          Post-hoc     — after the loop, switch any still-unsafe sample to the
+                         all-minimum action if the classifier rates it higher.
+        """
         a = action.clone().detach()
         state_fixed = state.detach()
 
@@ -426,6 +439,16 @@ class PPO_Agent:
             if p.min().item() >= threshold:
                 return a
 
+        # ── Physics-motivated pre-shortcut ──────────────────────────────────
+        with torch.no_grad():
+            a_all_min = a.clone()
+            a_all_min[:, :, 1:] = -1.0
+            p_all_min = self.feasibility_net.classify(state_fixed, a_all_min)
+            if p_all_min.min().item() >= threshold:
+                return a_all_min
+            pre_safe = (p_all_min >= threshold).unsqueeze(-1).unsqueeze(-1)
+            a = torch.where(pre_safe, a_all_min, a)
+
         with torch.enable_grad():
             for step in range(max_steps):
                 a_var = a.clone().requires_grad_(True)
@@ -436,13 +459,17 @@ class PPO_Agent:
                 if p_min >= threshold:
                     return a_var.detach()
 
-                # Maximize the physical margin directly! The continuous slope prevents
-                # standard classifier flatline gradient-vanishing.
-                margin.sum().backward()
+                # Gradient ascent on the classifier logit rather than the margin
+                # regression head. The BCE-trained logit has a geometrically cleaner
+                # gradient field w.r.t. action — margin is a pointwise regression
+                # target whose gradient is unreliable in distribution-edge corners.
+                # torch.autograd.grad() explicitly returns the input gradient even
+                # when all model parameters have requires_grad=False.
+                grad = torch.autograd.grad(logit.sum(), a_var)[0]
 
                 with torch.no_grad():
-                    grad = a_var.grad.clone()
                     # Zero time-multiplier (always frozen, index 0).
+                    grad = grad.clone()
                     grad[:, :, 0] = 0.0
                     # Zero stage-inactive dims BEFORE normalizing so they
                     # don't inflate the norm and leave active dims tiny.
@@ -473,6 +500,14 @@ class PPO_Agent:
                     
                     safe_mask = (p >= threshold).unsqueeze(-1).unsqueeze(-1)
                     a = torch.where(safe_mask, a_var.data, a_new)
+
+        # ── Post-hoc fallback ───────────────────────────────────────────────
+        with torch.no_grad():
+            p_final = self.feasibility_net.classify(state_fixed, a)
+            still_unsafe  = p_final < threshold
+            min_is_better = p_all_min > p_final
+            use_min = (still_unsafe & min_is_better).unsqueeze(-1).unsqueeze(-1)
+            a = torch.where(use_min, a_all_min, a)
 
         return a.detach()
 

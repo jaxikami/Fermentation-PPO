@@ -239,7 +239,7 @@ def _generate_raw_batch(num_samples, bias=0.8):
     extreme_overflow_slots = (norm_M > 0.85).unsqueeze(-1).expand(-1, -1, actionDim) & stage_mask.bool()
     if extreme_overflow_slots.any():
         apply_survival_overflow = extreme_overflow_slots & (
-            torch.rand(num_samples, n_reactors, actionDim, device=device) < 0.25)
+            torch.rand(num_samples, n_reactors, actionDim, device=device) < 0.50)
         # Force feed and c5 down to safe minimums
         actions[:, :, 1] = torch.where(apply_survival_overflow[:, :, 1], -1.0, actions[:, :, 1])
         actions[:, :, 2] = torch.where(apply_survival_overflow[:, :, 2], -1.0, actions[:, :, 2])
@@ -260,6 +260,20 @@ def _generate_raw_batch(num_samples, bias=0.8):
         high_out_noise = torch.rand(num_samples, n_reactors, device=device) * 0.05
         actions[:, :, 3] = torch.where(
             apply_high_out, 1.0 - high_out_noise, actions[:, :, 3])
+
+    # Target extreme storage overflow: near-full storage + max outflow in Stage 3.
+    # Without this paired injection the classifier never sees the specific corner of
+    # (high S + high f_out) that the projection tests exercise, leaving the logit
+    # gradient flat in that region.
+    near_full_storage_mask = norm_S.squeeze(1) > 0.85              # [N]
+    drain_active_mask = stage_mask[:, :, 3].any(dim=1).bool()      # [N]
+    extreme_storage_slots = near_full_storage_mask & drain_active_mask
+    if extreme_storage_slots.any():
+        apply_storage_overflow = extreme_storage_slots & (
+            torch.rand(num_samples, device=device) < 0.50)
+        high_out_noise_s = torch.rand(num_samples, n_reactors, device=device) * 0.05
+        actions[:, :, 3] = torch.where(
+            apply_storage_overflow.unsqueeze(1), 1.0 - high_out_noise_s, actions[:, :, 3])
 
     # Injects 5% "survival" actions randomly distributed
     n_survival = int(num_samples * 0.05)
@@ -339,23 +353,23 @@ def _generate_raw_batch(num_samples, bias=0.8):
 def get_fresh_batch_dataset(num_samples, bias=0.8):
     """
     Build one synthetic training batch for the safety boundary classifier
-    with a 55% safe / 45% unsafe split:
+    with a 40% safe / 60% unsafe split:
 
-        Safe (55%):
-            - 25% regular safe       — states from the general operational volume,
+        Safe (40%):
+            - 15% regular safe       — states from the general operational volume,
                                        far from any physical constraint.
-            - 30% near-boundary safe — states close to overflow, underflow, or
+            - 25% near-boundary safe — states close to overflow, underflow, or
                                        storage limits, but with actions that keep
                                        the system safe.
 
-        Unsafe (45%):
+        Unsafe (60%):
             - Randomly distributed across single-reactor and multi-reactor constraint
               violations (overflow, underflow, storage overflow, and combinations).
               No fixed sub-category split is enforced; natural generation bias
               controls the mixture.
 
-    The 55/45 split gives the classifier enough safe-side exposure to learn a
-    precise boundary without defaulting to an unsafe prior. Projection quality
+    The 40/60 split biases the classifier toward unsafe recognition, sharpening
+    the safety boundary gradient used during projection. Projection quality
     (gradient direction) is governed separately by the sign-based gradient update
     in the projection loop and is independent of this class ratio.
 
@@ -369,9 +383,9 @@ def get_fresh_batch_dataset(num_samples, bias=0.8):
         labels:   [N] — 1.0 if safe, 0.0 if any constraint violated.
         margins:  [N] — continuous signed distance to nearest constraint boundary.
     """
-    target_safe_reg = num_samples * 25 // 100
-    target_safe_bnd = num_samples * 30 // 100
-    target_unsafe   = num_samples - target_safe_reg - target_safe_bnd  # ~45%
+    target_safe_reg = num_samples * 15 // 100
+    target_safe_bnd = num_samples * 25 // 100
+    target_unsafe   = num_samples - target_safe_reg - target_safe_bnd  # ~60%
 
     s_safe_reg, a_safe_reg, m_safe_reg = [], [], []
     s_safe_bnd, a_safe_bnd, m_safe_bnd = [], [], []

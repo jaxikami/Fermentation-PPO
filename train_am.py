@@ -163,8 +163,8 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     # Uses Binary Cross-Entropy with Logits to process raw model logits,
     # ensuring numerical stability through internal sigmoid application.
     # No pos_weight needed — class balance is handled at the data level:
-    # am_data_gen.py generates a 55% safe / 45% unsafe split, which gives
-    # the model sufficient safe-side exposure without requiring loss reweighting.
+    # am_data_gen.py generates a 40% safe / 60% unsafe split, biasing the
+    # classifier toward unsafe recognition to sharpen the boundary gradient.
     bce_loss = nn.BCEWithLogitsLoss()
 
     # Smooth L1 Loss for training the continuous physics margin prediction head.
@@ -203,10 +203,10 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     # Anti-stall plateau tracking
     best_moving_avg = float('inf')
     plateau_counter = 0
-    patience = 3000
+    patience = 5000
     window_size = 200
     improvement_threshold = 1e-4
-    min_training = 5000
+    min_training = 15000
 
     pbar = tqdm(range(epochs), desc="Training Safety Classifier")
 

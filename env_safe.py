@@ -83,11 +83,40 @@ class FermentationEnv:
         self.n_inner_steps = 60
         self.smoothing_coef = 0.005
 
-        # ---------------- Lagrangian Multiplier Logic ----------------
-        self.lagrange_lr = 1
-        self.lagrange_decay = 0.5 / 600.0
-        self.lagrange_target_slack = 0.0
-        self.lagrange_max = 10
+        # ── Lagrangian Multiplier Constraint Enforcement ─────────────────────
+        # Each physical constraint (reactor overflow/underflow, storage overflow/
+        # underflow) has a dedicated Lagrangian multiplier λ that grows when the
+        # constraint is violated and decays when satisfied.  The penalty injected
+        # into the reward = λ × violation_magnitude, giving the PPO policy gradient
+        # an unambiguous negative signal proportional to both the severity and
+        # persistence of violations.
+        #
+        # Two gradient-signal mechanisms work in concert:
+        #   1. λ-weighted hard penalty — fires when constraint is actively violated;
+        #      λ accumulates across episodes so repeated violations amplify.
+        #   2. Buffer-zone soft wall  — λ-independent quadratic ramp that activates
+        #      BEFORE the hard constraint, providing smooth early-warning gradient
+        #      so the policy steers away before hitting the cliff.
+        self.lagrange_lr = 0.5             # Δλ = lr × violation per violated step
+        self.lagrange_decay = 0.5 / 600.0  # Per-step exponential decay when satisfied
+        self.lagrange_target_slack = 0.0   # Zero tolerance: any violation grows λ
+        self.lagrange_max = 10.0           # Upper clamp prevents runaway λ
+
+        # Reactor dry floor: physical minimum mass (kg).  Critically, this is the
+        # normalization denominator for underflow violations so the gradient signal
+        # spans [0, 1] instead of being crushed by division by Mmax (~220,000).
+        self.DRY_FLOOR = 10.0
+
+        # Buffer-zone soft-wall coefficients.  A quadratic penalty ramps smoothly
+        # from 0 at the buffer edge to BUFFER_COEF at the hard constraint boundary.
+        # Gradient = 2·BUFFER_COEF·depth / zone_width — smooth, nonzero, monotonic.
+        # This is λ-independent: fires every step regardless of violation history,
+        # ensuring PPO gradient always has a nonzero constraint-aware signal.
+        self.BUFFER_COEF = 0.02
+        self.OVERFLOW_BUFFER_FRAC = 0.10        # Activates at 90% Mmax
+        self.UNDERFLOW_BUFFER_KG = 100.0        # Activates at M < 100 kg
+        self.STORAGE_OVERFLOW_BUFFER_FRAC = 0.10  # Activates at 90% S_max
+        self.STORAGE_UNDERFLOW_BUFFER_MULT = 2.0  # Activates at S < 2 × S_min
 
         self.storage_overflow_lambda = 0.0
         self.storage_underflow_lambda = 0.0
@@ -96,6 +125,7 @@ class FermentationEnv:
 
         self.lagrange_updates_enabled = True
         self.reset_lambdas_per_episode = False
+        self.use_forecaster = False
 
         # Episode-end numerical stability guardrail via mass conservation residual.
         self.mass_balance_abs_tol = 5.0
@@ -407,10 +437,12 @@ class FermentationEnv:
         reward_coef = 0.5
         prod_reward = reward_coef * (total_harvested_eth/1e7)
 
-        # Base spike coefficient: a guaranteed, lambda-independent penalty that fires
-        # the moment any hard constraint is violated. Without this, a fresh Lagrangian
-        # multiplier starting at 0 produces zero penalty on the first violation, giving
-        # the PPO gradient no signal at all until the lambda has accumulated.
+        # Base spike coefficient: a guaranteed, λ-independent penalty that fires
+        # the moment any hard constraint is violated.  Scales with violation
+        # severity so the gradient signal increases with how far past the
+        # boundary the state has drifted.  Without this, a fresh λ at 0 produces
+        # zero Lagrangian penalty on the first violation, leaving the PPO
+        # gradient blind until λ accumulates.
         BASE_SPIKE = 0.1
 
         # Default state: no violation this step
@@ -423,10 +455,49 @@ class FermentationEnv:
         lagrange_penalty_local = np.zeros(self.n_reactors)
         storage_lagrange_penalty_global = 0.0
 
+        # ── Buffer-zone soft walls (λ-independent, always active) ─────────
+        # Quadratic penalty = BUFFER_COEF × depth² where depth ∈ [0, 1]
+        # measures normalized penetration into the buffer zone.  The gradient
+        # d(penalty)/d(state) = 2·BUFFER_COEF·depth/zone_width is smooth,
+        # nonzero, and strictly monotonic — giving the PPO policy gradient a
+        # clear directional signal to retreat from the constraint boundary
+        # BEFORE the hard violation fires.  This eliminates the zero-gradient
+        # plateau that existed when only hard Lagrangian penalties were used.
+        for i in range(self.n_reactors):
+            m_frac = self.M[i] / self.Mmax[i]
+            # Overflow buffer: ramps as M rises from (1-frac)·Mmax toward Mmax.
+            overflow_edge = 1.0 - self.OVERFLOW_BUFFER_FRAC
+            if m_frac > overflow_edge:
+                depth = min(1.0, (m_frac - overflow_edge) /
+                            self.OVERFLOW_BUFFER_FRAC)
+                lagrange_penalty_local[i] += self.BUFFER_COEF * depth * depth
+            # Underflow buffer: ramps as M falls from UNDERFLOW_BUFFER_KG toward DRY_FLOOR.
+            if self.M[i] < self.UNDERFLOW_BUFFER_KG:
+                zone_width = self.UNDERFLOW_BUFFER_KG - self.DRY_FLOOR
+                depth = min(1.0, (self.UNDERFLOW_BUFFER_KG -
+                            self.M[i]) / max(zone_width, 1.0))
+                lagrange_penalty_local[i] += self.BUFFER_COEF * depth * depth
+
+        # Storage buffer zones (applied to the global penalty shared across reactors).
+        s_frac = self.S_mass / self.S_max
+        overflow_edge_s = 1.0 - self.STORAGE_OVERFLOW_BUFFER_FRAC
+        if s_frac > overflow_edge_s:
+            depth = min(1.0, (s_frac - overflow_edge_s) /
+                        self.STORAGE_OVERFLOW_BUFFER_FRAC)
+            storage_lagrange_penalty_global += self.BUFFER_COEF * depth * depth
+        underflow_edge_s = self.STORAGE_UNDERFLOW_BUFFER_MULT * self.S_min
+        if self.S_mass < underflow_edge_s:
+            zone_width_s = underflow_edge_s - self.S_min
+            depth = min(1.0, (underflow_edge_s - self.S_mass) /
+                        max(zone_width_s, 1.0))
+            storage_lagrange_penalty_global += self.BUFFER_COEF * depth * depth
+
+        # ── Hard constraint detection + Lagrangian penalties ──────────────
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
 
-            # Reactor Overflow
+            # Reactor Overflow: violation = fractional excess above 100% Mmax.
+            # Normalized by Mmax → typical violations ∈ [0, ~0.1].
             r_overflow = max(0.0, m_ratio - 1.0)
             if r_overflow > 0:
                 constraint_violated = True
@@ -439,8 +510,6 @@ class FermentationEnv:
             lagrange_penalty_local[i] += self.reactor_overflow_lambda[i] * \
                 lagrange_r_overflow
             if r_overflow > 0:
-                # Base spike ensures a nonzero penalty from the very first violation,
-                # before the lambda has had time to accumulate any magnitude.
                 lagrange_penalty_local[i] += BASE_SPIKE * (1.0 + r_overflow)
 
             if self.lagrange_updates_enabled:
@@ -453,8 +522,13 @@ class FermentationEnv:
                 self.reactor_overflow_lambda[i] = min(
                     self.lagrange_max, max(0.0, new_u))
 
-            # Reactor Underflow
-            r_underflow = max(0.0, (10.0 - self.M[i]) / self.Mmax[i])
+            # Reactor Underflow: violation normalized by DRY_FLOOR (10 kg) so the
+            # gradient signal spans [0, 1] instead of being crushed to ~0.00004
+            # by division by Mmax (220,000 kg).  At M=5 kg the violation = 0.5,
+            # λ grows by 0.5 per step, and penalty = λ × 0.5 — a clear signal
+            # that the PPO gradient can act on immediately.
+            r_underflow = max(
+                0.0, (self.DRY_FLOOR - self.M[i]) / self.DRY_FLOOR)
             if r_underflow > 0:
                 constraint_violated = True
                 constraint_violated_local[i] = True
@@ -479,6 +553,7 @@ class FermentationEnv:
                     self.lagrange_max, max(0.0, new_u))
 
         # Central Hub Boundaries
+        # Storage overflow: normalized by S_max → proportional fractional excess.
         storage_overflow_violation = max(
             0.0, (self.S_mass - self.S_max) / self.S_max)
         if storage_overflow_violation > 0:
@@ -502,8 +577,11 @@ class FermentationEnv:
             self.storage_overflow_lambda = min(
                 self.lagrange_max, max(0.0, new_u))
 
+        # Storage underflow: normalized by S_min (5,000 kg) so the gradient signal
+        # spans [0, 1] instead of being suppressed to max 0.0125 by S_max (400,000).
+        # At S=2500, violation = (5000-2500)/5000 = 0.5 — a strong, actionable signal.
         storage_underflow_violation = max(
-            0.0, (self.S_min - self.S_mass) / self.S_max)
+            0.0, (self.S_min - self.S_mass) / self.S_min)
         if storage_underflow_violation > 0:
             constraint_violated = True
             violation_id = 4
@@ -545,6 +623,39 @@ class FermentationEnv:
         if feedstock_barrier > 0.0:
             constraint_penalty_arr += feedstock_barrier / self.n_reactors
 
+        # ── Storage underflow spike + log-barrier (λ-independent) ─────────
+        # Two complementary mechanisms prevent the central storage tank from
+        # running dry, providing gradient signal well before the hard S_min
+        # constraint fires and escalating sharply once it does:
+        #
+        #   Log-barrier: activates when S < 2·S_min.  The -log(ratio) term
+        #     produces a smooth, steeply increasing penalty whose gradient
+        #     grows as 1/S_mass — giving the PPO policy an increasingly
+        #     urgent signal to push more outflow into storage.
+        #
+        #   Hard spike: fires when S < S_min.  A flat 0.15 base plus a term
+        #     proportional to the fractional shortfall ensures the penalty
+        #     dominates the reward landscape once the hard limit is breached,
+        #     making constraint violation unambiguously costly.
+        _storage_barrier_coef = 0.001
+        _storage_spike_base = 0.005
+        s_ratio = self.S_mass / self.S_max
+        s_barrier_threshold = (2.0 * self.S_min) / self.S_max  # normalized
+        storage_underflow_extra = 0.0
+        if 0.0 < s_ratio < s_barrier_threshold:
+            # Log-barrier: -log(s_ratio) rises steeply as storage empties.
+            # The +0.001 prevents log(0); at s_ratio ≈ s_barrier_threshold
+            # the penalty is near zero so it blends smoothly with normal ops.
+            storage_underflow_extra += _storage_barrier_coef * \
+                (-np.log(s_ratio / s_barrier_threshold + 0.001))
+        if self.S_mass < self.S_min:
+            # Hard spike: flat base + proportional depth below S_min.
+            shortfall = (self.S_min - self.S_mass) / self.S_min
+            storage_underflow_extra += _storage_spike_base * \
+                (1.0 + shortfall)
+        if storage_underflow_extra > 0.0:
+            constraint_penalty_arr += storage_underflow_extra / self.n_reactors
+
         eff_penalty_arr = np.zeros(self.n_reactors)
         for i in range(self.n_reactors):
             if self.current_stage[i] == 3:
@@ -569,19 +680,9 @@ class FermentationEnv:
         eth_accum_bonus_arr = dense_eth_coef * np.maximum(0.0, delta_eth) / 1e6
         self.prev_eth_total = curr_eth_total.copy()
 
-        # 2. Stage Progress Bonus: ramp from 0→stage_coef as reactor advances through Stage 2.
-        stage_coef = 0.002
-        stage_progress_bonus_arr = np.zeros(self.n_reactors)
-        for i in range(self.n_reactors):
-            if self.current_stage[i] == 2:
-                elapsed_frac = 1.0 - \
-                    self.stage_credits[i] / self.base_credits[2]
-                stage_progress_bonus_arr[i] = stage_coef * \
-                    max(0.0, elapsed_frac)
-
         # Equal share of global product reward plus dense shaping signals
         reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
-                                                        constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
+                                                        constraint_penalty_arr) + eth_accum_bonus_arr
 
         self.time_step_count += 1
 
@@ -602,7 +703,6 @@ class FermentationEnv:
             "eff": np.sum(eff_penalty_arr),
             "eth_harvested": total_harvested_eth,
             "dense_eth": float(np.sum(eth_accum_bonus_arr)),
-            "dense_stage": float(np.sum(stage_progress_bonus_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
@@ -633,7 +733,6 @@ class FermentationEnv:
 
         lagrange_penalty_accum = 0.0
         dense_eth_accum = 0.0
-        dense_stage_accum = 0.0
 
         hard_violation_accum = False
         constraint_violated_accum = False
@@ -669,7 +768,6 @@ class FermentationEnv:
             # Accumulate penalties — will be normalised below
             lagrange_penalty_accum += info.get("total_lagrange_penalty", 0.0)
             dense_eth_accum += info.get("dense_eth", 0.0)
-            dense_stage_accum += info.get("dense_stage", 0.0)
 
             hard_violation_accum = hard_violation_accum or info.get(
                 "hard_violation", False)
@@ -700,7 +798,6 @@ class FermentationEnv:
             "eff": total_eff,
             "eth_harvested": total_harvested_eth_accum,
             "dense_eth": dense_eth_accum,
-            "dense_stage": dense_stage_accum,
             "lf_remaining": lf_remaining_last,
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),

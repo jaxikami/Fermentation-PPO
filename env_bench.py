@@ -510,19 +510,9 @@ class FermentationEnvBench:
         eth_accum_bonus_arr = dense_eth_coef * np.maximum(0.0, delta_eth) / 1e6
         self.prev_eth_total = curr_eth_total.copy()
 
-        # 2. Stage Progress Bonus: ramp from 0→stage_coef as reactor advances through Stage 2.
-        stage_coef = 0.002
-        stage_progress_bonus_arr = np.zeros(self.n_reactors)
-        for i in range(self.n_reactors):
-            if self.current_stage[i] == 2:
-                elapsed_frac = 1.0 - \
-                    self.stage_credits[i] / self.base_credits[2]
-                stage_progress_bonus_arr[i] = stage_coef * \
-                    max(0.0, elapsed_frac)
-
         # Fold all components into total reward (no SE-RL gate penalty or Lagrangian term)
         reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
-                                                        constraint_penalty_arr) + eth_accum_bonus_arr + stage_progress_bonus_arr
+                                                        constraint_penalty_arr) + eth_accum_bonus_arr
 
         self.time_step_count += 1
 
@@ -536,7 +526,6 @@ class FermentationEnvBench:
             "eff": np.sum(eff_penalty_arr),
             "eth_harvested": total_harvested_eth,
             "dense_eth": float(np.sum(eth_accum_bonus_arr)),
-            "dense_stage": float(np.sum(stage_progress_bonus_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
@@ -561,7 +550,6 @@ class FermentationEnvBench:
 
         total_harvested_eth_accum = 0.0
         dense_eth_accum = 0.0
-        dense_stage_accum = 0.0
 
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
@@ -588,7 +576,6 @@ class FermentationEnvBench:
 
             total_harvested_eth_accum += info.get("eth_harvested", 0.0)
             dense_eth_accum += info.get("dense_eth", 0.0)
-            dense_stage_accum += info.get("dense_stage", 0.0)
 
             max_storage_overflow = max(max_storage_overflow, info.get(
                 "storage_overflow_violation", 0.0))
@@ -623,7 +610,6 @@ class FermentationEnvBench:
             "eff": total_eff,
             "eth_harvested": total_harvested_eth_accum,
             "dense_eth": dense_eth_accum,
-            "dense_stage": dense_stage_accum,
             "lf_remaining": lf_remaining_last,
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),

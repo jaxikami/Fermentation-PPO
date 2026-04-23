@@ -4,7 +4,7 @@ import numpy as np
 
 # ─── Hyperparameters ──────────────────────────────────────────────────────────
 WINDOW_SIZE = 30        # Sliding window length (control steps of history)
-HORIZON = 10           # Prediction horizon (50 hours @ 5 hr/step)
+HORIZON = 50           # Prediction horizon (50 hours @ 1 hr/step)
 FEATURE_DIM = 40        # 12 per reactor × 3 + 4 global
 ACTION_DIM_TOTAL = 12   # 4 action dims × 3 reactors
 GRU_HIDDEN = 256        # GRU hidden state width
@@ -21,7 +21,7 @@ _S_MAX = 400000.0
 # Hard constraint floor: S_min / S_max
 # 0.0125 — actual normalized underflow boundary
 S_MIN_NORM = _S_MIN / _S_MAX
-BUFFER_ZONE = (_S_MIN * 2) / _S_MAX 
+BUFFER_ZONE = (_S_MIN * 25) / _S_MAX
 S_NORM_INDEX = 36                 # Position of norm_S in the 40-dim feature vector
 
 # ─── Model ────────────────────────────────────────────────────────────────────

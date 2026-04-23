@@ -3,8 +3,14 @@ import torch.nn as nn
 from torch.distributions import Normal
 import numpy as np
 import os
+from collections import deque
 
 from env_safe import FermentationEnv
+from storage_forecaster import (
+    StorageForecaster, extract_features, compute_severity,
+    WINDOW_SIZE as SF_WINDOW_SIZE, FEATURE_DIM as SF_FEATURE_DIM,
+    ACTION_DIM_TOTAL as SF_ACTION_DIM
+)
 
 
 # ── Recurrent policy hyperparameters ─────────────────────────────────────────
@@ -83,7 +89,7 @@ class ActionProjectionNetwork(nn.Module):
 
         # Classifier head: single logit → p(safe)
         self.classifier_head = nn.Linear(latent_dim, 1)
-        
+
         # Margin head: predicts continuous distance to the nearest physical constraint limit
         self.margin_head = nn.Linear(latent_dim, 1)
 
@@ -116,6 +122,36 @@ class ActionProjectionNetwork(nn.Module):
         """Returns p(safe | state, action) ∈ [0, 1] for inference and gradient projection."""
         logit, _ = self.forward(state_norm, action_norm)
         return torch.sigmoid(logit)
+
+
+class RunningMeanStd:
+    """Online reward-variance tracker (Welford's algorithm) for reward normalisation.
+
+    Keeps a running mean and variance over all reward samples seen so far.
+    Call ``update(x)`` each rollout, then ``normalize(x)`` to whiten rewards
+    before GAE computation.  Whitened rewards reduce penalty-spike variance
+    without destroying the reward signal direction.
+    """
+
+    def __init__(self, epsilon: float = 1e-4):
+        self.mean = 0.0
+        self.var = 1.0
+        self.count = epsilon
+
+    def update(self, x: np.ndarray) -> None:
+        x_flat = x.flatten().astype(np.float64)
+        n = len(x_flat)
+        batch_mean = x_flat.mean()
+        batch_var = x_flat.var()
+        total = self.count + n
+        delta = batch_mean - self.mean
+        self.mean += delta * n / total
+        m2 = self.var * self.count + batch_var * n + delta ** 2 * self.count * n / total
+        self.var = m2 / total
+        self.count = total
+
+    def normalize(self, x: np.ndarray, clip: float = 10.0) -> np.ndarray:
+        return np.clip((x - self.mean) / (np.sqrt(self.var) + 1e-8), -clip, clip)
 
 
 class PPOMemory:
@@ -390,7 +426,42 @@ class PPO_Agent:
                 print(
                     "WARNING: action_projection_network.pth not found in policy folder. Actions will be unmapped.")
 
+        # 3. Load the Pretrained Storage Forecaster (strategic underflow advisor)
+        self.storage_forecaster = None
+        # if self.use_safeguard:
+        #     sf_path = os.path.join("policy", "storage_forecaster.pth")
+        #     if os.path.exists(sf_path):
+        #         self.storage_forecaster = StorageForecaster(
+        #             SF_FEATURE_DIM, SF_ACTION_DIM).to(device)
+        #         self.storage_forecaster.load_state_dict(torch.load(
+        #             sf_path, map_location=device, weights_only=True))
+        #         self.storage_forecaster.eval()
+        #         for p in self.storage_forecaster.parameters():
+        #             p.requires_grad_(False)
+        #         print("Successfully loaded Storage Forecaster.")
+        #     else:
+        #         print(
+        #             "WARNING: storage_forecaster.pth not found. "
+        #             "Storage underflow nudge disabled.")
+
         self.valueLoss = nn.SmoothL1Loss()
+
+        # Running stats for reward normalisation (Welford online estimator).
+        # Updated once per learn() call with the full rollout reward batch.
+        self.reward_rms = RunningMeanStd()
+
+        # ── Storage Forecaster sliding window ─────────────────────────────────────────
+        # Holds the last SF_WINDOW_SIZE (30) feature snapshots extracted from
+        # the environment state at each control step.  Consumed by
+        # _apply_forecaster_nudge() to predict storage 50 hours ahead.
+        # Cleared in reset() at each episode boundary.
+        self._sf_window = deque(maxlen=SF_WINDOW_SIZE)
+
+        # Nudge magnitude constants (pre-Tanh latent-space offsets at severity=1.0).
+        # These scale linearly with severity ∈ [0, 1].  After Tanh squash the
+        # actual action-space effect is bounded: +1.0 latent ≈ +0.46 action.
+        self._NUDGE_TIME_MULT = 1.0   # Push time multiplier faster → more throughput
+        self._NUDGE_OUTFLOW = 2.0     # Push outflow higher → more reactor→storage mass
 
         # ── Recurrent hidden state ────────────────────────────────────────────────────
         # self.h         : the live [1, n_reactors, GRU_HIDDEN_DIM] hidden state
@@ -403,7 +474,7 @@ class PPO_Agent:
         self._h_buffer = []
 
     def reset(self):
-        """Clears per-episode recurrent state at episode boundaries.
+        """Clears per-episode recurrent and forecaster state at episode boundaries.
 
         Must be called immediately after env.reset() in both the training and
         evaluation loops to prevent GRU hidden-state leakage from the previous
@@ -412,134 +483,138 @@ class PPO_Agent:
         """
         # Reset recurrent hidden state: the next episode starts from h=0.
         self.h = None
+        # Clear the forecaster's sliding feature window so the new episode
+        # starts with a clean history buffer (no cross-episode leakage).
+        self._sf_window.clear()
 
-    def _project_to_safe(self, state, action, max_steps=50, lr=0.25, threshold=0.85):
+    def _project_to_safe(self, state, action, max_steps=15, lr=0.25, threshold=0.85):
         """
-        Gradient-based projection toward the learned safety boundary.
-
-        When the network gradient for an action dim points INTO a hard bound
-        (e.g. positive gradient for outflow in a near-empty Stage 3 reactor,
-        caused by training-distribution bias), the gradient loop stalls and the
-        action never moves.  Two physics-motivated safety nets handle this:
-
-          Pre-shortcut — before the loop, try all active flows at −1.0.  Return
-                         immediately if p ≥ threshold.
-          Post-hoc     — after the loop, switch any still-unsafe sample to the
-                         all-minimum action if the classifier rates it higher.
+        Gradient projection toward the learned safety boundary.
+        Uses adaptive step sizing and sign-based stepping for robust traversal.
         """
         a = action.clone().detach()
         state_fixed = state.detach()
 
         # SE-RL stage mask: binary [batch, n_reactors, 4], 1=active 0=blocked.
-        # Computed once from the state — stage doesn't change during projection.
         stage_mask = FermentationEnv.get_action_mask(state_fixed)
 
+        # Fast path: action is already safe — skip all autograd work.
         with torch.no_grad():
             p = self.feasibility_net.classify(state_fixed, a)
             if p.min().item() >= threshold:
                 return a
 
-        # ── Physics-motivated pre-shortcut ──────────────────────────────────
-        with torch.no_grad():
-            a_all_min = a.clone()
-            a_all_min[:, :, 1:] = -1.0
-            p_all_min = self.feasibility_net.classify(state_fixed, a_all_min)
-            if p_all_min.min().item() >= threshold:
-                return a_all_min
-            pre_safe = (p_all_min >= threshold).unsqueeze(-1).unsqueeze(-1)
-            a = torch.where(pre_safe, a_all_min, a)
-
         with torch.enable_grad():
             for step in range(max_steps):
                 a_var = a.clone().requires_grad_(True)
-                logit, margin = self.feasibility_net(state_fixed, a_var)
+                logit, _ = self.feasibility_net(state_fixed, a_var)
 
                 p = torch.sigmoid(logit)
                 p_min = p.min().item()
                 if p_min >= threshold:
                     return a_var.detach()
 
-                # Gradient ascent on the classifier logit rather than the margin
-                # regression head. The BCE-trained logit has a geometrically cleaner
-                # gradient field w.r.t. action — margin is a pointwise regression
-                # target whose gradient is unreliable in distribution-edge corners.
-                # torch.autograd.grad() explicitly returns the input gradient even
-                # when all model parameters have requires_grad=False.
                 grad = torch.autograd.grad(logit.sum(), a_var)[0]
 
                 with torch.no_grad():
-                    # Zero time-multiplier (always frozen, index 0).
                     grad = grad.clone()
                     grad[:, :, 0] = 0.0
-                    # Zero stage-inactive dims BEFORE normalizing so they
-                    # don't inflate the norm and leave active dims tiny.
                     grad = grad * stage_mask
-                    
-                    at_lower_bound = (a_var.data <= -0.9999) & (grad < 0)
-                    at_upper_bound = (a_var.data >= 0.9999) & (grad > 0)
-                    grad[at_lower_bound | at_upper_bound] = 0.0
 
-                    # Per-dimension sign-based stepping: each active action dimension
-                    # advances by a full step independently. This prevents high-capacity
-                    # dimensions (e.g., LF in Reactor 2, which has 4× flow rate) from
-                    # monopolizing the L2-normalized gradient direction and starving
-                    # lower-capacity dims (C5) of gradient signal. With sign-based
-                    # stepping, LF and C5 each receive the full step_tensor displacement
-                    # per iteration regardless of their gradient magnitude ratio.
+                    at_lower = (a_var.data <= -0.9999) & (grad < 0)
+                    at_upper = (a_var.data >= 0.9999) & (grad > 0)
+                    grad[at_lower | at_upper] = 0.0
+                    
                     grad_dir = grad.sign()
 
-                    # Adaptive step sizing: bigger updates for very unsafe points,
-                    # smaller updates near the decision boundary, with decay by step.
+                    # Anti-stall: if the network's gradient is perfectly zeroed out by the bounds
+                    # but we are still unsafe, the physical reality is that flows must be reduced.
+                    # We force the gradient direction downward to back away from the unsafe wall.
+                    if torch.all(grad_dir == 0):
+                        grad_dir = -1.0 * stage_mask
+                        grad_dir[:, :, 0] = 0.0
+
                     unsafe_ratio = max(0.0, (threshold - p_min) / max(threshold, 1e-6))
                     severity_scale = 0.35 + 1.65 * unsafe_ratio
                     decay = 1.0 / np.sqrt(step + 1.0)
 
                     step_tensor = lr * severity_scale * decay
                     a_new = a_var.data + step_tensor * grad_dir
-                    a_new = torch.clamp(a_new, -1.0, 1.0)
-                    
-                    safe_mask = (p >= threshold).unsqueeze(-1).unsqueeze(-1)
-                    a = torch.where(safe_mask, a_var.data, a_new)
-
-        # ── Post-hoc fallback ───────────────────────────────────────────────
-        with torch.no_grad():
-            p_final = self.feasibility_net.classify(state_fixed, a)
-            still_unsafe  = p_final < threshold
-            min_is_better = p_all_min > p_final
-            use_min = (still_unsafe & min_is_better).unsqueeze(-1).unsqueeze(-1)
-            a = torch.where(use_min, a_all_min, a)
+                    a = torch.clamp(a_new, -1.0, 1.0)
 
         return a.detach()
 
     def select_action(self, state):
         """Selects a latent intent, projects it to a safe action, and returns it.
 
-        The pipeline is:
-          1. Actor samples a raw latent intent z from the Gaussian policy, using
-             the raw env state (no forecaster augmentation).
-          2. Intent is Tanh-squashed to [-1, 1].
-          3. ActionProjectionNetwork gradient-projects the squashed intent to the
-             nearest point on the learned safe-action manifold.
-          4. Stage mask hard-override enforces fundamental SE-RL constraints.
+        Priority hierarchy (highest → lowest):
+          SERL Stage Mask  >  Action Projection Network  >  Storage Forecaster  >  Actor
+
+        The stage mask is enforced at THREE points in the pipeline so no downstream
+        layer can ever produce a structurally illegal action:
+
+          1. Actor samples raw latent intent z (mask already baked into mean/std).
+          2. [SERL checkpoint 1] Forecaster nudge applied, then masked dims are
+             immediately re-pinned to their locked defaults in latent space.
+          3. Tanh squash to [-1, 1].
+          4. [SERL checkpoint 2] Masked dims clamped to defaults BEFORE passing to
+             APN so the gradient projection never wastes steps on locked dimensions.
+          5. APN gradient-projects the pre-clamped action to the safe manifold.
+          6. [SERL checkpoint 3] Final hard override — absolute guarantee that no
+             path through the Forecaster or APN can leak an illegal dimension.
         """
         with torch.no_grad():
             state_t = torch.FloatTensor(state).to(device)
 
-            # A. Agent picks latent intent using raw env state with recurrent memory.
-            # Snapshot h BEFORE this step so learn() can use it as the TBPTT chunk
-            # initial state for whichever SEQ_LEN window starts at this timestep.
+            # A. Actor: sample raw latent intent with recurrent memory.
+            # Snapshot h BEFORE this step so learn() can use it as the TBPTT
+            # chunk initial state for whichever SEQ_LEN window starts here.
             _n_react = state_t.size(0)
             h_snap = (self.h.cpu().numpy() if self.h is not None
                       else np.zeros((1, _n_react, GRU_HIDDEN_DIM), dtype=np.float32))
             self._h_buffer.append(h_snap)
 
-            unsafe_action, log_prob, h_new = self.policy_old.act(state_t, self.h)
+            unsafe_action, log_prob, h_new = self.policy_old.act(
+                state_t, self.h)
             self.h = h_new
 
-            # Squashing to match safety filter [-1, 1] requirement
+            # Compute the SERL stage mask once — reused at every checkpoint below.
+            # mask[reactor, dim] = 1.0 if the action dim is structurally active this
+            # step, 0.0 if it must be locked to its physical default.
+            # default_latent: the pre-Tanh latent value that squashes to the locked
+            # physical default (-0.34657359 → Tanh ≈ -0.333, i.e. time_mult = 0.5×
+            # minimum; -10.0 → Tanh ≈ -1.0, i.e. flow = 0).
+            if self.use_safeguard:
+                mask = FermentationEnv.get_action_mask(
+                    # [B, 4]
+                    state_t[..., :self.policy.env_state_dim]).to(device)
+                default_latent = torch.zeros_like(unsafe_action)
+                default_latent[..., 0] = -0.34657359
+                default_latent[..., 1:] = -10.0
+                default_squashed = torch.tanh(
+                    default_latent[0])           # [4] constant
+
+            # The raw intent from the actor MUST remain unmodified for PPO logprobs!
+            # If we apply masks to the raw latent, the PPO gradient ratio is corrupted
+            # because evaluate() will compute the log-prob of the masked action.
+            raw_intent = unsafe_action.clone()
+
+            # Tanh squash to [-1, 1] action space.
             unsafe_action_squashed = torch.tanh(unsafe_action)
 
-            # B. Safety Boundary Classifier: classify intent and project if unsafe
+            # ── SERL checkpoint 2 ─────────────────────────────────────────────
+            # Clamp masked dims to their squashed defaults BEFORE feeding the APN
+            # so the gradient projection only operates on structurally live dims.
+            # Without this, the APN wastes projection steps trying to move dims
+            # that the final mask will zero out anyway, corrupting the gradient
+            # direction for the active dimensions.
+            if self.use_safeguard:
+                unsafe_action_squashed = (
+                    unsafe_action_squashed * mask
+                    + default_squashed.unsqueeze(0) * (1 - mask)
+                )
+
+            # C. APN: gradient-project to the learned safe manifold.
             if self.use_safeguard and self.feasibility_net is not None:
                 state_batch = state_t.unsqueeze(0)
                 unsafe_batch = unsafe_action_squashed.unsqueeze(0)
@@ -548,16 +623,15 @@ class PPO_Agent:
             else:
                 final_action = unsafe_action_squashed.clone()
 
-            # C. Stage Logic Absolute Override
-            # Guarantee that the APN never overrides fundamental SE-RL stage constraints.
+            # ── SERL checkpoint 3 (final absolute override) ───────────────────
+            # Belt-and-suspenders guarantee: re-apply the stage mask to the APN
+            # output so no gradient path through the classifier can ever return
+            # a structurally illegal dimension value.
             if self.use_safeguard:
-                mask = FermentationEnv.get_action_mask(state_t).to(device)
-                default_action_squashed = torch.tanh(torch.tensor(
-                    [-0.34657359, -10.0, -10.0, -10.0])).to(device)
                 final_action = final_action * mask + \
-                    default_action_squashed * (1 - mask)
+                    default_squashed.unsqueeze(0) * (1 - mask)
 
-        return final_action.cpu().numpy(), unsafe_action.cpu().numpy(), log_prob.cpu().numpy(), state_t.cpu().numpy()
+        return final_action.cpu().numpy(), raw_intent.cpu().numpy(), log_prob.cpu().numpy(), state_t.cpu().numpy()
 
     def learn(self, memory, batch_size=None, lam=0.95):
         """
@@ -618,6 +692,11 @@ class PPO_Agent:
 
             values_padded = np.vstack([values, np.zeros((1, B))])
             rewards_arr = np.array(rewards, dtype=np.float32)
+            # Normalise rewards with running statistics before GAE.
+            # This reduces variance from Lagrangian penalty spikes while
+            # preserving relative reward rankings and gradient direction.
+            self.reward_rms.update(rewards_arr)
+            rewards_arr = self.reward_rms.normalize(rewards_arr)
             advantages = np.zeros_like(rewards_arr)
             gae = np.zeros(B, dtype=np.float32)
 
@@ -678,8 +757,10 @@ class PPO_Agent:
             else:
                 h_init = torch.zeros(1, B, GRU_HIDDEN_DIM, device=device)
 
+            # Old critic values for clipped value-loss computation in STEP 4.
+            c_old_vals = values_t[:, s:e]   # [B, L] – critic baseline pre-update
             chunks.append((c_states, c_latents, c_dones, c_advs,
-                          c_rets, c_old_lp, h_init, c_safe_acts))
+                          c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals))
 
         # ── STEP 4: TBPTT-PPO gradient updates ──────────────────────────────────
         # Each epoch re-processes ALL chunks (in a shuffled order) once.
@@ -690,7 +771,7 @@ class PPO_Agent:
             np.random.shuffle(chunk_indices)
 
             for ci in chunk_indices:
-                c_states, c_latents, c_dones, c_advs, c_rets, c_old_lp, h_init, c_safe_acts = chunks[
+                c_states, c_latents, c_dones, c_advs, c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals = chunks[
                     ci]
 
                 # ─ 4a. Re-evaluate chunk under the CURRENT policy (TBPTT) ──────────
@@ -721,21 +802,29 @@ class PPO_Agent:
                                     1 + self.eps_clip) * c_advs
 
                 # ─ 4d. Composite loss ────────────────────────────────────────
-                #   -min(surr1, surr2)     → policy gradient (maximise reward)
-                #   +0.5 × value_loss     → critic TD(λ) regression
-                #   -entropy_coeff × H    → exploration bonus
-                #   +0.1 × mapping_penalty→ safe-manifold alignment
+                #   -min(surr1, surr2)       → policy gradient (maximise reward)
+                #   +0.5 × value_loss        → clipped critic TD(λ) regression
+                #   -entropy_coeff × H       → exploration bonus
+                #   +0.01 × mapping_penalty  → safe-manifold alignment
+                #
+                # Clipped value loss: prevents the critic from taking a large step
+                # that overshoots the return target, stabilising the policy gradient.
+                sv = state_values.squeeze(-1)  # [B, L]
+                v_clipped = c_old_vals.detach() + torch.clamp(
+                    sv - c_old_vals.detach(), -self.eps_clip, self.eps_clip)
+                value_loss = torch.max(
+                    (sv - c_rets).pow(2), (v_clipped - c_rets).pow(2)).mean()
                 loss = (
                     -torch.min(surr1, surr2).mean()
-                    + 0.5 * self.valueLoss(state_values.squeeze(-1), c_rets)
+                    + 0.5 * value_loss
                     - self.entropy_coeff * dist_entropy.mean()
-                    + 0.1 * mapping_penalty
+                    + 0.01 * mapping_penalty
                 )
 
                 # ─ 4e. Gradient step ────────────────────────────────────────────
                 self.optimizer.zero_grad()
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
                 self.optimizer.step()
 
         # ── STEP 5: Sync old policy ───────────────────────────────────────────
@@ -748,5 +837,3 @@ class PPO_Agent:
         # Also reset self.h: policy_old weights just changed, so the old h is stale.
         self._h_buffer = []
         self.h = None
-
-

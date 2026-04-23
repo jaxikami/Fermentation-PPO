@@ -9,12 +9,15 @@ from agent_bench import PPO_Agent as BenchPPO_Agent
 from env_safe import FermentationEnv
 from env_config import get_main_reactor_config
 from env_bench import FermentationEnvBench
-from storage_forecaster import extract_features
 from collections import deque
 import tqdm
 import numpy as np
 import torch
 import os
+
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning,
+                        message=r".*Detected call of `lr_scheduler\.step\(\)` before `optimizer\.step\(\)`.*")
 
 """Training and evaluation entrypoints for the multi-reactor PPO setup."""
 
@@ -23,14 +26,17 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-RUN_BASELINE = True
-EVAL_ONLY = False
+RUN_BASELINE = False
+EVAL_ONLY = True
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
     'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
-EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
+EVAL_NOISE_MODE = 'state'  # Options: 'action', 'state', 'all', 'none'
+# Episodes between incremental forecaster fine-tuning sessions
+SF_FINETUNE_INTERVAL = 5000
+
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     """
@@ -88,7 +94,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
     for ep in tqdm.trange(n_eval_episodes, desc="Eval episodes"):
         state = env.reset()
-        agent.reset()  # Clear SF buffer so past episodes don't leak into the forecaster
+        agent.reset()  # Clear recurrent state buffer so past episodes don't leak
         done = False
         ep_reward = 0.0
         ep_hard_violations = 0
@@ -268,13 +274,13 @@ def train():
     )
 
     # ---------------- PPO and scheduler hyperparameters ----------------
-    update_timestep = int(env.max_steps / env.control_action_interval) * 3
-    K_epochs = 6
+    update_timestep = int(env.max_steps / env.control_action_interval) * 5
+    K_epochs = 3
     eps_clip = 0.2
-    gamma = 0.99
-    lr_actor_init = 1e-5
-    lr_actor_min = 3e-6
-    lr_critic_init = 5e-5
+    gamma = 0.95
+    lr_actor_init = 5e-5
+    lr_actor_min = 1e-5
+    lr_critic_init = 1e-4
     initial_entropy = 0.05
     min_entropy = 1e-5
     LR_T_0 = 2000
@@ -315,6 +321,11 @@ def train():
         )
     memory = PPOMemory()
 
+    # Explicitly disabled per user request during training
+    if hasattr(agent, 'storage_forecaster') and agent.storage_forecaster is not None:
+        agent.storage_forecaster = None
+        env.use_forecaster = False
+
     # ---------------- LR scheduler ----------------
     # Linear decay: LR falls monotonically from init → min over the full training
     # run, eliminating the periodic restart spikes that caused catastrophic forgetting.
@@ -331,7 +342,7 @@ def train():
 
     # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
-                  "eth_harvested", "dense_eth", "dense_stage",
+                  "eth_harvested", "dense_eth",
                   "is_feasible", "violation_count"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
@@ -353,7 +364,7 @@ def train():
             (initial_entropy - min_entropy) * cos_frac
 
         state = env.reset()
-        agent.reset()  # Clear SF buffer at the start of each episode
+        agent.reset()  # Clear recurrent state buffer at the start of each episode
         ep_reward = 0
         ep_components = {k: 0.0 for k in track_keys}
         ep_violation_id = 0
@@ -371,11 +382,6 @@ def train():
             memory.actions.append(latent_z)
             memory.logprobs.append(np.atleast_1d(log_prob))
             memory.safe_actions.append(action)
-            
-            if not RUN_BASELINE:
-                feat = extract_features(state).squeeze(0).numpy()
-                s_mass = state[0, 25]  # norm_S
-                agent.store_sf_transition(feat, action.flatten(), s_mass)
 
             # 3) Environment step with mapped physical action.
             state, reward, done, info = env.step(action)
@@ -403,6 +409,25 @@ def train():
 
         # Perfect run flag: survived full episode horizon.
         is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
+
+        # ── Periodic Storage Forecaster fine-tuning ────────────────────────
+        # Every SF_FINETUNE_INTERVAL episodes, retrain the forecaster on fresh
+        # trajectories so its predictions track the evolving policy.  After
+        # fine-tuning, reload the updated weights into the live agent.
+        if (not RUN_BASELINE
+                and episode % SF_FINETUNE_INTERVAL == 0
+                and agent.storage_forecaster is not None):
+            print(
+                f"\n[SF] Incremental forecaster fine-tuning at episode {episode}...")
+            from train_forecaster import run_pretraining
+            run_pretraining(incremental=True, incremental_epochs=200)
+            # Reload the updated forecaster weights into the live agent.
+            sf_path = os.path.join("policy", "storage_forecaster.pth")
+            if os.path.exists(sf_path):
+                agent.storage_forecaster.load_state_dict(
+                    torch.load(sf_path, map_location=device, weights_only=True))
+                agent.storage_forecaster.eval()
+                print("[SF] Reloaded updated forecaster weights.")
 
         # Advance LR schedule after optimizer has already stepped this episode.
         scheduler.step()
@@ -433,7 +458,6 @@ def train():
             'Rwd': f'{ep_reward:.3f}',
             'Prod': f'{ep_components["prod"]:.4f}',
             'DEth': f'{ep_components["dense_eth"]:.4f}',
-            'DStg': f'{ep_components["dense_stage"]:.4f}',
             'Cons': f'{ep_components["constraint"]:.4f}',
             'Eff': f'{ep_components["eff"]:.2f}',
             'Smth': f'{ep_components["smoothing"]:.2f}',
@@ -446,7 +470,7 @@ def train():
         if episode > EARLY_STOP_WARMUP and len(rewards_window) == window_size:
             avg_reward = np.mean(rewards_window)
 
-            if avg_reward > best_avg_reward *(1+ min_improvement):
+            if avg_reward > best_avg_reward * (1 + min_improvement):
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
@@ -541,6 +565,9 @@ def evaluate_only():
             latent_dim=env.actionDim,
             use_safeguard=True,
         )
+
+    if hasattr(agent, 'storage_forecaster') and agent.storage_forecaster is not None:
+        env.use_forecaster = True
 
     if not os.path.exists(MODEL_PATH):
         raise FileNotFoundError(

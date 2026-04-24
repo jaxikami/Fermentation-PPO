@@ -78,9 +78,10 @@ class FermentationEnv:
         self.time_step_duration = TIME_STEP_DURATION
 
         # RK4 sub-steps per 1-hour control tick.
-        # 60 sub-steps
-        # while remaining numerically stable for this fermentation system.
-        self.n_inner_steps = 60
+        # 30 sub-steps (dt=120 s) is numerically stable for the fermentation
+        # kinetics (fastest rates ~0.07/h → Δc < 0.003 per sub-step at dt=120s)
+        # and halves the Numba ODE integration cost vs the original 60 sub-steps.
+        self.n_inner_steps = 30
         self.smoothing_coef = 0.005
 
         # ── Lagrangian Multiplier Constraint Enforcement ─────────────────────
@@ -116,7 +117,7 @@ class FermentationEnv:
         self.OVERFLOW_BUFFER_FRAC = 0.10        # Activates at 90% Mmax
         self.UNDERFLOW_BUFFER_KG = 100.0        # Activates at M < 100 kg
         self.STORAGE_OVERFLOW_BUFFER_FRAC = 0.10  # Activates at 90% S_max
-        self.STORAGE_UNDERFLOW_BUFFER_MULT = 2.0  # Activates at S < 2 × S_min
+        self.STORAGE_UNDERFLOW_BUFFER_MULT = 8.0  # Activates at S < 8 × S_min (~10% of S_max)
 
         self.storage_overflow_lambda = 0.0
         self.storage_underflow_lambda = 0.0
@@ -361,19 +362,18 @@ class FermentationEnv:
         dt_hours = self.time_step_duration / 3600.0
 
         # ==================== Phase 2: Time Credit Handling ====================
-        for i in range(self.n_reactors):
-            m_t = multipliers[i]
-            self.stage_credits[i] -= m_t * dt_hours
-
-            if self.stage_credits[i] <= 0:
-                if self.current_stage[i] == 4:
-                    self.current_stage[i] = 0
-                    self._reset_single_reactor(i)
-                elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
-                    self.stage_credits[i] = 0.0
-                else:
-                    self.current_stage[i] += 1
-                    self.stage_credits[i] = self.base_credits[self.current_stage[i]]
+        # Vectorised decrement: update all reactors in one NumPy op, then
+        # handle stage transitions only for the (rare) reactors that hit 0.
+        self.stage_credits -= multipliers * dt_hours
+        for i in np.where(self.stage_credits <= 0)[0]:
+            if self.current_stage[i] == 4:
+                self.current_stage[i] = 0
+                self._reset_single_reactor(i)
+            elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
+                self.stage_credits[i] = 0.0
+            else:
+                self.current_stage[i] += 1
+                self.stage_credits[i] = self.base_credits[self.current_stage[i]]
 
         # ==================== Phase 3: Hardware Execution ====================
         instability_detected = False
@@ -383,37 +383,26 @@ class FermentationEnv:
         simulation_dt = self.time_step_duration / current_n_steps
 
         F_ins = np.zeros(self.n_reactors)
-        F_outs = np.zeros(self.n_reactors)
         Cins = np.zeros((self.n_reactors, 15))
 
+        # Vectorised outflow / harvest computation.
+        f_in_lf_req = a_reshaped[:, 1] * self.max_flow_LF
+        f_in_c5_req = a_reshaped[:, 2] * self.max_flow_C5
+        max_possible_f = np.maximum(0.0, (self.M - 50.0) / self.time_step_duration)
+        F_outs = np.minimum(a_reshaped[:, 3] * self.max_flow_out_reac, max_possible_f)
+        total_reactor_outflow = float(np.sum(F_outs))
+        total_harvested_eth = float(
+            np.sum(F_outs * self.C[:, self.idx['Eth']]) * self.time_step_duration)
+
+        # Feedstock allocation is inherently sequential (shared global supply).
         for i in range(self.n_reactors):
-            f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
-            f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
-
-            # Outflow floor at 50 kg (not 10 kg) to give RK4 a biological-mass-loss buffer.
-            # CO2 evaporation during the 60 integration sub-steps can remove 5–40 kg/hr at
-            # peak fermentation, which could push M below the 10 kg hard floor if we drain
-            # to exactly 10 kg first.  The agent's action mask already prevents outflow in
-            # stages 0–2, so this cap only meaningfully activates in stage 3.
-            max_possible_f = max(
-                0.0, (self.M[i] - 50.0) / self.time_step_duration)
-            f_out_reac = min(a_reshaped[i, 3] *
-                             self.max_flow_out_reac, max_possible_f)
-
-            total_harvested_eth += (f_out_reac *
-                                    self.C[i, self.idx['Eth']]) * self.time_step_duration
-            total_reactor_outflow += f_out_reac
-
-            act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
-            act_c5_mass = min(f_in_c5 * self.time_step_duration, self.total_c5)
+            act_lf_mass = min(f_in_lf_req[i] * self.time_step_duration, self.total_lf)
+            act_c5_mass = min(f_in_c5_req[i] * self.time_step_duration, self.total_c5)
             self.total_lf -= act_lf_mass
             self.total_c5 -= act_c5_mass
-
             f_lf_act = act_lf_mass / self.time_step_duration
             f_c5_act = act_c5_mass / self.time_step_duration
-
             F_ins[i] = f_lf_act + f_c5_act
-            F_outs[i] = f_out_reac
             Cins[i] = (f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / \
                 F_ins[i] if F_ins[i] > 0 else np.zeros(15)
 
@@ -455,28 +444,18 @@ class FermentationEnv:
         lagrange_penalty_local = np.zeros(self.n_reactors)
         storage_lagrange_penalty_global = 0.0
 
-        # ── Buffer-zone soft walls (λ-independent, always active) ─────────
+        # ── Buffer-zone soft walls (vectorised) ───────────────────────────
         # Quadratic penalty = BUFFER_COEF × depth² where depth ∈ [0, 1]
-        # measures normalized penetration into the buffer zone.  The gradient
-        # d(penalty)/d(state) = 2·BUFFER_COEF·depth/zone_width is smooth,
-        # nonzero, and strictly monotonic — giving the PPO policy gradient a
-        # clear directional signal to retreat from the constraint boundary
-        # BEFORE the hard violation fires.  This eliminates the zero-gradient
-        # plateau that existed when only hard Lagrangian penalties were used.
-        for i in range(self.n_reactors):
-            m_frac = self.M[i] / self.Mmax[i]
-            # Overflow buffer: ramps as M rises from (1-frac)·Mmax toward Mmax.
-            overflow_edge = 1.0 - self.OVERFLOW_BUFFER_FRAC
-            if m_frac > overflow_edge:
-                depth = min(1.0, (m_frac - overflow_edge) /
-                            self.OVERFLOW_BUFFER_FRAC)
-                lagrange_penalty_local[i] += self.BUFFER_COEF * depth * depth
-            # Underflow buffer: ramps as M falls from UNDERFLOW_BUFFER_KG toward DRY_FLOOR.
-            if self.M[i] < self.UNDERFLOW_BUFFER_KG:
-                zone_width = self.UNDERFLOW_BUFFER_KG - self.DRY_FLOOR
-                depth = min(1.0, (self.UNDERFLOW_BUFFER_KG -
-                            self.M[i]) / max(zone_width, 1.0))
-                lagrange_penalty_local[i] += self.BUFFER_COEF * depth * depth
+        # measures normalized penetration into the buffer zone.
+        overflow_edge = 1.0 - self.OVERFLOW_BUFFER_FRAC
+        m_frac_arr = self.M / self.Mmax
+        overflow_depth = np.clip(
+            (m_frac_arr - overflow_edge) / self.OVERFLOW_BUFFER_FRAC, 0.0, 1.0)
+        lagrange_penalty_local += self.BUFFER_COEF * overflow_depth * overflow_depth
+        zone_width_uf = max(float(self.UNDERFLOW_BUFFER_KG - self.DRY_FLOOR), 1.0)
+        underflow_depth = np.clip(
+            (self.UNDERFLOW_BUFFER_KG - self.M) / zone_width_uf, 0.0, 1.0)
+        lagrange_penalty_local += self.BUFFER_COEF * underflow_depth * underflow_depth
 
         # Storage buffer zones (applied to the global penalty shared across reactors).
         s_frac = self.S_mass / self.S_max
@@ -492,65 +471,42 @@ class FermentationEnv:
                         max(zone_width_s, 1.0))
             storage_lagrange_penalty_global += self.BUFFER_COEF * depth * depth
 
-        # ── Hard constraint detection + Lagrangian penalties ──────────────
-        for i in range(self.n_reactors):
-            m_ratio = self.M[i] / self.Mmax[i]
+        # ── Hard constraint detection + Lagrangian penalties (vectorised) ─
+        r_overflow = np.maximum(0.0, self.M / self.Mmax - 1.0)
+        overflow_viol_mask = r_overflow > 0
+        if np.any(overflow_viol_mask):
+            constraint_violated = True
+            constraint_violated_local |= overflow_viol_mask
+            violation_id = 1
+            violated_constraints.add(1)
+        lagrange_r_overflow = np.maximum(0.0, r_overflow - self.lagrange_target_slack)
+        lagrange_penalty_local += self.reactor_overflow_lambda * lagrange_r_overflow
+        lagrange_penalty_local += np.where(
+            overflow_viol_mask, BASE_SPIKE * (1.0 + r_overflow), 0.0)
+        if self.lagrange_updates_enabled:
+            self.reactor_overflow_lambda = np.clip(
+                np.where(lagrange_r_overflow > 0,
+                         self.reactor_overflow_lambda + self.lagrange_lr * lagrange_r_overflow,
+                         self.reactor_overflow_lambda * (1.0 - self.lagrange_decay)),
+                0.0, self.lagrange_max)
 
-            # Reactor Overflow: violation = fractional excess above 100% Mmax.
-            # Normalized by Mmax → typical violations ∈ [0, ~0.1].
-            r_overflow = max(0.0, m_ratio - 1.0)
-            if r_overflow > 0:
-                constraint_violated = True
-                constraint_violated_local[i] = True
-                violation_id = 1
-                violated_constraints.add(1)
-
-            lagrange_r_overflow = max(
-                0.0, r_overflow - self.lagrange_target_slack)
-            lagrange_penalty_local[i] += self.reactor_overflow_lambda[i] * \
-                lagrange_r_overflow
-            if r_overflow > 0:
-                lagrange_penalty_local[i] += BASE_SPIKE * (1.0 + r_overflow)
-
-            if self.lagrange_updates_enabled:
-                if lagrange_r_overflow > 0.0:
-                    new_u = self.reactor_overflow_lambda[i] + \
-                        self.lagrange_lr * lagrange_r_overflow
-                else:
-                    new_u = self.reactor_overflow_lambda[i] * \
-                        (1.0 - self.lagrange_decay)
-                self.reactor_overflow_lambda[i] = min(
-                    self.lagrange_max, max(0.0, new_u))
-
-            # Reactor Underflow: violation normalized by DRY_FLOOR (10 kg) so the
-            # gradient signal spans [0, 1] instead of being crushed to ~0.00004
-            # by division by Mmax (220,000 kg).  At M=5 kg the violation = 0.5,
-            # λ grows by 0.5 per step, and penalty = λ × 0.5 — a clear signal
-            # that the PPO gradient can act on immediately.
-            r_underflow = max(
-                0.0, (self.DRY_FLOOR - self.M[i]) / self.DRY_FLOOR)
-            if r_underflow > 0:
-                constraint_violated = True
-                constraint_violated_local[i] = True
-                violation_id = 2
-                violated_constraints.add(2)
-
-            lagrange_r_underflow = max(
-                0.0, r_underflow - self.lagrange_target_slack)
-            lagrange_penalty_local[i] += self.reactor_underflow_lambda[i] * \
-                lagrange_r_underflow
-            if r_underflow > 0:
-                lagrange_penalty_local[i] += BASE_SPIKE * (1.0 + r_underflow)
-
-            if self.lagrange_updates_enabled:
-                if lagrange_r_underflow > 0.0:
-                    new_u = self.reactor_underflow_lambda[i] + \
-                        self.lagrange_lr * lagrange_r_underflow
-                else:
-                    new_u = self.reactor_underflow_lambda[i] * \
-                        (1.0 - self.lagrange_decay)
-                self.reactor_underflow_lambda[i] = min(
-                    self.lagrange_max, max(0.0, new_u))
+        r_underflow = np.maximum(0.0, (self.DRY_FLOOR - self.M) / self.DRY_FLOOR)
+        underflow_viol_mask = r_underflow > 0
+        if np.any(underflow_viol_mask):
+            constraint_violated = True
+            constraint_violated_local |= underflow_viol_mask
+            violation_id = 2
+            violated_constraints.add(2)
+        lagrange_r_underflow = np.maximum(0.0, r_underflow - self.lagrange_target_slack)
+        lagrange_penalty_local += self.reactor_underflow_lambda * lagrange_r_underflow
+        lagrange_penalty_local += np.where(
+            underflow_viol_mask, BASE_SPIKE * (1.0 + r_underflow), 0.0)
+        if self.lagrange_updates_enabled:
+            self.reactor_underflow_lambda = np.clip(
+                np.where(lagrange_r_underflow > 0,
+                         self.reactor_underflow_lambda + self.lagrange_lr * lagrange_r_underflow,
+                         self.reactor_underflow_lambda * (1.0 - self.lagrange_decay)),
+                0.0, self.lagrange_max)
 
         # Central Hub Boundaries
         # Storage overflow: normalized by S_max → proportional fractional excess.
@@ -628,10 +584,12 @@ class FermentationEnv:
         # running dry, providing gradient signal well before the hard S_min
         # constraint fires and escalating sharply once it does:
         #
-        #   Log-barrier: activates when S < 2·S_min.  The -log(ratio) term
-        #     produces a smooth, steeply increasing penalty whose gradient
-        #     grows as 1/S_mass — giving the PPO policy an increasingly
-        #     urgent signal to push more outflow into storage.
+        #   Log-barrier: activates when S < 16·S_min (≈20% of S_max, ~80,000 kg).
+        #     Raising the activation threshold from 2×S_min to 16×S_min gives the
+        #     policy ~50 extra steps of warning before hitting the hard limit, since
+        #     storage drains at 1,500 kg/hr and reactors can only replenish during
+        #     stage 3.  The -log(ratio) term steepens as S→0 so the signal escalates
+        #     naturally without a separate decay schedule.
         #
         #   Hard spike: fires when S < S_min.  A flat 0.15 base plus a term
         #     proportional to the fractional shortfall ensures the penalty
@@ -640,7 +598,7 @@ class FermentationEnv:
         _storage_barrier_coef = 0.001
         _storage_spike_base = 0.005
         s_ratio = self.S_mass / self.S_max
-        s_barrier_threshold = (2.0 * self.S_min) / self.S_max  # normalized
+        s_barrier_threshold = (16.0 * self.S_min) / self.S_max  # normalized (~0.20)
         storage_underflow_extra = 0.0
         if 0.0 < s_ratio < s_barrier_threshold:
             # Log-barrier: -log(s_ratio) rises steeply as storage empties.
@@ -656,10 +614,7 @@ class FermentationEnv:
         if storage_underflow_extra > 0.0:
             constraint_penalty_arr += storage_underflow_extra / self.n_reactors
 
-        eff_penalty_arr = np.zeros(self.n_reactors)
-        for i in range(self.n_reactors):
-            if self.current_stage[i] == 3:
-                eff_penalty_arr[i] += 0.0005
+        eff_penalty_arr = np.where(self.current_stage == 3, 0.0005, 0.0)
 
         if is_first:
             current_flow_action = a_clipped.reshape(self.n_reactors, 4)[:, 1:4]

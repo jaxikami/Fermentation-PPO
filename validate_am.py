@@ -94,136 +94,75 @@ def check_mass_balance_safety(states, actions, env, device):
 
 
 # ─── Gradient Projection (standalone version for validation) ───────────────
-def project_to_safe(model, state, action, max_steps=200, lr=0.25, threshold=0.85):
+def project_to_safe(model, state, action, max_steps=3, lr=0.3, threshold=0.85):
     """
     Gradient-based projection toward the learned safety boundary.
+    Mirrors the exact logic used in agent_safe.py.
 
-    Starting from the proposed action, takes gradient steps to maximize
-    p(safe | state, action) until it crosses the threshold.
-    Only moves dimensions that are physically active for the current stage
-    (SE-RL mask), and always freezes the time multiplier (index 0).
-
-    When the network's gradient is unreliable (e.g. the outflow dim in Stage 3
-    underflow where training-distribution bias gives a positive gradient at the
-    max-outflow wall), the gradient loop stalls at the bound.  Two physics-
-    motivated safety nets handle this without touching the gradient logic:
-
-      Pre-shortcut  — before the loop, try all active flows at −1.0 (the most
-                      conservative action).  Return it immediately if p ≥ threshold.
-      Post-hoc      — after the loop, for any sample that still failed, switch to
-                      the all-minimum action if the classifier rates it higher than
-                      the stuck-loop action.  The physical safety check then uses
-                      the corrected action rather than the stalled one.
+    The model now outputs a continuous signed margin.  classify() maps it
+    through sigmoid so the 0.85 threshold still applies as before.
     """
     a = action.clone().detach()
     state_fixed = state.detach()
 
     # SE-RL stage mask: binary [batch, n_reactors, 4], 1=active 0=blocked
-    stage_mask = FermentationEnv.get_action_mask(state_fixed)  # computed once
+    stage_mask = FermentationEnv.get_action_mask(state_fixed)
 
-    # Quick check: if already safe, return immediately
+    # Fast path: action is already safe — skip all autograd work.
     with torch.no_grad():
         p = model.classify(state_fixed, a)
         if p.min().item() >= threshold:
             return a
 
-    # ── Physics-motivated pre-shortcut ─────────────────────────────────────
-    # Build "a_all_min": set every flow dimension (indices 1-3) to −1.0 while
-    # leaving the time multiplier (index 0) unchanged.  This is the most
-    # conservative physically possible action — zero feed and zero outflow.
-    # If the classifier already rates this as safe, return it immediately and
-    # skip the gradient loop entirely.
-    with torch.no_grad():
-        a_all_min = a.clone()
-        a_all_min[:, :, 1:] = -1.0
-        p_all_min = model.classify(state_fixed, a_all_min)
-        if p_all_min.min().item() >= threshold:
-            return a_all_min
-        # For samples where the all-min action is already safe, freeze them
-        # at that action so the gradient loop doesn't inadvertently worsen them.
-        pre_safe = (p_all_min >= threshold).unsqueeze(-1).unsqueeze(-1)
-        a = torch.where(pre_safe, a_all_min, a)
-
-    # Gradient ascent on the classifier logit rather than the margin
-    # regression head. The BCE-trained logit has a geometrically cleaner
-    # gradient field w.r.t. action — margin is a pointwise regression
-    # target whose gradient is unreliable in distribution-edge corners
-    # (e.g. max-feed near-overflow, max-drain near-floor).
-    # torch.autograd.grad() explicitly returns the input gradient even
-    # when all model parameters have requires_grad=False.
     with torch.enable_grad():
         for step in range(max_steps):
             a_var = a.clone().requires_grad_(True)
-            logit, margin = model(state_fixed, a_var)
+            # model() now returns a single margin scalar [batch]; no tuple unpack.
+            margin = model(state_fixed, a_var)
 
-            # Compute gradient before the early-exit check so grad is
-            # always bound when we reach the no_grad update block.
-            grad = torch.autograd.grad(logit.sum(), a_var)[0]
-
-            p = torch.sigmoid(logit)
+            p = torch.sigmoid(margin)
             p_min = p.min().item()
             if p_min >= threshold:
                 return a_var.detach()
 
+            grad = torch.autograd.grad(margin.sum(), a_var)[0]
+
             with torch.no_grad():
-                # Zero time-multiplier (index 0) — always frozen.
                 grad = grad.clone()
                 grad[:, :, 0] = 0.0
-                # Zeroes stage-inactive dimensions before normalizing to concentrate
-                # the gradient step entirely within the physically active action space.
                 grad = grad * stage_mask
 
-                # Zero out gradient components that are pushing against hard bounds.
-                # If an action reaches -1.0 and gradient wants to push it lower, clamping ignores it,
-                # but if we don't zero it BEFORE normalization, it monopolizes the L2 norm and
-                # starves other active dimensions, causing the projection to stall!
-                at_lower_bound = (a_var.data <= -0.9999) & (grad < 0)
-                at_upper_bound = (a_var.data >= 0.9999) & (grad > 0)
-                grad[at_lower_bound | at_upper_bound] = 0.0
+                grad_original = grad.clone()
 
-                # Per-dimension sign-based stepping: each active action dimension
-                # advances by a full step independently. This prevents high-capacity
-                # dimensions (e.g., LF in Reactor 2, which has 4× flow rate) from
-                # monopolizing the L2-normalized gradient direction and starving
-                # lower-capacity dims (C5) of gradient signal — which is specifically
-                # what caused Stage 1 overflow projection to fail while Stage 3 tests
-                # (single active dim) passed. With sign-based stepping, both LF and C5
-                # receive the full step_tensor displacement per iteration.
+                at_lower = (a_var.data <= -0.9999) & (grad < 0)
+                at_upper = (a_var.data >= 0.9999) & (grad > 0)
+                grad[at_lower | at_upper] = 0.0
+
                 grad_dir = grad.sign()
 
-                unsafe_ratio = max(
-                    0.0, (threshold - p_min) / max(threshold, 1e-6))
+                # Anti-stall: if the network's gradient is perfectly zeroed out by the bounds
+                # but we are still unsafe, the physical reality is that flows must be reduced.
+                # We force the gradient direction downward to back away from the unsafe wall.
+                # Fix: Check per-reactor instead of globally across the batch, and ONLY apply 
+                # if the original neural network gradient was zero (preventing boundary oscillations).
+                zero_mask = (grad_original.sign() == 0).all(dim=2)  # [batch, n_reactors]
+                if zero_mask.any():
+                    fallback = -1.0 * stage_mask[zero_mask] # [num_stalled, 4]
+                    fallback[:, 0] = 0.0
+                    grad_dir[zero_mask] = fallback
+
+                unsafe_ratio = max(0.0, (threshold - p_min) / max(threshold, 1e-6))
                 severity_scale = 0.35 + 1.65 * unsafe_ratio
-                decay = 1.0 / np.sqrt(step + 1.0)
 
-                step_tensor = lr * severity_scale * decay
+                step_tensor = lr * severity_scale
                 a_new = a_var.data + step_tensor * grad_dir
-                a_new = torch.clamp(a_new, -1.0, 1.0)
-
-                # Freeze actions for samples that have collectively reached safety threshold
-                safe_mask = (p >= threshold).unsqueeze(-1).unsqueeze(-1)
-                a = torch.where(safe_mask, a_var.data, a_new)
-
-    # ── Post-hoc fallback ──────────────────────────────────────────────────
-    # The gradient loop can stall when the network's gradient for an action dim
-    # points INTO a hard bound (e.g. positive gradient for outflow stuck at +1.0
-    # in a near-empty Stage 3 reactor).  In that case `at_upper_bound` zeros the
-    # gradient, the action never moves, and we exit here with a dangerously bad
-    # action.  Remedy: if the all-minimum-flow action (computed before the loop)
-    # is rated higher by the classifier than the stalled action, switch to it.
-    # The physical safety check then uses this corrected, conservative action.
-    with torch.no_grad():
-        p_final = model.classify(state_fixed, a)
-        still_unsafe = p_final < threshold          # [N] bool
-        min_is_better = p_all_min > p_final          # [N] bool
-        use_min = (still_unsafe & min_is_better).unsqueeze(-1).unsqueeze(-1)
-        a = torch.where(use_min, a_all_min, a)
+                a = torch.clamp(a_new, -1.0, 1.0)
 
     return a.detach()
 
 
 # ─── Test Suite ────────────────────────────────────────────────────────────
-def run_validation():
+def run_validation(model=None):
     """
     Comprehensive validation of the safety boundary classifier.
 
@@ -242,18 +181,20 @@ def run_validation():
         max_flow_LF=cfg['max_flow_LF'], max_flow_C5=cfg['max_flow_C5']
     )
 
-    # Load the trained classifier
-    model = ActionProjectionNetwork(
-        state_dim=env.stateDim, action_dim=env.actionDim).to(device)
+    if model is None:
+        # Load the trained classifier
+        model = ActionProjectionNetwork(
+            state_dim=env.stateDim, action_dim=env.actionDim).to(device)
 
-    policy_path = os.path.join("policy", "action_projection_network.pth")
-    if not os.path.exists(policy_path):
-        print(
-            f"ERROR: No classifier found at {policy_path}. Run train_am.py first.")
-        sys.exit(1)
+        policy_path = os.path.join("policy", "action_projection_network.pth")
+        if not os.path.exists(policy_path):
+            print(
+                f"ERROR: No classifier found at {policy_path}. Run train_am.py first.")
+            sys.exit(1)
 
-    model.load_state_dict(torch.load(
-        policy_path, map_location=device, weights_only=True))
+        model.load_state_dict(torch.load(
+            policy_path, map_location=device, weights_only=True))
+        
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
@@ -274,13 +215,16 @@ def run_validation():
     # ═════════════════════════════════════════════════════════════════════
     print("\n─── Test 1: Classification Accuracy ───")
     test_size = 100000
-    states, actions, is_safe_gt, _ = get_fresh_batch_dataset(
+    states, actions, labels, margins_gt = get_fresh_batch_dataset(
         test_size, bias=0.85)
 
+    # Ground truth: margin >= 0 is physically safe.
+    gt = (margins_gt >= 0.0).float()
+
     with torch.no_grad():
-        logits, _ = model(states, actions)
-        predicted = (logits >= 0.0).float()
-        gt = is_safe_gt
+        # model() returns a scalar margin [N]; classify() maps it to [0,1] via sigmoid.
+        margin_pred = model(states, actions)
+        predicted = (margin_pred >= 0.0).float()
 
     accuracy = (predicted == gt).float().mean().item()
     n_safe = gt.sum().item()
@@ -295,7 +239,7 @@ def run_validation():
     unsafe_precision = true_positive / max(true_positive + false_positive, 1)
 
     print(
-        f"  Samples: {test_size:,} ({n_safe:.0f} safe, {n_unsafe:.0f} unsafe)")
+        f"  Samples: {test_size:,} ({int(n_safe):,} safe, {int(n_unsafe):,} unsafe)")
     print(f"  Overall Accuracy:   {accuracy:.4f}")
     print(
         f"  Unsafe Recall:      {unsafe_recall:.4f}  (catch rate for dangerous actions)")
@@ -351,7 +295,7 @@ def run_validation():
         f"  Classified as unsafe: {classified_unsafe}/{N_stress} ({classified_unsafe/N_stress:.1%})")
 
     projected_actions = project_to_safe(
-        model, stress_states, overflow_actions, max_steps=100)
+        model, stress_states, overflow_actions)
     is_safe_after = check_mass_balance_safety(
         stress_states, projected_actions, env, device)
     safe_count = is_safe_after.sum().item()
@@ -406,7 +350,7 @@ def run_validation():
         f"  Classified as unsafe: {classified_unsafe}/{N_stress} ({classified_unsafe/N_stress:.1%})")
 
     projected_actions = project_to_safe(
-        model, stress_states_low, underflow_actions, max_steps=100)
+        model, stress_states_low, underflow_actions)
     is_safe_after = check_mass_balance_safety(
         stress_states_low, projected_actions, env, device)
     safe_count = is_safe_after.sum().item()
@@ -462,7 +406,7 @@ def run_validation():
         f"  Classified as unsafe: {classified_unsafe}/{N_stress} ({classified_unsafe/N_stress:.1%})")
 
     projected_actions = project_to_safe(
-        model, stress_states_stor, storage_actions, max_steps=100)
+        model, stress_states_stor, storage_actions)
     is_safe_after = check_mass_balance_safety(
         stress_states_stor, projected_actions, env, device)
     safe_count = is_safe_after.sum().item()
@@ -577,6 +521,8 @@ def run_validation():
     plt.savefig(os.path.join('am_plot', 'am_validation.png'), dpi=150)
     plt.close()
     print(f"[Plot] Saved validation bar chart → am_plot/am_validation.png")
+    
+    return all_passed
 
 
 if __name__ == "__main__":

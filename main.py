@@ -27,13 +27,13 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
 RUN_BASELINE = False
-EVAL_ONLY = True
+EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
     'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
-EVAL_NOISE_MODE = 'state'  # Options: 'action', 'state', 'all', 'none'
+EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
 # Episodes between incremental forecaster fine-tuning sessions
 SF_FINETUNE_INTERVAL = 5000
 
@@ -63,10 +63,14 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     FEED_DIMS = [1, 2, 3]
 
     # State observation indices for noise (excluding rigid time variables like Stage and Credit)
-    # Total dims per reactor = 25: indices 0-14 Conc, 15 Mass, 16-20 Stage One-Hot, 21 Credit, 22-24 Globals
-    # Only Conc (0-14) and Mass (15), and globals receive sensor noise.
+    # Per-reactor state layout (28 dims):
+    #   0-14  Concentrations, 15 Mass, 16-20 Stage one-hot, 21 Credit,
+    #   22-24 Structural HW limits (Mmax, Fmax_LF, Fmax_C5) — FIXED, no noise,
+    #   25    norm_S (global storage — sensor reading),
+    #   26    norm_LF (global LF supply — sensor reading),
+    #   27    norm_C5 (global C5 supply — sensor reading).
     STATE_NOISE_DIMS = list(range(16))
-    GLOBAL_NOISE_DIMS = [22, 23, 24]
+    GLOBAL_NOISE_DIMS = [25, 26, 27]
 
     best_reward = -float('inf')
     best_trajectory = None
@@ -274,7 +278,7 @@ def train():
     )
 
     # ---------------- PPO and scheduler hyperparameters ----------------
-    update_timestep = int(env.max_steps / env.control_action_interval) * 5
+    update_timestep = int(env.max_steps / env.control_action_interval) * 10
     K_epochs = 3
     eps_clip = 0.2
     gamma = 0.95
@@ -320,6 +324,10 @@ def train():
             use_safeguard=True,
         )
     memory = PPOMemory()
+    # Pre-allocate contiguous numpy buffers sized to one update window.
+    # This eliminates per-step Python list growth and the np.array(list)
+    # reconstruction overhead at learn() time (see PPOMemory.reserve).
+    memory.reserve(update_timestep, env.n_reactors, env.stateDim, env.actionDim)
 
     # Explicitly disabled per user request during training
     if hasattr(agent, 'storage_forecaster') and agent.storage_forecaster is not None:
@@ -377,14 +385,13 @@ def train():
             action, latent_z, log_prob, state_aug = agent.select_action(state)
             episode_safe_actions.append(action)
 
-            # 2) Store rollout experience.
-            memory.states.append(state_aug)
-            memory.actions.append(latent_z)
-            memory.logprobs.append(np.atleast_1d(log_prob))
-            memory.safe_actions.append(action)
-
             # 3) Environment step with mapped physical action.
             state, reward, done, info = env.step(action)
+
+            # 2) Store rollout experience (after step so reward is known).
+            memory.append(state_aug, latent_z,
+                          np.atleast_1d(log_prob), action,
+                          reward, done)
 
             # Accumulate reward components.
             for k in track_keys:
@@ -398,8 +405,6 @@ def train():
             if "violation_ids" in info:
                 ep_violation_ids.update(info["violation_ids"])
 
-            memory.rewards.append(reward)
-            memory.is_terminals.append(done)
             ep_reward += np.sum(reward)
             global_step += 1
 
@@ -453,7 +458,9 @@ def train():
         else:
             cv_type_str = "0"
 
-        # Progress bar: episode totals and violation id.
+        # Progress bar: episode totals, violation id, and APN projection stats.
+        proj_stats = (agent.get_and_reset_proj_stats()
+                      if hasattr(agent, 'get_and_reset_proj_stats') else {})
         pbar.set_postfix({
             'Rwd': f'{ep_reward:.3f}',
             'Prod': f'{ep_components["prod"]:.4f}',
@@ -464,6 +471,10 @@ def train():
             'ActStd': f'{ep_action_std:.2f}',
             'CV_type': cv_type_str,
             'CV_cnt': int(ep_components.get("violation_count", 0)),
+            # APN projection diagnostics: % of steps that were already safe,
+            # and mean gradient iterations when projection was actually needed.
+            'P_noop%': f'{100*proj_stats["noop"]/max(proj_stats["calls"],1):.0f}' if proj_stats else '-',
+            'P_avgIt': f'{proj_stats["avg_it"]:.1f}' if proj_stats else '-',
         })
 
         # Early stopping after warmup.

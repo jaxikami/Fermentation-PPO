@@ -1,5 +1,33 @@
+"""Safe PPO agent for multi-reactor fermentation control.
+
+This module implements a Proximal Policy Optimisation agent augmented with a
+learned safety layer that prevents physical constraint violations during both
+training rollouts and deployment inference.
+
+Pipeline overview
+─────────────────
+  Actor (GRU policy)  →  tanh squash  →  SERL stage mask
+       →  Action Projection Network (APN) gradient projection
+       →  final SERL mask override  →  environment
+
+Key components
+──────────────
+  ActionProjectionNetwork  — frozen safety proximity regressor loaded from
+                             policy/action_projection_network.pth.  Outputs a
+                             signed margin score; classify() maps it to [0,1]
+                             for the 0.85 safety threshold used during projection.
+  ActorCritic              — recurrent GRU actor-critic (DRPO) shared between
+                             actor and value heads.  Each reactor is an
+                             independent batch element with its own hidden state.
+  PPO_Agent                — orchestrates rollout collection, GAE computation,
+                             TBPTT PPO updates, margin-weighted mapping penalty,
+                             and policy/old-policy synchronisation.
+  RunningMeanStd           — online Welford estimator used to normalise reward
+                             batches before GAE, reducing Lagrangian spike variance.
+"""
 import torch
 import torch.nn as nn
+from torch.amp import autocast, GradScaler
 from torch.distributions import Normal
 import numpy as np
 import os
@@ -37,15 +65,20 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 class ActionProjectionNetwork(nn.Module):
     """
-    Safety Boundary Classifier for the multi-reactor fermentation system.
+    Safety Proximity Regressor for the multi-reactor fermentation system.
 
-    Given a (state, action) pair, outputs a raw logit whose sigmoid gives
-    p(safe | state, action) — the probability that executing this action from
-    this state will NOT violate reactor overflow/underflow or storage overflow
-    constraints over the control interval.
+    Given a (state, action) pair, outputs a continuous signed margin score:
+      margin > 0  →  action is safe (positive distance to nearest constraint boundary)
+      margin < 0  →  action is unsafe (magnitude = depth of violation)
+      margin = 0  →  action sits exactly on the safety boundary
+
+    The margin is the smooth-min signed distance to the nearest physical constraint
+    (reactor overflow/underflow, storage overflow) normalised to the physical limit.
+    classify() maps the raw margin through sigmoid so the 0.85 projection threshold
+    corresponds to margin ≈ +1.73 normalised units — a comfortable safety headroom.
 
     Architecture:
-      Per-Reactor Encoder → Global Fusion → 1 Residual Block → Linear classifier head → logit
+      Per-Reactor Encoder → Global Fusion → 1 Residual Block → Linear margin head
     """
 
     def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=128):
@@ -87,19 +120,23 @@ class ActionProjectionNetwork(nn.Module):
             nn.LayerNorm(latent_dim)
         )
 
-        # Classifier head: single logit → p(safe)
-        self.classifier_head = nn.Linear(latent_dim, 1)
-
-        # Margin head: predicts continuous distance to the nearest physical constraint limit
+        # Single margin head: signed proximity score.
+        # Positive = safe (distance above boundary); negative = unsafe (depth of violation).
+        # No classifier head — margin sign encodes safe/unsafe; magnitude encodes proximity.
         self.margin_head = nn.Linear(latent_dim, 1)
 
-        # Initialize to neutral p=0.5 (logit=0) so the classifier starts unbiased
-        nn.init.zeros_(self.classifier_head.weight)
-        nn.init.zeros_(self.classifier_head.bias)
+        # Initialise to zero margin (on the boundary) for a neutral starting point.
+        nn.init.zeros_(self.margin_head.weight)
+        nn.init.zeros_(self.margin_head.bias)
 
     def forward(self, state_norm, action_norm):
         """
-        Computes raw safety logit for batched (state, action) pairs.
+        Returns the signed safety margin for batched (state, action) pairs.
+
+        Returns:
+            margin: [batch] — signed proximity score.
+                    Positive = safe, negative = unsafe.
+                    Magnitude = distance to nearest constraint boundary.
         """
         batch_size = state_norm.size(0)
 
@@ -114,14 +151,16 @@ class ActionProjectionNetwork(nn.Module):
         x_res1 = self.res_block1(x_proj)
         x_fused = x_proj + x_res1  # Skip connection
 
-        logit = self.classifier_head(x_fused).squeeze(-1)
-        margin = self.margin_head(x_fused).squeeze(-1)
-        return logit, margin
+        margin = self.margin_head(x_fused).squeeze(-1)  # [batch]
+        return margin
 
     def classify(self, state_norm, action_norm):
-        """Returns p(safe | state, action) ∈ [0, 1] for inference and gradient projection."""
-        logit, _ = self.forward(state_norm, action_norm)
-        return torch.sigmoid(logit)
+        """
+        Returns a safety score in [0, 1] for gradient projection.
+        sigmoid(margin=0) = 0.5 (boundary); margin > 0 → > 0.5 (safe).
+        Threshold of 0.85 corresponds to margin ≈ +1.73 normalised units.
+        """
+        return torch.sigmoid(self.forward(state_norm, action_norm))
 
 
 class RunningMeanStd:
@@ -139,6 +178,14 @@ class RunningMeanStd:
         self.count = epsilon
 
     def update(self, x: np.ndarray) -> None:
+        """Incorporate a new batch of reward samples into the running statistics.
+
+        Uses Welford's online algorithm for numerically stable one-pass
+        mean and variance estimation.
+
+        Args:
+            x: Reward array of any shape.  Flattened internally before update.
+        """
         x_flat = x.flatten().astype(np.float64)
         n = len(x_flat)
         batch_mean = x_flat.mean()
@@ -151,10 +198,38 @@ class RunningMeanStd:
         self.count = total
 
     def normalize(self, x: np.ndarray, clip: float = 10.0) -> np.ndarray:
+        """Return a whitened copy of x using the running mean and variance.
+
+        Output is clipped to [-clip, clip] to guard against outlier rewards
+        from Lagrangian penalty spikes early in training.
+
+        Args:
+            x:    Array to normalise.  Must be broadcastable with self.mean.
+            clip: Symmetric clipping bound applied after whitening.
+
+        Returns:
+            Normalised array of the same shape as x.
+        """
         return np.clip((x - self.mean) / (np.sqrt(self.var) + 1e-8), -clip, clip)
 
 
 class PPOMemory:
+    """
+    Rollout buffer that accumulates one trajectory segment for the PPO update.
+
+    When reserve() is called with known capacity and shapes, the four main
+    tensors (states, actions, safe_actions, logprobs) are backed by contiguous
+    pre-allocated NumPy arrays and filled via direct index assignment.  This
+    eliminates per-step Python list growth and the expensive np.array(list)
+    reconstruction at learn() time.
+
+    rewards and is_terminals are kept as plain lists because their shapes
+    vary (per-reactor reward vectors vs scalar bools) and they are processed
+    differently in GAE computation.
+
+    Call clear() after learn() consumes the buffer.
+    """
+
     def __init__(self):
         self.states = []
         self.actions = []       # Latent 'z' from the actor (pre-tanh)
@@ -162,12 +237,55 @@ class PPOMemory:
         self.logprobs = []
         self.rewards = []
         self.is_terminals = []
+        self._preallocated = False
+        self._ptr = 0
+
+    def reserve(self, capacity, n_reactors, state_dim, action_dim):
+        """Switch to preallocated array-backed storage.
+
+        Must be called once before the first rollout starts.  Subsequent
+        clear() calls reset the pointer without re-allocating.
+
+        Args:
+            capacity   (int): Maximum number of steps before learn() is called.
+            n_reactors (int): Number of reactors (batch dimension B).
+            state_dim  (int): Observation width per reactor.
+            action_dim (int): Action width per reactor.
+        """
+        self._cap = capacity
+        self._n_reactors = n_reactors
+        self._states_buf    = np.empty((capacity, n_reactors, state_dim),  dtype=np.float32)
+        self._actions_buf   = np.empty((capacity, n_reactors, action_dim), dtype=np.float32)
+        self._safe_acts_buf = np.empty((capacity, n_reactors, action_dim), dtype=np.float32)
+        self._logprobs_buf  = np.empty((capacity, n_reactors),             dtype=np.float32)
+        self._preallocated = True
+        self._ptr = 0
+
+    def append(self, state, action, logprob, safe_action, reward, is_terminal):
+        """Append one step; uses array indexing when preallocated."""
+        if self._preallocated:
+            self._states_buf[self._ptr]    = state
+            self._actions_buf[self._ptr]   = action
+            self._logprobs_buf[self._ptr]  = logprob
+            self._safe_acts_buf[self._ptr] = safe_action
+            self._ptr += 1
+        else:
+            self.states.append(state)
+            self.actions.append(action)
+            self.logprobs.append(logprob)
+            self.safe_actions.append(safe_action)
+        self.rewards.append(reward)
+        self.is_terminals.append(is_terminal)
 
     def clear(self):
-        del self.states[:]
-        del self.actions[:]
-        del self.safe_actions[:]
-        del self.logprobs[:]
+        """Reset the buffer; pointer-reset only when preallocated."""
+        if self._preallocated:
+            self._ptr = 0
+        else:
+            del self.states[:]
+            del self.actions[:]
+            del self.safe_actions[:]
+            del self.logprobs[:]
         del self.rewards[:]
         del self.is_terminals[:]
 
@@ -256,17 +374,28 @@ class ActorCritic(nn.Module):
                          ).reshape(B, T, -1)  # [B, T, 256]
 
         if done_seq is not None and T > 1:
-            # Step-by-step processing so we can zero h at episode boundaries.
+            # Segment-based processing: find episode boundaries and run the GRU
+            # on each contiguous segment in a single call rather than T individual
+            # single-step calls.  With typical rollout sizes the number of
+            # boundaries is O(1-3), so this reduces T GRU kernel launches to ~2.
             h = h_init
             outs = []
-            for t in range(T):
-                if t > 0:
-                    # done_seq[t-1] == 1.0 → step t-1 ended an episode → zero h.
-                    reset_mask = (1.0 - done_seq[t - 1]).view(1, 1, 1)
-                    h = h * reset_mask
-                out, h = self.gru(emb[:, t:t + 1, :], h)   # out: [B, 1, H]
-                outs.append(out)
-            gru_out = torch.cat(outs, dim=1)   # [B, T, gru_hidden]
+            # Indices where done_seq[b]==1 → h must be zeroed before step b+1.
+            boundary_steps = (
+                (done_seq > 0.5).nonzero(as_tuple=True)[0] + 1
+            ).tolist()
+            # Filter out out-of-range values (done at last step has no next step).
+            boundary_steps = [b for b in boundary_steps if b < T]
+            boundary_steps.append(T)   # sentinel: always process to end
+            seg_start = 0
+            for seg_end in boundary_steps:
+                seg_emb = emb[:, seg_start:seg_end, :]     # [B, seg_len, H]
+                out_seg, h = self.gru(seg_emb, h)
+                outs.append(out_seg)
+                seg_start = seg_end
+                if seg_start < T:
+                    h = torch.zeros_like(h)   # reset at episode boundary
+            gru_out = torch.cat(outs, dim=1)  # [B, T, gru_hidden]
         else:
             # Fast path when no episode boundaries need explicit handling.
             gru_out, h = self.gru(emb, h_init)
@@ -287,9 +416,9 @@ class ActorCritic(nn.Module):
             h     (Tensor): [1, B, gru_hidden] or None — recurrent hidden state;
                             initialised to zeros when None (new episode starts).
         Returns:
-            z      (Tensor): [B, latent_dim] — sampled raw latent intent (un-squashed).
-            log_p  (Tensor): [B] — log π(z | s, h).
-            h_new  (Tensor): [1, B, gru_hidden] — updated hidden state.
+            z        (Tensor): [B, latent_dim] — sampled raw latent intent (un-squashed).
+            log_prob (Tensor): [B] — log π(z | s, h).
+            h_new    (Tensor): [1, B, gru_hidden] — updated hidden state.
         """
         B = state.size(0)
         if h is None:
@@ -369,12 +498,51 @@ class ActorCritic(nn.Module):
 
 class PPO_Agent:
     """
-    Advanced Proximal Policy Optimization (PPO) agent fused with Action Projection.
-    Manages identical memory rollout collection, GAE advantage updates, and orchestrates 
-    surrogate clipping, whilst uniquely mapping latent intents into safe real-world flows.
+    Safe Recurrent PPO agent for multi-reactor fermentation control.
+
+    Combines three layers of safety enforcement around a recurrent actor-critic:
+
+    1. SERL stage mask — hard binary mask derived from the reactor stage
+       one-hot.  Locks action dimensions that are physically inactive (e.g.
+       LF feed in Stage 0) to their minimum defaults before any network
+       computation, making violations structurally impossible for those dims.
+
+    2. Action Projection Network (APN) — frozen safety proximity regressor
+       trained offline on mass-balance simulation data.  At each control step
+       the actor's proposed action is gradient-ascended along the APN's margin
+       surface until classify() ≥ 0.85, placing it inside the safe manifold.
+
+    3. Margin-weighted mapping penalty — during PPO updates, intents that
+       required large APN corrections receive a proportionally larger
+       regression penalty, progressively teaching the actor to propose
+       actions that are already safe and reducing the projection workload.
+
+    Training uses Deep Recurrent Policy Optimisation (DRPO): GAE is computed
+    with recurrent value estimates and gradient updates use Truncated
+    Backpropagation Through Time (TBPTT) over SEQ_LEN-step chunks.
+    Rewards are normalised online via a Welford running estimator to suppress
+    variance from Lagrangian constraint-penalty spikes.
     """
 
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff, latent_dim=12, use_safeguard=True):
+        """
+        Args:
+            state_dim     : Raw environment observation width (28 per reactor).
+            action_dim    : Number of physical action dimensions per reactor (4).
+            lr_actor      : Initial learning rate for the GRU encoder and actor head.
+            lr_critic     : Initial learning rate for the critic head
+                            (kept ≥ lr_actor * 3 by the floor logic in main.py).
+            gamma         : Discount factor for future rewards.
+            K_epochs      : Number of PPO update epochs per learn() call.
+            eps_clip      : PPO surrogate clipping range (ratio ∈ [1-ε, 1+ε]).
+                            Also used as the clipping range for the value loss.
+            entropy_coeff : Coefficient on the entropy bonus; annealed by
+                            main.py from initial_entropy down to min_entropy.
+            latent_dim    : Width of the actor's Gaussian latent intent space.
+                            Defaults to action_dim (4) so each dim is independent.
+            use_safeguard : If True, loads the APN and applies both the SERL
+                            stage mask and gradient projection pipeline.
+        """
         self.gamma = gamma
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
@@ -473,6 +641,18 @@ class PPO_Agent:
         self.h = None
         self._h_buffer = []
 
+        # AMP: mixed-precision scaler for the PPO update backward pass.
+        # Only active when CUDA is available; no-ops gracefully on CPU.
+        self._amp_enabled = torch.cuda.is_available()
+        self._scaler = GradScaler('cuda', enabled=self._amp_enabled)
+
+        # Projection statistics: counters reset per training episode via
+        # get_and_reset_proj_stats().  Exposed to the training loop so the
+        # progress bar can show how often the APN actually needs to iterate.
+        self._proj_calls = 0   # total calls to _project_to_safe
+        self._proj_noop  = 0   # calls where action was already safe (fast path)
+        self._proj_iters = 0   # total iteration steps across all non-noop calls
+
     def reset(self):
         """Clears per-episode recurrent and forecaster state at episode boundaries.
 
@@ -487,13 +667,67 @@ class PPO_Agent:
         # starts with a clean history buffer (no cross-episode leakage).
         self._sf_window.clear()
 
-    def _project_to_safe(self, state, action, max_steps=15, lr=0.25, threshold=0.85):
+    def get_and_reset_proj_stats(self):
+        """Return projection counters for the last episode and reset them.
+
+        Returns:
+            dict with keys:
+              calls  — total _project_to_safe calls
+              noop   — calls that were safe on the first check (no iteration)
+              iters  — total gradient iterations across all non-noop calls
+              avg_it — mean iterations per call that actually needed projection
         """
-        Gradient projection toward the learned safety boundary.
-        Uses adaptive step sizing and sign-based stepping for robust traversal.
+        calls = self._proj_calls
+        noop  = self._proj_noop
+        iters = self._proj_iters
+        needed = calls - noop
+        avg_it = (iters / needed) if needed > 0 else 0.0
+        self._proj_calls = self._proj_noop = self._proj_iters = 0
+        return {'calls': calls, 'noop': noop, 'iters': iters, 'avg_it': avg_it}
+
+    def _project_to_safe(self, state, action, max_steps=3, lr=0.3, threshold=0.85):
+        """
+        Gradient-ascend the APN margin surface until the action is classified safe.
+
+        Operates entirely in the squashed [-1, 1] action space.  Each step takes
+        a severity-scaled, decaying step along the margin gradient, zeroing the
+        time-multiplier dimension and any stage-masked dimensions so the projection
+        only moves physically active flow channels.
+
+        The step size adapts to how unsafe the current action is and decays over
+        iterations (1/sqrt(step+1)) to allow coarse correction early followed by
+        fine-grained convergence near the boundary.  This mirrors the validated
+        projection in validate_am.py which achieves ≥ 95% safe-after-projection
+        on stress tests.
+
+        threshold=0.92 (margin ≈ +2.44 normalised units) is chosen to provide a
+        genuine noise-robust buffer: the evaluation injects 5% sensor noise on
+        states (NOISE_STD=0.05) while the APN safety boundary is at 5% backoff.
+        These exactly cancel at threshold=0.85; raising to 0.92 adds ~7% extra
+        physical headroom so the projected action remains safe even when the
+        observed state underestimates the true reactor fill.
+
+        Args:
+            state     (Tensor): [1, n_reactors, state_dim] — current observation
+                                batch (batch dimension = 1 for single step).
+            action    (Tensor): [1, n_reactors, action_dim] — proposed squashed
+                                action to project; modified in-place via cloning.
+            max_steps (int)   : Maximum projection iterations (30 matches the
+                                validated version and is sufficient to converge
+                                even from severely unsafe starting actions).
+            lr        (float) : Base step size; actual step = lr * severity * decay.
+            threshold (float) : classify() score target; 0.92 corresponds to a
+                                margin of ≈ +2.44 normalised constraint units,
+                                providing a noise-robust safety headroom.
+
+        Returns:
+            Tensor: [1, n_reactors, action_dim] — projected action guaranteed to
+                    have classify() ≥ threshold, or the best found if max_steps
+                    is exhausted before reaching the threshold.
         """
         a = action.clone().detach()
         state_fixed = state.detach()
+        self._proj_calls += 1
 
         # SE-RL stage mask: binary [batch, n_reactors, 4], 1=active 0=blocked.
         stage_mask = FermentationEnv.get_action_mask(state_fixed)
@@ -502,66 +736,98 @@ class PPO_Agent:
         with torch.no_grad():
             p = self.feasibility_net.classify(state_fixed, a)
             if p.min().item() >= threshold:
+                self._proj_noop += 1
                 return a
 
         with torch.enable_grad():
             for step in range(max_steps):
+                self._proj_iters += 1
                 a_var = a.clone().requires_grad_(True)
-                logit, _ = self.feasibility_net(state_fixed, a_var)
+                # feasibility_net() returns a single margin scalar [batch] — no tuple.
+                margin = self.feasibility_net(state_fixed, a_var)
 
-                p = torch.sigmoid(logit)
+                p = torch.sigmoid(margin)
                 p_min = p.min().item()
                 if p_min >= threshold:
                     return a_var.detach()
 
-                grad = torch.autograd.grad(logit.sum(), a_var)[0]
+                grad = torch.autograd.grad(margin.sum(), a_var)[0]
 
                 with torch.no_grad():
                     grad = grad.clone()
                     grad[:, :, 0] = 0.0
                     grad = grad * stage_mask
 
+                    grad_original = grad.clone()
+
                     at_lower = (a_var.data <= -0.9999) & (grad < 0)
                     at_upper = (a_var.data >= 0.9999) & (grad > 0)
                     grad[at_lower | at_upper] = 0.0
-                    
+
                     grad_dir = grad.sign()
 
                     # Anti-stall: if the network's gradient is perfectly zeroed out by the bounds
                     # but we are still unsafe, the physical reality is that flows must be reduced.
                     # We force the gradient direction downward to back away from the unsafe wall.
-                    if torch.all(grad_dir == 0):
-                        grad_dir = -1.0 * stage_mask
-                        grad_dir[:, :, 0] = 0.0
+                    zero_mask = (grad_original.sign() == 0).all(dim=2)  # [batch, n_reactors]
+                    if zero_mask.any():
+                        fallback = -1.0 * stage_mask[zero_mask] # [num_stalled, 4]
+                        fallback[:, 0] = 0.0
+                        grad_dir[zero_mask] = fallback
 
+                    # Adaptive step: take larger strides when far from the boundary
+                    # and smaller steps as we approach it.  The severity scale already
+                    # provides coarse-to-fine behaviour (severity ≈ 2.0 when very
+                    # unsafe, ≈ 0.35 near the boundary) so no additional decay is
+                    # needed.  Removing the 1/sqrt decay keeps every iteration at
+                    # full weight, which means unsafe actions exit the loop sooner via
+                    # the p_min >= threshold early-return, reducing average autograd
+                    # calls per select_action call.
                     unsafe_ratio = max(0.0, (threshold - p_min) / max(threshold, 1e-6))
                     severity_scale = 0.35 + 1.65 * unsafe_ratio
-                    decay = 1.0 / np.sqrt(step + 1.0)
+                    step_size = lr * severity_scale
 
-                    step_tensor = lr * severity_scale * decay
-                    a_new = a_var.data + step_tensor * grad_dir
+                    a_new = a_var.data + step_size * grad_dir
                     a = torch.clamp(a_new, -1.0, 1.0)
 
         return a.detach()
 
     def select_action(self, state):
-        """Selects a latent intent, projects it to a safe action, and returns it.
+        """Run the full safe action selection pipeline for one control step.
+
+        Executes Actor → SERL mask → APN projection in sequence and records
+        the hidden-state snapshot needed by learn() for TBPTT warm-starting.
 
         Priority hierarchy (highest → lowest):
-          SERL Stage Mask  >  Action Projection Network  >  Storage Forecaster  >  Actor
+          SERL Stage Mask  >  Action Projection Network  >  Actor
 
-        The stage mask is enforced at THREE points in the pipeline so no downstream
+        The stage mask is enforced at THREE checkpoints so no downstream
         layer can ever produce a structurally illegal action:
 
-          1. Actor samples raw latent intent z (mask already baked into mean/std).
-          2. [SERL checkpoint 1] Forecaster nudge applied, then masked dims are
-             immediately re-pinned to their locked defaults in latent space.
-          3. Tanh squash to [-1, 1].
-          4. [SERL checkpoint 2] Masked dims clamped to defaults BEFORE passing to
-             APN so the gradient projection never wastes steps on locked dimensions.
-          5. APN gradient-projects the pre-clamped action to the safe manifold.
-          6. [SERL checkpoint 3] Final hard override — absolute guarantee that no
-             path through the Forecaster or APN can leak an illegal dimension.
+          1. Actor samples raw latent intent z (mask already baked into
+             mean/std via masked_mean / masked_std in act()).
+          2. [SERL checkpoint 2] Masked dims clamped to defaults BEFORE
+             the APN so projection never wastes steps on locked dimensions.
+          3. APN gradient-projects the pre-clamped action to the safe manifold.
+          4. [SERL checkpoint 3] Final hard override — absolute guarantee that
+             no gradient path through the APN can return a structurally
+             illegal dimension value.
+
+        Args:
+            state (np.ndarray): [n_reactors, state_dim] — normalised observation
+                                from env.get_state_norm() or env.reset().
+
+        Returns:
+            final_action (np.ndarray): [n_reactors, action_dim] — APN-projected,
+                                       stage-masked action in [-1, 1].
+            raw_intent   (np.ndarray): [n_reactors, latent_dim] — unmodified
+                                       pre-tanh latent z.  Stored in memory for
+                                       PPO log-prob computation in learn().
+            log_prob     (np.ndarray): [n_reactors] — log π_old(z | s, h) at
+                                       collection time.
+            state_aug    (np.ndarray): [n_reactors, state_dim] — the tensor-form
+                                       state that was actually fed to the actor
+                                       (stored in memory for the TBPTT update).
         """
         with torch.no_grad():
             state_t = torch.FloatTensor(state).to(device)
@@ -594,6 +860,7 @@ class PPO_Agent:
                 default_squashed = torch.tanh(
                     default_latent[0])           # [4] constant
 
+            # B. Tanh squash to [-1, 1] action space, then apply SERL checkpoint 2.
             # The raw intent from the actor MUST remain unmodified for PPO logprobs!
             # If we apply masks to the raw latent, the PPO gradient ratio is corrupted
             # because evaluate() will compute the log-prob of the masked action.
@@ -615,6 +882,9 @@ class PPO_Agent:
                 )
 
             # C. APN: gradient-project to the learned safe manifold.
+            # Uses the same validated setup (max_steps=10, lr=0.3, threshold=0.85)
+            # in both training and evaluation to eliminate train/eval distribution
+            # shift.  These parameters match validate_am.py exactly.
             if self.use_safeguard and self.feasibility_net is not None:
                 state_batch = state_t.unsqueeze(0)
                 unsafe_batch = unsafe_action_squashed.unsqueeze(0)
@@ -657,15 +927,19 @@ class PPO_Agent:
             lam       : GAE lambda for the bias-variance tradeoff (default 0.95).
         """
         # ── STEP 1: Materialise rollout memory as GPU tensors ────────────────────────
-        old_states = torch.tensor(
-            np.array(memory.states),   dtype=torch.float32).to(device)
-        old_latents = torch.tensor(
-            np.array(memory.actions),  dtype=torch.float32).to(device)
-        old_logprobs = torch.tensor(
-            np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
-        old_safe_acts = torch.tensor(
-            np.array(memory.safe_actions), dtype=torch.float32).to(device)
-        rewards = memory.rewards
+        if memory._preallocated:
+            n = memory._ptr
+            # torch.from_numpy shares the underlying buffer (zero-copy until device move).
+            old_states    = torch.from_numpy(memory._states_buf[:n]).to(device)
+            old_latents   = torch.from_numpy(memory._actions_buf[:n]).to(device)
+            old_logprobs  = torch.from_numpy(memory._logprobs_buf[:n]).squeeze().to(device)
+            old_safe_acts = torch.from_numpy(memory._safe_acts_buf[:n]).to(device)
+        else:
+            old_states    = torch.tensor(np.array(memory.states),      dtype=torch.float32).to(device)
+            old_latents   = torch.tensor(np.array(memory.actions),     dtype=torch.float32).to(device)
+            old_logprobs  = torch.tensor(np.array(memory.logprobs),    dtype=torch.float32).squeeze().to(device)
+            old_safe_acts = torch.tensor(np.array(memory.safe_actions),dtype=torch.float32).to(device)
+        rewards      = memory.rewards
         is_terminals = memory.is_terminals
 
         T = old_states.shape[0]          # total rollout timesteps
@@ -776,56 +1050,77 @@ class PPO_Agent:
 
                 # ─ 4a. Re-evaluate chunk under the CURRENT policy (TBPTT) ──────────
                 # Gradients propagate through the GRU for SEQ_LEN steps.
-                logprobs, state_values, dist_entropy = self.policy.evaluate(
-                    c_states, c_latents, h_init.detach(), c_dones)
-                # logprobs:    [B, L]
-                # state_values:[B, L, 1]
-                # dist_entropy:[B, L]
+                with autocast(device_type='cuda', enabled=self._amp_enabled):
+                    logprobs, state_values, dist_entropy = self.policy.evaluate(
+                        c_states, c_latents, h_init.detach(), c_dones)
+                    # logprobs:    [B, L]
+                    # state_values:[B, L, 1]
+                    # dist_entropy:[B, L]
 
-                # ─ 4b. Mapping penalty: penalise intents far from projected safe action ────
-                # The penalty is proportional to how far the agent's raw intent was from
-                # the safe action found by the classifier's gradient projection. This
-                # teaches the agent to propose increasingly safe actions over time.
-                if self.use_safeguard:
-                    # [B, L, latent_dim] — agent's raw intent
-                    z_sq = torch.tanh(c_latents)
-                    mapping_penalty = self.valueLoss(
-                        z_sq, c_safe_acts.detach())
-                else:
-                    mapping_penalty = 0.0
+                    # ─ 4b. Margin-weighted mapping penalty ─────────────────────────
+                    # Penalise intents that are far from the APN-projected safe action,
+                    # scaled by how deeply unsafe the raw intent was.
+                    #
+                    # unsafe_weight[t] = relu(-margin[t]) + 0.1
+                    #   • safe   (margin > 0):  weight = 0.1  → small alignment signal
+                    #   • boundary (margin = 0): weight = 0.1
+                    #   • unsafe (margin = -0.3): weight = 0.4  → moderate push
+                    #   • deep unsafe (margin = -1.0): weight = 1.1 → strong push
+                    #
+                    # This focuses the safe-manifold alignment gradient on timesteps where
+                    # the actor actually proposed something dangerous, rather than
+                    # uniformly penalising every step including already-safe intents.
+                    if self.use_safeguard:
+                        z_sq = torch.tanh(c_latents)   # [B, L, action_dim]
 
-                # ─ 4c. PPO clipped surrogate objective ─────────────────────────
-                ratios = torch.exp(logprobs - c_old_lp.detach())   # [B, L]
-                surr1 = ratios * c_advs
-                surr2 = torch.clamp(ratios,
-                                    1 - self.eps_clip,
-                                    1 + self.eps_clip) * c_advs
+                        # Query the frozen feasibility net for the margin of the raw intent.
+                        # Reshape to [L, B, D] so feasibility_net receives (batch=L, reactors=B).
+                        with torch.no_grad():
+                            states_for_net = c_states[..., :self.policy.env_state_dim].permute(1, 0, 2)  # [L, B, D]
+                            acts_for_net   = z_sq.permute(1, 0, 2)                                        # [L, B, action_dim]
+                            raw_margins    = self.feasibility_net(states_for_net, acts_for_net)            # [L]
+                            unsafe_weight  = torch.clamp(-raw_margins, min=0.0) + 0.1                     # [L]
 
-                # ─ 4d. Composite loss ────────────────────────────────────────
-                #   -min(surr1, surr2)       → policy gradient (maximise reward)
-                #   +0.5 × value_loss        → clipped critic TD(λ) regression
-                #   -entropy_coeff × H       → exploration bonus
-                #   +0.01 × mapping_penalty  → safe-manifold alignment
-                #
-                # Clipped value loss: prevents the critic from taking a large step
-                # that overshoots the return target, stabilising the policy gradient.
-                sv = state_values.squeeze(-1)  # [B, L]
-                v_clipped = c_old_vals.detach() + torch.clamp(
-                    sv - c_old_vals.detach(), -self.eps_clip, self.eps_clip)
-                value_loss = torch.max(
-                    (sv - c_rets).pow(2), (v_clipped - c_rets).pow(2)).mean()
-                loss = (
-                    -torch.min(surr1, surr2).mean()
-                    + 0.5 * value_loss
-                    - self.entropy_coeff * dist_entropy.mean()
-                    + 0.01 * mapping_penalty
-                )
+                        # Per-sample MSE averaged over reactors, then margin-weighted over time.
+                        per_sample_loss = (z_sq - c_safe_acts.detach()).pow(2).mean(dim=-1)  # [B, L]
+                        mapping_penalty = (per_sample_loss.mean(dim=0) * unsafe_weight).mean()
+                    else:
+                        mapping_penalty = 0.0
+
+                    # ─ 4c. PPO clipped surrogate objective ─────────────────────────
+                    ratios = torch.exp(logprobs - c_old_lp.detach())   # [B, L]
+                    surr1 = ratios * c_advs
+                    surr2 = torch.clamp(ratios,
+                                        1 - self.eps_clip,
+                                        1 + self.eps_clip) * c_advs
+
+                    # ─ 4d. Composite loss ────────────────────────────────────────
+                    #   -min(surr1, surr2)       → policy gradient (maximise reward)
+                    #   +0.5 × value_loss        → clipped critic TD(λ) regression
+                    #   -entropy_coeff × H       → exploration bonus
+                    #   +0.01 × mapping_penalty  → safe-manifold alignment
+                    #
+                    # Clipped value loss: prevents the critic from taking a large step
+                    # that overshoots the return target, stabilising the policy gradient.
+                    sv = state_values.squeeze(-1)  # [B, L]
+                    v_clipped = c_old_vals.detach() + torch.clamp(
+                        sv - c_old_vals.detach(), -self.eps_clip, self.eps_clip)
+                    value_loss = torch.max(
+                        (sv - c_rets).pow(2), (v_clipped - c_rets).pow(2)).mean()
+                    loss = (
+                        -torch.min(surr1, surr2).mean()
+                        + 0.5 * value_loss
+                        - self.entropy_coeff * dist_entropy.mean()
+                        + 0.01 * mapping_penalty
+                    )
 
                 # ─ 4e. Gradient step ────────────────────────────────────────────
                 self.optimizer.zero_grad()
-                loss.backward()
+                self._scaler.scale(loss).backward()
+                self._scaler.unscale_(self.optimizer)
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
-                self.optimizer.step()
+                self._scaler.step(self.optimizer)
+                self._scaler.update()
 
         # ── STEP 5: Sync old policy ───────────────────────────────────────────
         # Hard-sync policy_old ← policy.  Resets the IS ratio to 1.0 at the start

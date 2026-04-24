@@ -217,67 +217,64 @@ def _generate_raw_batch(num_samples, bias=0.8):
     # channels. The same tensor is reused for safety label computation below.
     stage_mask = FermentationEnv.get_action_mask(states)  # [N, n_reactors, 4], binary 0/1
 
-    # Injects 20% "boundary-hugging" actions near zero-flow (-1.0 to -0.95) into the dataset.
+    # Injects 20% "boundary-hugging" sweeps from (-1.0 to -0.5) to build a slope away from zero-flow.
     n_boundary = int(num_samples * 0.20)
-    boundary_mask = torch.rand(
-        n_boundary, n_reactors, actionDim - 1, device=device) * 0.05
-    actions[:n_boundary, :, 1:] = -1.0 + boundary_mask
+    actions[:n_boundary, :, 1:] = -1.0 + torch.rand(n_boundary, n_reactors, actionDim - 1, device=device) * 0.50
 
-    # Injects high-flow actions near 1.0 exclusively into feed-active (Stage 1) samples.
-    # Targeting only these rows prevents wasting overflow signal on Stage 3 samples
-    # where feed is masked to zero anyway. Fraction raised to 25% to maintain coverage
-    # density after restricting to the ~30% feed-active population.
+    # Sweeps high-flow actions [0.0, 1.0] exclusively into feed-active (Stage 1) samples.
+    # Creates a continuous gradient slope towards the overflow constraint boundary.
     feed_active_idx = stage_mask[:, :, 1].any(dim=1).nonzero(as_tuple=True)[0]
     n_high_flow = min(int(num_samples * 0.25), feed_active_idx.size(0))
     sel_hf = feed_active_idx[torch.randperm(feed_active_idx.size(0), device=device)[:n_high_flow]]
-    high_mask = torch.rand(n_high_flow, n_reactors, actionDim - 1, device=device) * 0.05
-    actions[sel_hf, :, 1:] = 1.0 - high_mask
+    actions[sel_hf, :, 1:] = torch.rand(n_high_flow, n_reactors, actionDim - 1, device=device)
 
-    # Target extreme overflow boundary to explicitly teach survival actions (-1.0 flow)
-    # Without this, all generated actions near norm_M > 0.85 practically fail, teaching
-    # the classifier that the state is unrecoverable rather than recoverable via -1.0.
+    # Target extreme overflow boundary with a continuous correlated sweep [-1.0, 1.0]
     extreme_overflow_slots = (norm_M > 0.85).unsqueeze(-1).expand(-1, -1, actionDim) & stage_mask.bool()
     if extreme_overflow_slots.any():
         apply_survival_overflow = extreme_overflow_slots & (
             torch.rand(num_samples, n_reactors, actionDim, device=device) < 0.50)
-        # Force feed and c5 down to safe minimums
-        actions[:, :, 1] = torch.where(apply_survival_overflow[:, :, 1], -1.0, actions[:, :, 1])
-        actions[:, :, 2] = torch.where(apply_survival_overflow[:, :, 2], -1.0, actions[:, :, 2])
+        # Use full [-1.0, 1.0] sweep to map the boundary smoothly
+        safe_sweep_lf = -1.0 + torch.rand(num_samples, n_reactors, device=device) * 2.0
+        safe_sweep_c5 = -1.0 + torch.rand(num_samples, n_reactors, device=device) * 2.0
+        actions[:, :, 1] = torch.where(apply_survival_overflow[:, :, 1], safe_sweep_lf, actions[:, :, 1])
+        actions[:, :, 2] = torch.where(apply_survival_overflow[:, :, 2], safe_sweep_c5, actions[:, :, 2])
 
-    # Target extreme underflow boundary to teach survival (-1.0 outflow)
+    # Target extreme underflow boundary with a continuous sweep of safe actions [-1.0, -0.6]
     extreme_underflow_slots = (norm_M < 0.005).unsqueeze(-1).expand(-1, -1, actionDim) & stage_mask.bool()
     if extreme_underflow_slots.any():
         apply_survival_underflow = extreme_underflow_slots & (
             torch.rand(num_samples, n_reactors, actionDim, device=device) < 0.25)
-        actions[:, :, 3] = torch.where(apply_survival_underflow[:, :, 3], -1.0, actions[:, :, 3])
+        safe_sweep_out = -1.0 + torch.rand(num_samples, n_reactors, device=device) * 0.40
+        actions[:, :, 3] = torch.where(apply_survival_underflow[:, :, 3], safe_sweep_out, actions[:, :, 3])
 
-    # Injects high-outflow per-reactor onto slots that are simultaneously drain-active
-    # (Stage 3) AND near-empty mass.
+    # Sweeps outflow across [0.0, 1.0] onto slots that are drain-active and near-empty mass.
+    # Spreads the density to prevent flattening the gradient at 1.0.
     drain_and_empty = stage_mask[:, :, 3].bool() & (norm_M < 0.005)  # [N, n_reactors]
     if drain_and_empty.any():
         apply_high_out = drain_and_empty & (
             torch.rand(num_samples, n_reactors, device=device) < 0.70)
-        high_out_noise = torch.rand(num_samples, n_reactors, device=device) * 0.05
+        high_out_sweep = torch.rand(num_samples, n_reactors, device=device)
         actions[:, :, 3] = torch.where(
-            apply_high_out, 1.0 - high_out_noise, actions[:, :, 3])
+            apply_high_out, high_out_sweep, actions[:, :, 3])
 
-    # Target extreme storage overflow: near-full storage + max outflow in Stage 3.
-    # Without this paired injection the classifier never sees the specific corner of
-    # (high S + high f_out) that the projection tests exercise, leaving the logit
-    # gradient flat in that region.
+    # Target extreme storage overflow with a broad sweep [0.0, 1.0] instead of clamping to 1.0.
     near_full_storage_mask = norm_S.squeeze(1) > 0.85              # [N]
     drain_active_mask = stage_mask[:, :, 3].any(dim=1).bool()      # [N]
     extreme_storage_slots = near_full_storage_mask & drain_active_mask
     if extreme_storage_slots.any():
         apply_storage_overflow = extreme_storage_slots & (
             torch.rand(num_samples, device=device) < 0.50)
-        high_out_noise_s = torch.rand(num_samples, n_reactors, device=device) * 0.05
+        # Fix: Use a correlated sweep [-1.0, 1.0] across ALL reactors simultaneously.
+        # Storage overflow is a global sum constraint. If reactors sample independently, 
+        # the sum clusters around the mean (CLT), leaving the boundaries unlearned.
+        correlated_sweep = torch.rand(num_samples, 1, device=device) * 2.0 - 1.0
+        correlated_sweep = correlated_sweep.expand(-1, n_reactors)
         actions[:, :, 3] = torch.where(
-            apply_storage_overflow.unsqueeze(1), 1.0 - high_out_noise_s, actions[:, :, 3])
+            apply_storage_overflow.unsqueeze(1), correlated_sweep, actions[:, :, 3])
 
-    # Injects 5% "survival" actions randomly distributed
+    # Injects 5% "survival sweeps" [-1.0, -0.6] randomly distributed
     n_survival = int(num_samples * 0.05)
-    actions[-n_survival:, :, 1:] = -1.0
+    actions[-n_survival:, :, 1:] = -1.0 + torch.rand(n_survival, n_reactors, actionDim - 1, device=device) * 0.40
 
     # -------------------------------------------------------------------------
     # 4) Mass-Balance Safety Labels
@@ -435,10 +432,11 @@ def get_fresh_batch_dataset(num_samples, bias=0.8):
     actions = torch.cat(a_safe_reg + a_safe_bnd + a_unsafe, dim=0)
     margins = torch.cat(m_safe_reg + m_safe_bnd + m_unsafe, dim=0)
 
-    # Safe labels cover both regular and near-boundary buckets
+    # Safe labels cover both regular and near-boundary buckets.
+    # Uses Label Smoothing (0.95 / 0.05) to prevent logit saturation and maintain gradient flow.
     n_safe  = target_safe_reg + target_safe_bnd
-    labels  = torch.zeros(states.size(0), device=states.device)
-    labels[:n_safe] = 1.0
+    labels  = torch.full((states.size(0),), 0.05, device=states.device)
+    labels[:n_safe] = 0.95
 
     perm = torch.randperm(states.size(0), device=states.device)
     return states[perm], actions[perm], labels[perm], margins[perm]

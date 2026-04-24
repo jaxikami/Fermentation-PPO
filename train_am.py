@@ -14,6 +14,7 @@ The trained classifier is used by the PPO agent during inference to:
 import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 import matplotlib.pyplot as plt
 import numpy as np
@@ -29,15 +30,21 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 class ActionProjectionNetwork(nn.Module):
     """
-    Safety Boundary Classifier for the multi-reactor fermentation system.
+    Safety Proximity Regressor for the multi-reactor fermentation system.
 
-    Given a (state, action) pair, outputs a raw logit whose sigmoid gives
-    p(safe | state, action) — the probability that executing this action from
-    this state will NOT violate reactor overflow/underflow or storage overflow
-    constraints over the control interval.
+    Given a (state, action) pair, outputs a continuous signed margin score:
+      margin > 0  →  action is safe (positive distance to the nearest constraint boundary)
+      margin < 0  →  action is unsafe (magnitude = how badly the constraint is violated)
+      margin = 0  →  action sits exactly on the safety boundary
+
+    The margin is the smooth-min signed distance to the nearest physical constraint
+    (reactor overflow/underflow, storage overflow) normalised to the physical limit.
+    This replaces binary BCE classification with direct regression on the safety
+    manifold geometry, giving the gradient projection loop a monotonic, non-saturating
+    gradient field to ascend.
 
     Architecture:
-      Per-Reactor Encoder → Global Fusion → 1 Residual Block → Linear classifier head → logit
+      Per-Reactor Encoder → Global Fusion → 1 Residual Block → Linear margin head
     """
 
     def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=128):
@@ -79,21 +86,22 @@ class ActionProjectionNetwork(nn.Module):
             nn.LayerNorm(latent_dim)
         )
 
-        # Classifier head: single logit → p(safe)
-        self.classifier_head = nn.Linear(latent_dim, 1)
-
-        # Margin head: predicts continuous distance to the nearest physical constraint limit
+        # Single margin head: outputs the signed continuous proximity score.
+        # No sigmoid — the raw output IS the margin value in normalised constraint units.
         self.margin_head = nn.Linear(latent_dim, 1)
 
-        # Initialize to neutral p=0.5 (logit=0) so the classifier starts unbiased
-        nn.init.zeros_(self.classifier_head.weight)
-        nn.init.zeros_(self.classifier_head.bias)
+        # Initialise to zero margin (exactly on the boundary) so training
+        # starts from a neutral, unbiased point.
         nn.init.zeros_(self.margin_head.weight)
         nn.init.zeros_(self.margin_head.bias)
 
     def forward(self, state_norm, action_norm):
         """
-        Computes raw safety logit for batched (state, action) pairs.
+        Returns the predicted safety margin for batched (state, action) pairs.
+
+        Returns:
+            margin: [batch] — signed proximity score. Positive = safe, negative = unsafe.
+                    Magnitude reflects distance to the nearest constraint boundary.
         """
         batch_size = state_norm.size(0)
 
@@ -113,14 +121,24 @@ class ActionProjectionNetwork(nn.Module):
         x_res1 = self.res_block1(x_proj)
         x_fused = x_proj + x_res1  # Skip connection
 
-        logit = self.classifier_head(x_fused).squeeze(-1)
-        margin = self.margin_head(x_fused).squeeze(-1)
-        return logit, margin
+        margin = self.margin_head(x_fused).squeeze(-1)  # [batch]
+        return margin
 
     def classify(self, state_norm, action_norm):
-        """Returns p(safe | state, action) ∈ [0, 1] for inference and gradient projection."""
-        logit, _ = self.forward(state_norm, action_norm)
-        return torch.sigmoid(logit)
+        """
+        Returns a safety proximity score in [0, 1] for gradient projection.
+
+        Maps the raw margin through a shifted sigmoid so that:
+          margin = 0  → score = 0.5  (on the boundary)
+          margin > 0  → score > 0.5  (safe, heading toward 1.0)
+          margin < 0  → score < 0.5  (unsafe, heading toward 0.0)
+
+        The projection threshold of 0.85 (in agent_safe.py) therefore corresponds
+        to a margin of ~log(0.85/0.15) ≈ +1.73 normalised units above the boundary,
+        which is a comfortable safety headroom.
+        """
+        margin = self.forward(state_norm, action_norm)
+        return torch.sigmoid(margin)
 
 
 def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refresh_interval=100, load=False):
@@ -160,15 +178,31 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     optimizer = optim.Adam(
         model.parameters(), lr=initial_lr, weight_decay=weight_decay)
 
-    # Uses Binary Cross-Entropy with Logits to process raw model logits,
-    # ensuring numerical stability through internal sigmoid application.
-    # No pos_weight needed — class balance is handled at the data level:
-    # am_data_gen.py generates a 40% safe / 60% unsafe split, biasing the
-    # classifier toward unsafe recognition to sharpen the boundary gradient.
-    bce_loss = nn.BCEWithLogitsLoss()
-
-    # Smooth L1 Loss for training the continuous physics margin prediction head.
-    margin_loss = nn.SmoothL1Loss()
+    # ── Loss function design ────────────────────────────────────────────────
+    # Physical margins from am_data_gen are tiny (typical safe margin ≈ 0.04–0.15)
+    # because they are normalised by M_MAX (220,000 kg) and S_MAX.
+    # Training on raw margins gives SmoothL1 residuals of ~0.04², producing
+    # near-zero gradients that stall learning and prevent the model output from
+    # reaching the 0.85 inference threshold used in _project_to_safe.
+    #
+    # Two complementary components solve this:
+    #
+    #   BCE component: uses margin_pred directly as a logit.
+    #     sign(b_m) → 1.0 (safe) / 0.0 (unsafe) target.
+    #     Scale-invariant: gradient is always O(1) regardless of margin magnitude.
+    #     Explicitly maximises gradient at margin=0, the decision boundary.
+    #     Forces outputs into sigmoid-useful range so classify() works correctly.
+    #
+    #   Scaled regression component: SmoothL1(margin_pred, b_m * MARGIN_SCALE).
+    #     Multiplying targets by MARGIN_SCALE maps typical safe margins (0.04–0.15)
+    #     to (0.4–1.5), giving meaningful SmoothL1 residuals and calibrating the
+    #     output magnitude so sigmoid(margin_pred) ≥ 0.85 for comfortable safe actions.
+    #
+    #   Boundary-emphasis weights: 1 / (|b_m| * MARGIN_SCALE + 0.5)
+    #     Upweights samples near margin=0 where the decision is uncertain and the
+    #     gradient signal is most informative. Deep safe/unsafe samples are already
+    #     easy and get lower weight.
+    MARGIN_SCALE = 10.0
 
     steps_per_epoch = buffer_size // batch_size
 
@@ -191,22 +225,19 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     loss_history = []
     accuracy_history = []
 
-    # Loss balancing schedule: prioritize margin learning early so projection
-    # gets a cleaner gradient field before BCE saturates.
-    margin_focus_epochs = 8000
-
-    # Stopping thresholds
-    early_stop_threshold = 0.990    # Target 98% overall accuracy
+    # Stopping thresholds: accuracy here = fraction of samples where the predicted
+    # margin sign matches the ground-truth margin sign (safe vs unsafe agreement).
+    early_stop_threshold = 0.990    # Target 99% sign-accuracy
     required_success_per_buffer = 8000  # For 8000 consecutive epochs
     buffer_success_count = 0
 
     # Anti-stall plateau tracking
     best_moving_avg = float('inf')
     plateau_counter = 0
-    patience = 5000
+    patience = 2000
     window_size = 200
     improvement_threshold = 1e-4
-    min_training = 15000
+    min_training = 8000
 
     pbar = tqdm(range(epochs), desc="Training Safety Classifier")
 
@@ -265,24 +296,43 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
 
             def calculate_loss():
                 """
-                Composite Dual-Head loss function.
-                - Binary Cross-Entropy classification loss delineates boundary-safe actions (y=1).
-                - Smooth L1 regression loss precisely predicts the exact physical continuous distance to the boundary.
+                Composite boundary-learning loss with two components:
+
+                1. BCE (boundary signal, primary, 60% weight):
+                   Uses margin_pred as a logit against the hard safe/unsafe class.
+                   Gradient is always O(1) — no stalling from tiny margin values.
+                   Boundary-emphasis weights concentrate learning at margin=0.
+
+                2. Scaled regression (magnitude calibration, secondary, 40% weight):
+                   SmoothL1(margin_pred, b_m * MARGIN_SCALE).
+                   Calibrates the output range so sigmoid(margin_pred) maps to
+                   the 0.85 inference threshold correctly for comfortable safe actions.
+
+                Sign-accuracy: fraction where predicted sign matches ground truth.
                 """
-                logit, margin_pred = model(b_s, b_a)   # [batch]
-                l_bce = bce_loss(logit, b_y)
-                l_margin = margin_loss(margin_pred, b_m)
+                margin_pred = model(b_s, b_a)   # [batch]
 
-                progress = min(1.0, epoch / float(margin_focus_epochs))
-                bce_weight = 0.70 + 0.30 * progress
-                margin_weight = 1.30 - 0.30 * progress
-                loss = bce_weight * l_bce + margin_weight * l_margin
+                # Hard class target from physical margin sign
+                sign_target = (b_m >= 0.0).float()
 
-                # Accuracy: logit > 0 means predicted safe (sigmoid > 0.5)
-                predicted = (logit.detach() >= 0.0).float()
-                correct = (predicted == b_y).sum().item()
-                total = b_y.size(0)
+                # Boundary-emphasis: upweight samples near margin=0 (most uncertain).
+                # Normalise so the mean weight is 1, preserving effective batch size.
+                boundary_weight = 1.0 / (b_m.abs() * MARGIN_SCALE + 0.5)
+                boundary_weight = boundary_weight / (boundary_weight.mean() + 1e-8)
 
+                # 1. BCE component: trains the safe/unsafe boundary
+                l_bce = F.binary_cross_entropy_with_logits(
+                    margin_pred, sign_target, weight=boundary_weight)
+
+                # 2. Scaled regression: calibrates margin magnitude
+                l_reg = F.smooth_l1_loss(margin_pred, b_m * MARGIN_SCALE)
+
+                loss = 0.6 * l_bce + 0.4 * l_reg
+                pred_safe  = (margin_pred.detach() >= 0.0)
+                truth_safe = (b_m >= 0.0)
+                correct = (pred_safe == truth_safe).sum().item()
+                total = b_m.size(0)
+ 
                 return loss, correct, total
 
             # Execute backward with FP16 scaling where hardware-available
@@ -333,8 +383,29 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
 
         if buffer_success_count >= required_success_per_buffer:
             print(
-                f"\n[Success] Safety Classifier Converged (accuracy > 0.99 for 1000 epochs) at epoch {epoch}")
-            break
+                f"\n[Success] Safety Classifier reached accuracy threshold. Running full validation suite...")
+            model.eval()
+            from validate_am import run_validation
+            all_passed = run_validation(model)
+            if all_passed:
+                print(f"\n[Success] All validation tests passed at epoch {epoch}! Terminating training.")
+                break
+            else:
+                print(f"\n[Validation] Tests failed. Continuing training...")
+                # Reset buffer success count so it trains a bit more before checking again
+                buffer_success_count = 0
+                
+        # Also periodically run validation to catch successes even if accuracy threshold isn't fully met
+        elif epoch > min_training and epoch % 500 == 0:
+            print(f"\n[Validation] Periodic validation check at epoch {epoch}...")
+            model.eval()
+            from validate_am import run_validation
+            all_passed = run_validation(model)
+            if all_passed:
+                print(f"\n[Success] All validation tests passed at epoch {epoch}! Terminating training.")
+                break
+            else:
+                print(f"\n[Validation] Tests failed. Continuing training...")
 
         if epoch >= min_training and plateau_counter >= patience:
             print(

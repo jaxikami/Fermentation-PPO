@@ -396,8 +396,8 @@ class FermentationEnvBench:
         reward_coef = 0.5
         prod_reward = reward_coef * (total_harvested_eth / 1e7)
 
-        barrier_coef = 0.001
-        spike_coef = 0.005
+        barrier_coef = 0.005
+        spike_coef = 0.05
         barrier_sum = np.zeros(self.n_reactors)
         spike_sum = np.zeros(self.n_reactors)
         constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
@@ -449,8 +449,8 @@ class FermentationEnvBench:
             global_spike += spike_coef * \
                 (1.0 + (self.S_min - self.S_mass) / self.S_max)
             constraint_violated = True
-            violation_id = 3
-            violated_constraints.add(3)
+            violation_id = 4
+            violated_constraints.add(4)
 
         s_ratio = self.S_mass / self.S_max
         if 0.99 < s_ratio < 1.0:
@@ -459,8 +459,8 @@ class FermentationEnvBench:
             global_spike += spike_coef * \
                 (1.0 + (self.S_mass - self.S_max) / self.S_max)
             constraint_violated = True
-            violation_id = 4
-            violated_constraints.add(4)
+            violation_id = 3
+            violated_constraints.add(3)
 
         # Soft boundary on feedstock
         lf_ratio = self.total_lf / self.initial_lf

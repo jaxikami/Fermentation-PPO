@@ -80,6 +80,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     # each holding shape-(n_steps,) arrays from every episode.
     # Used to compute the min/max shaded band on the volume plot.
     all_mass_histories = [[] for _ in range(env.n_reactors)]
+    # Cross-episode storage accumulator for the storage-level safety band plot.
+    all_storage_histories = []
 
     # Separate violation counters for 100% (hard physical limit) and
     # 95% (safety-buffer limit matching the projection network boundary).
@@ -182,6 +184,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                     ep_viol_type_counts[vid] += 1
 
         # ---- cross-episode volume tracking ----
+        all_storage_histories.append(np.array(storage_history))
         for i in range(env.n_reactors):
             arr = np.array(mass_histories[i])
             all_mass_histories[i].append(arr)
@@ -229,12 +232,23 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
             if len(arr) >= best_len:
                 stacked.append(arr[:best_len])
             else:
-                # Pad with the last known value so shorter episodes don't drag the band to 0.
                 padded = np.pad(arr, (0, best_len - len(arr)), mode='edge')
                 stacked.append(padded)
-        stacked = np.array(stacked)   # shape: (n_eval_episodes, best_len)
+        stacked = np.array(stacked)
         mass_band_min.append(stacked.min(axis=0))
         mass_band_max.append(stacked.max(axis=0))
+
+    # Build storage min/max band aligned to best-episode length.
+    stor_stacked = []
+    for arr in all_storage_histories:
+        if len(arr) >= best_len:
+            stor_stacked.append(arr[:best_len])
+        else:
+            stor_stacked.append(np.pad(arr, (0, best_len - len(arr)), mode='edge'))
+    stor_stacked = np.array(stor_stacked)
+    storage_band_min = stor_stacked.min(axis=0)
+    storage_band_max = stor_stacked.max(axis=0)
+
     plot_evaluation_results(
         t['time_hours'],
         t['reactor_histories'],
@@ -252,6 +266,10 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         eth_harvested_history=t.get('eth_harvested_history'),
         all_viol_type_counts=all_viol_type_counts,
         benchmark=RUN_BASELINE,
+        storage_band_min=storage_band_min,
+        storage_band_max=storage_band_max,
+        s_min=env.S_min,
+        s_max=env.S_max,
     )
     env.lagrange_updates_enabled = lagrange_updates_prev
 

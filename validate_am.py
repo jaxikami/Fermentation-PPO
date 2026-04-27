@@ -94,13 +94,13 @@ def check_mass_balance_safety(states, actions, env, device):
 
 
 # ─── Gradient Projection (standalone version for validation) ───────────────
-def project_to_safe(model, state, action, max_steps=3, lr=0.3, threshold=0.85):
+def project_to_safe(model, state, action, max_steps=5, lr=0.3, threshold=0.95):
     """
     Gradient-based projection toward the learned safety boundary.
     Mirrors the exact logic used in agent_safe.py.
 
-    The model now outputs a continuous signed margin.  classify() maps it
-    through sigmoid so the 0.85 threshold still applies as before.
+    The model outputs a continuous signed margin.  classify() maps it
+    through sigmoid so the 0.95 threshold applies as a noise-robust buffer.
     """
     a = action.clone().detach()
     state_fixed = state.detach()

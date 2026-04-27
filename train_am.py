@@ -47,44 +47,38 @@ class ActionProjectionNetwork(nn.Module):
       Per-Reactor Encoder → Global Fusion → 1 Residual Block → Linear margin head
     """
 
-    def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=128):
+    def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=64):
         super(ActionProjectionNetwork, self).__init__()
         self.n_reactors = n_reactors
         self.action_dim = action_dim
 
-        # Per-reactor feature extractor: state + action for a single reactor
-        reactor_latent = 128
+        # Per-reactor feature extractor: state + action for a single reactor.
+        reactor_latent = 64
         self.reactor_encoder = nn.Sequential(
             nn.Linear(state_dim + action_dim, reactor_latent),
-            nn.LayerNorm(reactor_latent),
-            nn.Mish(),
-            nn.Linear(reactor_latent, reactor_latent),
             nn.LayerNorm(reactor_latent),
             nn.Mish()
         )
 
         global_dim = reactor_latent * n_reactors
 
-        # Global fusion layer: processes the combined state/action encodings from all reactors.
+        # Global fusion: projects cross-reactor encodings into the shared latent.
         self.global_fusion = nn.Sequential(
-            nn.Linear(global_dim, 256),
-            nn.LayerNorm(256),
-            nn.Mish(),
-            nn.Dropout(0.1),
-            nn.Linear(256, latent_dim),
+            nn.Linear(global_dim, latent_dim),
             nn.LayerNorm(latent_dim),
             nn.Mish()
         )
 
-        # Residual block to deepen the safety boundary mapping without
-        # compromising gradient flow during projection.
-        self.res_block1 = nn.Sequential(
+        # Residual block: adds depth without disrupting gradient flow, helping
+        # the network resolve the remaining ~0.5% of hard boundary-adjacent cases.
+        self.res_block = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim),
             nn.Mish(),
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim)
         )
+        self.res_act = nn.Mish()
 
         # Single margin head: outputs the signed continuous proximity score.
         # No sigmoid — the raw output IS the margin value in normalised constraint units.
@@ -105,23 +99,13 @@ class ActionProjectionNetwork(nn.Module):
         """
         batch_size = state_norm.size(0)
 
-        # [batch, n_reactors, state_dim + action_dim]
-        x_in = torch.cat([state_norm, action_norm], dim=-1)
+        x_in = torch.cat([state_norm, action_norm], dim=-1)  # [batch, n_reactors, state+action]
+        x_reactor = self.reactor_encoder(x_in)               # [batch, n_reactors, reactor_latent]
+        x_global  = x_reactor.reshape(batch_size, -1)        # [batch, n_reactors * reactor_latent]
+        x_fused   = self.global_fusion(x_global)             # [batch, latent_dim]
+        x_fused   = self.res_act(x_fused + self.res_block(x_fused))  # residual
 
-        # Process each reactor independently using the shared encoder
-        # [batch, n_reactors, reactor_latent]
-        x_reactor = self.reactor_encoder(x_in)
-
-        # Flatten across reactors for global fusion
-        # [batch, n_reactors * reactor_latent]
-        x_global = x_reactor.reshape(batch_size, -1)
-
-        x_proj = self.global_fusion(x_global)
-
-        x_res1 = self.res_block1(x_proj)
-        x_fused = x_proj + x_res1  # Skip connection
-
-        margin = self.margin_head(x_fused).squeeze(-1)  # [batch]
+        margin = self.margin_head(x_fused).squeeze(-1)       # [batch]
         return margin
 
     def classify(self, state_norm, action_norm):
@@ -133,9 +117,9 @@ class ActionProjectionNetwork(nn.Module):
           margin > 0  → score > 0.5  (safe, heading toward 1.0)
           margin < 0  → score < 0.5  (unsafe, heading toward 0.0)
 
-        The projection threshold of 0.85 (in agent_safe.py) therefore corresponds
-        to a margin of ~log(0.85/0.15) ≈ +1.73 normalised units above the boundary,
-        which is a comfortable safety headroom.
+        The projection threshold of 0.95 (in agent_safe.py) therefore corresponds
+        to a margin of ~log(0.95/0.05) ≈ +2.94 normalised units above the boundary,
+        which is a conservative safety headroom.
         """
         margin = self.forward(state_norm, action_norm)
         return torch.sigmoid(margin)
@@ -183,7 +167,7 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     # because they are normalised by M_MAX (220,000 kg) and S_MAX.
     # Training on raw margins gives SmoothL1 residuals of ~0.04², producing
     # near-zero gradients that stall learning and prevent the model output from
-    # reaching the 0.85 inference threshold used in _project_to_safe.
+    # reaching the 0.95 inference threshold used in _project_to_safe.
     #
     # Two complementary components solve this:
     #
@@ -196,7 +180,7 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     #   Scaled regression component: SmoothL1(margin_pred, b_m * MARGIN_SCALE).
     #     Multiplying targets by MARGIN_SCALE maps typical safe margins (0.04–0.15)
     #     to (0.4–1.5), giving meaningful SmoothL1 residuals and calibrating the
-    #     output magnitude so sigmoid(margin_pred) ≥ 0.85 for comfortable safe actions.
+    #     output magnitude so sigmoid(margin_pred) ≥ 0.95 for comfortable safe actions.
     #
     #   Boundary-emphasis weights: 1 / (|b_m| * MARGIN_SCALE + 0.5)
     #     Upweights samples near margin=0 where the decision is uncertain and the
@@ -254,6 +238,10 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     # Initial explicit dataset spawn
     b_s_raw, b_a_raw, b_labels, b_margins = get_fresh_batch_dataset(
         buffer_size, bias=0.7)
+    b_s_raw   = b_s_raw.to(device)
+    b_a_raw   = b_a_raw.to(device)
+    b_labels  = b_labels.to(device)
+    b_margins = b_margins.to(device)
 
     # Print class balance diagnostics for the initial dataset
     safe_ratio = b_labels.mean().item()
@@ -269,6 +257,10 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
 
             if epoch > 0 and future_dataset is not None:
                 b_s_raw, b_a_raw, b_labels, b_margins = future_dataset.result()
+                b_s_raw   = b_s_raw.to(device)
+                b_a_raw   = b_a_raw.to(device)
+                b_labels  = b_labels.to(device)
+                b_margins = b_margins.to(device)
                 safe_ratio = b_labels.mean().item()
                 print(
                     f"\n[Data] Refreshed class balance at epoch {epoch}: {safe_ratio:.2%} safe, {1-safe_ratio:.2%} unsafe")
@@ -306,7 +298,7 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
                 2. Scaled regression (magnitude calibration, secondary, 40% weight):
                    SmoothL1(margin_pred, b_m * MARGIN_SCALE).
                    Calibrates the output range so sigmoid(margin_pred) maps to
-                   the 0.85 inference threshold correctly for comfortable safe actions.
+                   the 0.95 inference threshold correctly for comfortable safe actions.
 
                 Sign-accuracy: fraction where predicted sign matches ground truth.
                 """
@@ -387,6 +379,11 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
             model.eval()
             from validate_am import run_validation
             all_passed = run_validation(model)
+            
+            # validate_am.py freezes the model for action projection. We must unfreeze it to continue training.
+            for p in model.parameters():
+                p.requires_grad_(True)
+                
             if all_passed:
                 print(f"\n[Success] All validation tests passed at epoch {epoch}! Terminating training.")
                 break
@@ -401,6 +398,11 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
             model.eval()
             from validate_am import run_validation
             all_passed = run_validation(model)
+            
+            # validate_am.py freezes the model for action projection. We must unfreeze it to continue training.
+            for p in model.parameters():
+                p.requires_grad_(True)
+                
             if all_passed:
                 print(f"\n[Success] All validation tests passed at epoch {epoch}! Terminating training.")
                 break

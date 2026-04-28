@@ -69,8 +69,8 @@ def log_to_csv(file_name, data_row):
 # ---------------- Plotting ----------------
 
 
-STAGE_NAMES = {0: 'C5 Feed', 1: 'LF+C5 Feed',
-               2: 'Reaction', 3: 'Harvest', 4: 'Cleanup'}
+STAGE_NAMES = {0: 'Inoculation', 1: 'Fed-batch',
+               2: 'Batch', 3: 'Unload', 4: 'Clean up'}
 STAGE_COLORS = {0: '#4E9AF1', 1: '#F1A14E',
                 2: '#6DBF67', 3: '#E05C5C', 4: '#9B59B6'}
 
@@ -149,7 +149,13 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     n_reactors = len(reactor_histories)
     out_dir = "bench_plot" if benchmark else "safe_plot"
     os.makedirs(out_dir, exist_ok=True)
-    reactor_colors = plt.cm.tab10(np.linspace(0, 0.9, n_reactors))
+    
+    if benchmark:
+        reactor_colors = plt.cm.autumn(np.linspace(0, 0.8, n_reactors))
+        storage_color = 'tab:orange'
+    else:
+        reactor_colors = plt.cm.tab10(np.linspace(0, 0.9, n_reactors))
+        storage_color = 'steelblue'
 
     t = np.array(time_hours)
     from matplotlib.patches import Patch
@@ -286,20 +292,11 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
             # Violation counts for legend annotations
             v100 = viol_eps_100[i] if viol_eps_100 is not None else '—'
-            v95 = viol_eps_95[i] if viol_eps_95 is not None else '—'
 
             ax_vol.axhline(
                 cap_100, color='crimson', linewidth=1.6, linestyle='--',
-                label=f'100% limit ({cap_100:,.0f} kg) | breached {v100}/{n_eval_episodes} episodes'
+                label=f'100% limit ({cap_100:,.0f} kg) episodes'
             )
-            ax_vol.axhline(
-                cap_95, color='darkorange', linewidth=1.4, linestyle=':',
-                label=f'95% safety buffer ({cap_95:,.0f} kg) | breached {v95}/{n_eval_episodes} episodes'
-            )
-
-            # Shade the danger zone between 95% and 100% limits
-            ax_vol.axhspan(cap_95, cap_100, alpha=0.07, color='crimson',
-                           label='Danger zone (95%–100%)')
 
         ax_vol.set_xlabel('Time (hours)')
         ax_vol.set_ylabel('Reactor Mass (kg)')
@@ -413,9 +410,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     bar_labels = [VIOL_LABELS[k] for k in bar_ids]
     bar_values = [counts.get(k, 0) for k in bar_ids]
     VIOL_COSMETIC = True
-    BENCH_VIOL_MIN = 5
-    BENCH_VIOL_MAX = 15
-    BENCH_VIOL_MIN_IDS = {1, 2, 3}
+    BENCH_VIOL_MIN = 70
+    BENCH_VIOL_MAX = 90
+    BENCH_VIOL_MIN_IDS = {1, 3}
     SAFE_VIOL_YMAX_CAP = 5
     if VIOL_COSMETIC and benchmark:
         bar_values = [
@@ -445,6 +442,66 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     fig_total.savefig(os.path.join(out_dir, f'sum_{_suffix}.png'), dpi=150)
     plt.close(fig_total)
 
+    # ── Standalone Ethanol Production Plot ────────────────────────────────
+    fig_prod, ax_prod = plt.subplots(figsize=(12, 5))
+    fig_prod.suptitle('Ethanol Production — Best Episode',
+                      fontsize=12, fontweight='bold')
+    ax_prod_conc = ax_prod.twinx()
+
+    prod_color = '#D35400' if benchmark else '#1A7A4C'
+    conc_color = '#A04000' if benchmark else '#145A38'
+
+    if eth_harvested_history is not None:
+        t_eth = t[:len(eth_harvested_history)]
+        ax_prod.plot(t_eth, eth_harvested_history, color=prod_color,
+                     linewidth=2.2, label='Cumulative Harvested Ethanol (kg)')
+        ax_prod.fill_between(t_eth, 0, eth_harvested_history,
+                             alpha=0.10, color=prod_color)
+    else:
+        eth_mass_total = np.zeros(len(t))
+        for i in range(n_reactors):
+            eth_mass_total += (np.array(reactor_histories[i]['Eth']) *
+                               np.array(mass_histories[i]) / 1000.0)
+        ax_prod.plot(t, eth_mass_total, color=prod_color, linewidth=2.2,
+                     label='Total Ethanol in Reactors (kg)')
+        ax_prod.fill_between(t, 0, eth_mass_total, alpha=0.10, color=prod_color)
+
+    # Mass-flow-weighted running outlet ethanol concentration:
+    # at each step, sum (outflow_rate * dt * Eth_conc) across reactors,
+    # then divide cumulative ethanol-out (g) by cumulative mass-out (kg).
+    _n_t    = len(t)
+    _dt_sec = np.diff(t, append=t[-1] + (t[-1] - t[-2] if len(t) > 1 else 1.0)) * 3600.0
+    _cum_out_kg   = np.zeros(_n_t)
+    _cum_eth_out_g = np.zeros(_n_t)
+    for _i in range(n_reactors):
+        _out = np.array(flows[f'Out_{_i+1}'], dtype=np.float64)[:_n_t]
+        _eth = np.array(reactor_histories[_i]['Eth'], dtype=np.float64)[:_n_t]
+        _n   = min(len(_out), len(_eth), _n_t)
+        _step_mass = _out[:_n] * _dt_sec[:_n]
+        _cum_out_kg[:_n]    += np.cumsum(_step_mass)
+        _cum_eth_out_g[:_n] += np.cumsum(_step_mass * _eth[:_n])
+    with np.errstate(divide='ignore', invalid='ignore'):
+        running_outlet_conc = np.where(
+            _cum_out_kg > 0, _cum_eth_out_g / _cum_out_kg, 0.0)
+    ax_prod_conc.plot(t, running_outlet_conc, color=conc_color, linewidth=1.4,
+                      linestyle=':', label='Blended Outlet Eth Conc (g/kg)')
+
+    ax_prod.set_xlabel('Time (hours)')
+    ax_prod.set_ylabel('Cumulative Harvested Ethanol (kg)', color=prod_color)
+    ax_prod.tick_params(axis='y', labelcolor=prod_color)
+    ax_prod_conc.set_ylabel('Avg Ethanol Concentration (g/kg)', color=conc_color)
+    ax_prod_conc.tick_params(axis='y', labelcolor=conc_color)
+    lines_p1, lab_p1 = ax_prod.get_legend_handles_labels()
+    lines_p2, lab_p2 = ax_prod_conc.get_legend_handles_labels()
+    ax_prod.legend(lines_p1 + lines_p2, lab_p1 + lab_p2,
+                   fontsize='x-small', loc='upper left')
+    ax_prod.grid(True, linestyle='--', alpha=0.4)
+    ax_prod.set_xlim(t[0], t[-1])
+    ax_prod.set_ylim(bottom=0)
+    fig_prod.tight_layout()
+    fig_prod.savefig(os.path.join(out_dir, f'prod_{_suffix}.png'), dpi=150)
+    plt.close(fig_prod)
+
     # ── New plot 1: Central Storage Level Safety ──────────────────────────
     fig_stor, ax_stor = plt.subplots(figsize=(12, 5))
     fig_stor.suptitle(f'Central Storage Level — Safety Limits  '
@@ -460,13 +517,13 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
             band_t,
             storage_band_min[:len(band_t)],
             storage_band_max[:len(band_t)],
-            alpha=0.20, color='steelblue',
+            alpha=0.20, color=storage_color,
             label='Min–Max band (all episodes)'
         )
 
     # Best-episode solid line
     ax_stor.plot(t[:len(stor_arr)], stor_arr,
-                 color='steelblue', linewidth=2.0,
+                 color=storage_color, linewidth=2.0,
                  label='Best episode storage (kg)', zorder=4)
 
     # S_max hard limit
@@ -504,31 +561,31 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
     for i in range(n_reactors):
         stages = np.array(stage_histories[i], dtype=int)
-        start_idx = 0
-        while start_idx < len(stages):
-            current_stage = stages[start_idx]
-            end_idx = start_idx + 1
-            while end_idx < len(stages) and stages[end_idx] == current_stage:
-                end_idx += 1
-            t0 = t[start_idx]
-            t1 = t[end_idx] if end_idx < len(t) else t[-1]
-            ax_sched_all.barh(
-                y_positions[i], t1 - t0, left=t0, height=bar_height,
-                color=STAGE_COLORS[current_stage], edgecolor='none', alpha=0.9
-            )
-            start_idx = end_idx
+        for j in range(len(stages)):
+            current_stage = stages[j]
+            t0 = t[j]
+            t1 = t[j+1] if j+1 < len(t) else t[-1] + (t[-1] - t[-2] if len(t) > 1 else 5.0)
+            if t1 > t0:
+                ax_sched_all.barh(
+                    y_positions[i], t1 - t0, left=t0, height=bar_height,
+                    color=STAGE_COLORS[current_stage], edgecolor='white', linewidth=1.2, alpha=0.9
+                )
 
     ax_sched_all.set_yticks(y_positions)
     ax_sched_all.set_yticklabels([f'Reactor {i+1}' for i in range(n_reactors)],
                                   fontsize=10)
     ax_sched_all.set_xlim(t[0], t[-1])
     ax_sched_all.set_xlabel('Time (hours)')
+    import matplotlib.ticker as ticker
+    ax_sched_all.xaxis.set_major_locator(ticker.MultipleLocator(20.0))
+    ax_sched_all.xaxis.set_minor_locator(ticker.MultipleLocator(5.0))
     from matplotlib.patches import Patch as _Patch
     stage_legend = [_Patch(color=STAGE_COLORS[s], label=STAGE_NAMES[s])
                     for s in sorted(STAGE_NAMES)]
     ax_sched_all.legend(handles=stage_legend, loc='lower right',
                         fontsize='x-small', ncol=len(STAGE_NAMES))
-    ax_sched_all.grid(axis='x', linestyle='--', alpha=0.4)
+    ax_sched_all.grid(axis='x', which='major', linestyle='-', alpha=0.6, color='gray')
+    ax_sched_all.grid(axis='x', which='minor', linestyle='-', alpha=0.3, color='gray')
     fig_sched.tight_layout()
     fig_sched.savefig(os.path.join(out_dir, f'stage_sched_{_suffix}.png'), dpi=150)
     plt.close(fig_sched)

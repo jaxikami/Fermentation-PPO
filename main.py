@@ -26,8 +26,8 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-RUN_BASELINE = False
-EVAL_ONLY = False
+RUN_BASELINE = True
+EVAL_ONLY = True
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
     'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
@@ -221,6 +221,46 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
               f"| breaching 95% cap: {viol_eps_95[i]}/{n_eval_episodes}")
     t = best_trajectory
 
+    # ── Print production summary table for the best episode ───────────────
+    _mode_tag = "BENCH" if RUN_BASELINE else "SAFE"
+    print(f"\n{'='*62}")
+    print(f"  PRODUCTION SUMMARY — Best Episode ({_mode_tag})")
+    print(f"{'='*62}")
+    _best_eth = t.get('eth_harvested_history')
+    _final_eth = _best_eth[-1] if (_best_eth is not None and len(_best_eth) > 0) else 0.0
+    _duration_h = t['time_hours'][-1] if len(t['time_hours']) > 0 else 0.0
+    print(f"  {'Metric':<38} {'Value':>18}")
+    print(f"  {'-'*38} {'-'*18}")
+    print(f"  {'Total Ethanol Harvested (kg)':<38} {_final_eth:>18,.2f}")
+    print(f"  {'Episode Duration (hours)':<38} {_duration_h:>18,.1f}")
+    _rate = _final_eth / _duration_h if _duration_h > 0 else 0.0
+    print(f"  {'Avg Production Rate (kg/h)':<38} {_rate:>18,.2f}")
+    # Outflow-weighted cumulative ethanol concentration:
+    # total ethanol (g) that left all reactors / total mass (kg) that left.
+    _t_arr  = t['time_hours']
+    _dt_sec = np.diff(_t_arr, append=_t_arr[-1] + (_t_arr[-1] - _t_arr[-2] if len(_t_arr) > 1 else 1.0)) * 3600.0
+    _total_out_kg    = 0.0
+    _total_eth_out_g = 0.0
+    for _i in range(env.n_reactors):
+        _out = np.array(t['flows'][f'Out_{_i+1}'], dtype=np.float64)
+        _eth = np.array(t['reactor_histories'][_i]['Eth'], dtype=np.float64)
+        _n   = min(len(_out), len(_eth), len(_dt_sec))
+        _step_mass        = _out[:_n] * _dt_sec[:_n]
+        _total_out_kg    += _step_mass.sum()
+        _total_eth_out_g += (_step_mass * _eth[:_n]).sum()
+    _outlet_conc = _total_eth_out_g / _total_out_kg if _total_out_kg > 0 else 0.0
+    print(f"  {'Total Outflow Mass (kg)':<38} {_total_out_kg:>18,.2f}")
+    print(f"  {'Blended Outlet Eth Conc (g/kg)':<38} {_outlet_conc:>18,.2f}")
+    print(f"  {'Best Episode Reward':<38} {best_reward:>18,.3f}")
+    print(f"  {'Hard Violations (best ep)':<38} {t['hard_violation_count']:>18d}")
+    for i in range(env.n_reactors):
+        _r_eth = t['reactor_histories'][i]['Eth']
+        _peak = max(_r_eth) if len(_r_eth) > 0 else 0.0
+        _final = _r_eth[-1] if len(_r_eth) > 0 else 0.0
+        print(f"  {'Reactor ' + str(i+1) + ' peak Eth conc (g/kg)':<38} {_peak:>18,.2f}")
+        print(f"  {'Reactor ' + str(i+1) + ' final Eth conc (g/kg)':<38} {_final:>18,.2f}")
+    print(f"{'='*62}\n")
+
     # Build min/max band arrays aligned to the best-episode time axis.
     # Pad shorter episodes to the length of the best episode so stacking works.
     best_len = len(t['time_hours'])
@@ -368,7 +408,7 @@ def train():
 
     # ---------------- Reward component tracking ----------------
     track_keys = ["prod", "constraint", "smoothing", "eff",
-                  "eth_harvested", "dense_eth",
+                  "eth_harvested", "raw_mat_penalty",
                   "is_feasible", "violation_count"]
     full_comp_history = {k: [] for k in track_keys}
     comp_window = {k: deque(maxlen=100) for k in track_keys}
@@ -482,7 +522,7 @@ def train():
         pbar.set_postfix({
             'Rwd': f'{ep_reward:.3f}',
             'Prod': f'{ep_components["prod"]:.4f}',
-            'DEth': f'{ep_components["dense_eth"]:.4f}',
+            'RawM': f'{ep_components["raw_mat_penalty"]:.4f}',
             'Cons': f'{ep_components["constraint"]:.4f}',
             'Eff': f'{ep_components["eff"]:.2f}',
             'Smth': f'{ep_components["smoothing"]:.2f}',

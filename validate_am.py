@@ -94,7 +94,7 @@ def check_mass_balance_safety(states, actions, env, device):
 
 
 # ─── Gradient Projection (standalone version for validation) ───────────────
-def project_to_safe(model, state, action, max_steps=5, lr=0.3, threshold=0.95):
+def project_to_safe(model, state, action, max_steps=3, lr=0.4, threshold=0.95):
     """
     Gradient-based projection toward the learned safety boundary.
     Mirrors the exact logic used in agent_safe.py.

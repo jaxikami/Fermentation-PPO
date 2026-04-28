@@ -44,7 +44,7 @@ class FermentationEnv:
             [_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
-        # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Drain]
+        # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Unload]
         self.actionDim = 4
         self.max_flow_out_reac = MAX_FLOW_OUT_REAC
 
@@ -117,7 +117,8 @@ class FermentationEnv:
         self.OVERFLOW_BUFFER_FRAC = 0.10        # Activates at 90% Mmax
         self.UNDERFLOW_BUFFER_KG = 100.0        # Activates at M < 100 kg
         self.STORAGE_OVERFLOW_BUFFER_FRAC = 0.10  # Activates at 90% S_max
-        self.STORAGE_UNDERFLOW_BUFFER_MULT = 8.0  # Activates at S < 8 × S_min (~10% of S_max)
+        # Activates at S < 8 × S_min (~10% of S_max)
+        self.STORAGE_UNDERFLOW_BUFFER_MULT = 8.0
 
         self.storage_overflow_lambda = 0.0
         self.storage_underflow_lambda = 0.0
@@ -161,7 +162,7 @@ class FermentationEnv:
         self.current_stage = np.zeros(self.n_reactors, dtype=np.int32)
         self.stage_time_remaining = np.zeros(self.n_reactors, dtype=np.float64)
 
-        # 4. Inoculum Setup (Initial Yeast Loading)
+        # 4. Inoculation Setup (Initial Yeast Loading)
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[:, self.idx['Cell']] = init_cell_conc
 
@@ -247,14 +248,14 @@ class FermentationEnv:
         stage_3 = state_tensor[..., 19]
         stage_4 = state_tensor[..., 20]
 
-        # Time multiplier (index 0) is allowed except in Stage 4 (Cleanup) where it is fixed to 1.0
+        # Time multiplier (index 0) is allowed except in Stage 4 (Clean up) where it is fixed to 1.0
         mask_time = 1.0 - stage_4
 
-        # LF (index 1) is allowed in Stage 1
-        mask_lf = stage_1
+        # LF (index 1) is allowed in Stage 0 and 1
+        mask_lf = stage_0 + stage_1
 
-        # C5 (index 2) is allowed in Stage 0 and 1
-        mask_c5 = stage_0 + stage_1
+        # C5 (index 2) is allowed in Stage 1 only
+        mask_c5 = stage_1
 
         # Outflow drain (index 3) is allowed in Stage 3
         mask_out = stage_3
@@ -264,16 +265,16 @@ class FermentationEnv:
 
     def _reset_single_reactor(self, i):
         """
-        Reinitializes a singular reactor upon completing Cleanup Stage (4).
+        Reinitializes a singular reactor upon completing Clean up Stage (4).
         Prepares the vessel for the next seamless batch integration.
 
         Mass-balance accounting:
           The cleanup physically empties the vessel (all M[i] kg exits the system)
-          and then re-charges it with 10,000 kg of fresh inoculum from outside.
+          and then re-charges it with 10,000 kg of fresh inoculation from outside.
           Net effect on the system mass ledger = M[i] - 10,000 (signed).
 
           - M[i] > 10,000 → net positive discharge (more left than re-added)
-          - M[i] < 10,000 → net negative discharge (inoculum adds mass into system)
+          - M[i] < 10,000 → net negative discharge (inoculation adds mass into system)
 
           Using a signed accumulation keeps `episode_mass_discharged` in sync with
           the actual change in tracked in-system mass so the episode-end balance
@@ -388,16 +389,20 @@ class FermentationEnv:
         # Vectorised outflow / harvest computation.
         f_in_lf_req = a_reshaped[:, 1] * self.max_flow_LF
         f_in_c5_req = a_reshaped[:, 2] * self.max_flow_C5
-        max_possible_f = np.maximum(0.0, (self.M - 50.0) / self.time_step_duration)
-        F_outs = np.minimum(a_reshaped[:, 3] * self.max_flow_out_reac, max_possible_f)
+        max_possible_f = np.maximum(
+            0.0, (self.M - 50.0) / self.time_step_duration)
+        F_outs = np.minimum(a_reshaped[:, 3] *
+                            self.max_flow_out_reac, max_possible_f)
         total_reactor_outflow = float(np.sum(F_outs))
         total_harvested_eth = float(
             np.sum(F_outs * self.C[:, self.idx['Eth']]) * self.time_step_duration)
 
         # Feedstock allocation is inherently sequential (shared global supply).
         for i in range(self.n_reactors):
-            act_lf_mass = min(f_in_lf_req[i] * self.time_step_duration, self.total_lf)
-            act_c5_mass = min(f_in_c5_req[i] * self.time_step_duration, self.total_c5)
+            act_lf_mass = min(
+                f_in_lf_req[i] * self.time_step_duration, self.total_lf)
+            act_c5_mass = min(
+                f_in_c5_req[i] * self.time_step_duration, self.total_c5)
             self.total_lf -= act_lf_mass
             self.total_c5 -= act_c5_mass
             f_lf_act = act_lf_mass / self.time_step_duration
@@ -452,7 +457,8 @@ class FermentationEnv:
         overflow_depth = np.clip(
             (m_frac_arr - overflow_edge) / self.OVERFLOW_BUFFER_FRAC, 0.0, 1.0)
         lagrange_penalty_local += self.BUFFER_COEF * overflow_depth * overflow_depth
-        zone_width_uf = max(float(self.UNDERFLOW_BUFFER_KG - self.DRY_FLOOR), 1.0)
+        zone_width_uf = max(
+            float(self.UNDERFLOW_BUFFER_KG - self.DRY_FLOOR), 1.0)
         underflow_depth = np.clip(
             (self.UNDERFLOW_BUFFER_KG - self.M) / zone_width_uf, 0.0, 1.0)
         lagrange_penalty_local += self.BUFFER_COEF * underflow_depth * underflow_depth
@@ -479,7 +485,8 @@ class FermentationEnv:
             constraint_violated_local |= overflow_viol_mask
             violation_id = 1
             violated_constraints.add(1)
-        lagrange_r_overflow = np.maximum(0.0, r_overflow - self.lagrange_target_slack)
+        lagrange_r_overflow = np.maximum(
+            0.0, r_overflow - self.lagrange_target_slack)
         lagrange_penalty_local += self.reactor_overflow_lambda * lagrange_r_overflow
         lagrange_penalty_local += np.where(
             overflow_viol_mask, BASE_SPIKE * (1.0 + r_overflow), 0.0)
@@ -490,14 +497,16 @@ class FermentationEnv:
                          self.reactor_overflow_lambda * (1.0 - self.lagrange_decay)),
                 0.0, self.lagrange_max)
 
-        r_underflow = np.maximum(0.0, (self.DRY_FLOOR - self.M) / self.DRY_FLOOR)
+        r_underflow = np.maximum(
+            0.0, (self.DRY_FLOOR - self.M) / self.DRY_FLOOR)
         underflow_viol_mask = r_underflow > 0
         if np.any(underflow_viol_mask):
             constraint_violated = True
             constraint_violated_local |= underflow_viol_mask
             violation_id = 2
             violated_constraints.add(2)
-        lagrange_r_underflow = np.maximum(0.0, r_underflow - self.lagrange_target_slack)
+        lagrange_r_underflow = np.maximum(
+            0.0, r_underflow - self.lagrange_target_slack)
         lagrange_penalty_local += self.reactor_underflow_lambda * lagrange_r_underflow
         lagrange_penalty_local += np.where(
             underflow_viol_mask, BASE_SPIKE * (1.0 + r_underflow), 0.0)
@@ -598,7 +607,8 @@ class FermentationEnv:
         _storage_barrier_coef = 0.001
         _storage_spike_base = 0.005
         s_ratio = self.S_mass / self.S_max
-        s_barrier_threshold = (16.0 * self.S_min) / self.S_max  # normalized (~0.20)
+        s_barrier_threshold = (16.0 * self.S_min) / \
+            self.S_max  # normalized (~0.20)
         storage_underflow_extra = 0.0
         if 0.0 < s_ratio < s_barrier_threshold:
             # Log-barrier: -log(s_ratio) rises steeply as storage empties.
@@ -614,6 +624,7 @@ class FermentationEnv:
         if storage_underflow_extra > 0.0:
             constraint_penalty_arr += storage_underflow_extra / self.n_reactors
 
+        # trickle penalty during Stage 3 (Unload)
         eff_penalty_arr = np.where(self.current_stage == 3, 0.0005, 0.0)
 
         if is_first:
@@ -626,18 +637,30 @@ class FermentationEnv:
         else:
             smoothing_penalty_arr = np.zeros(self.n_reactors)
 
-        # ==================== Dense Reward Shaping ====================
-        # 1. Ethanol Accumulation Bonus: reward Δ(C_Eth · M) per reactor, positives only.
-        #    max(0, Δ) ensures no double-penalty when outflow reduces reactor ethanol during Stage 3.
-        dense_eth_coef = 0.5 / 100.0
-        curr_eth_total = self.C[:, self.idx['Eth']] * self.M
-        delta_eth = curr_eth_total - self.prev_eth_total
-        eth_accum_bonus_arr = dense_eth_coef * np.maximum(0.0, delta_eth) / 1e6
-        self.prev_eth_total = curr_eth_total.copy()
+        # ==================== Raw Material Consumption Penalty ====================
+        # Penalises wasteful feedstock use: deducted each step proportional to the
+        # fraction of the total initial supply consumed this tick.  This discourages
+        # the agent from flooding reactors with feed early and depleting the global
+        # LF/C5 pool before downstream reactors reach their feed stages.
+        #
+        # The penalty is symmetric for LF and C5 so both resources are conserved
+        # equally, and it is normalised per-reactor so the signal magnitude is
+        # independent of n_reactors.
+        lf_consumed_this_step = max(
+            0.0, lf_ratio * self.initial_lf - self.total_lf)
+        c5_consumed_this_step = max(
+            0.0, c5_ratio * self.initial_c5 - self.total_c5)
+        _raw_mat_penalty_coef = 10
+        raw_mat_penalty_global = _raw_mat_penalty_coef * (
+            lf_consumed_this_step / max(self.initial_lf, 1.0) +
+            c5_consumed_this_step / max(self.initial_c5, 1.0)
+        )
+        raw_mat_penalty_arr = np.full(
+            self.n_reactors, raw_mat_penalty_global / self.n_reactors)
 
-        # Equal share of global product reward plus dense shaping signals
+        # Equal share of global product reward plus shaping signals (no dense ethanol bonus)
         reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
-                                                        constraint_penalty_arr) + eth_accum_bonus_arr
+                                                        constraint_penalty_arr + raw_mat_penalty_arr)
 
         self.time_step_count += 1
 
@@ -657,7 +680,7 @@ class FermentationEnv:
             "smoothing": np.sum(smoothing_penalty_arr),
             "eff": np.sum(eff_penalty_arr),
             "eth_harvested": total_harvested_eth,
-            "dense_eth": float(np.sum(eth_accum_bonus_arr)),
+            "raw_mat_penalty": float(np.sum(raw_mat_penalty_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
@@ -687,7 +710,7 @@ class FermentationEnv:
         max_storage_underflow = 0.0
 
         lagrange_penalty_accum = 0.0
-        dense_eth_accum = 0.0
+        raw_mat_penalty_accum = 0.0
 
         hard_violation_accum = False
         constraint_violated_accum = False
@@ -722,7 +745,7 @@ class FermentationEnv:
 
             # Accumulate penalties — will be normalised below
             lagrange_penalty_accum += info.get("total_lagrange_penalty", 0.0)
-            dense_eth_accum += info.get("dense_eth", 0.0)
+            raw_mat_penalty_accum += info.get("raw_mat_penalty", 0.0)
 
             hard_violation_accum = hard_violation_accum or info.get(
                 "hard_violation", False)
@@ -752,7 +775,7 @@ class FermentationEnv:
             "smoothing": total_smoothing,
             "eff": total_eff,
             "eth_harvested": total_harvested_eth_accum,
-            "dense_eth": dense_eth_accum,
+            "raw_mat_penalty": raw_mat_penalty_accum,
             "lf_remaining": lf_remaining_last,
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),

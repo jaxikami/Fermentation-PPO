@@ -211,17 +211,17 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
 
     # Stopping thresholds: accuracy here = fraction of samples where the predicted
     # margin sign matches the ground-truth margin sign (safe vs unsafe agreement).
-    early_stop_threshold = 0.990    # Target 99% sign-accuracy
-    required_success_per_buffer = 8000  # For 8000 consecutive epochs
+    early_stop_threshold = 0.993    # Target 99% sign-accuracy
+    required_success_per_buffer = 3000  # For 3000 consecutive epochs
     buffer_success_count = 0
 
     # Anti-stall plateau tracking
     best_moving_avg = float('inf')
     plateau_counter = 0
-    patience = 2000
+    patience = 3000
     window_size = 200
     improvement_threshold = 1e-4
-    min_training = 8000
+    min_training = 10000
 
     pbar = tqdm(range(epochs), desc="Training Safety Classifier")
 

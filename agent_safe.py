@@ -46,6 +46,13 @@ from storage_forecaster import (
 # the parameter budget of a single-layer GRU shared by actor and critic heads.
 GRU_HIDDEN_DIM = 256
 
+# Number of stacked GRU layers.  2 layers allow the network to build a
+# hierarchy of temporal abstractions: layer 1 tracks step-level fluctuations
+# while layer 2 integrates these into multi-step trends such as "storage has
+# been declining for 10 consecutive control steps" — critical for anticipating
+# CV4 (storage drying) before the underflow hard limit is reached.
+GRU_NUM_LAYERS = 2
+
 # Sequence length for Truncated Backpropagation Through Time (TBPTT) during
 # the PPO update.  Gradients flow through exactly SEQ_LEN GRU steps per chunk;
 # shorter windows reduce memory usage; longer windows improve long-range credit
@@ -295,11 +302,12 @@ class ActorCritic(nn.Module):
     ───────────
       embed_gru         Linear(state_dim → 256) → LayerNorm → ELU   [GRU path]
       embed_skip        Linear(state_dim → 128) → LayerNorm → ELU   [skip path]
-      gru               GRU(256 → GRU_HIDDEN_DIM, batch_first=True)
+      gru               GRU(256 → GRU_HIDDEN_DIM, GRU_NUM_LAYERS=2 layers, batch_first=True)
+                        Orthogonal init on recurrent weights for stable gradient flow.
       gru_ln            LayerNorm(GRU_HIDDEN_DIM)        (stabilises recurrent features)
-      actor_latent_mean Linear(GRU_HIDDEN_DIM + 128 → latent)  (intent distribution mean)
+      actor_latent_mean 2-layer MLP: Linear(384 → 128) → LayerNorm → ELU → Linear(128 → latent)
       log_std           nn.Parameter                     (per-dimension exploration)
-      critic            Linear(GRU_HIDDEN_DIM + 128 → 1)       (value baseline V(s,h))
+      critic            2-layer MLP: Linear(384 → 128) → LayerNorm → ELU → Linear(128 → 1)
 
     Each reactor is treated as an independent batch element so it carries its own
     hidden state — no cross-reactor state mixing occurs inside the GRU.
@@ -334,20 +342,49 @@ class ActorCritic(nn.Module):
         self.gru = nn.GRU(
             input_size=256,
             hidden_size=GRU_HIDDEN_DIM,
-            num_layers=1,
+            num_layers=GRU_NUM_LAYERS,
             batch_first=True      # input: [batch, seq_len, features]
         )
         self.gru_ln = nn.LayerNorm(GRU_HIDDEN_DIM)
 
+        # ── Orthogonal GRU initialisation ──────────────────────────────────────
+        # Orthogonal init on recurrent (hidden-to-hidden) weights preserves
+        # gradient norms across long sequences, preventing vanishing/exploding
+        # gradients in the 2-layer GRU.  Xavier on input-to-hidden weights
+        # matches the ELU-activated embedding feeding the GRU.
+        for name, param in self.gru.named_parameters():
+            if 'weight_hh' in name:
+                nn.init.orthogonal_(param)
+            elif 'weight_ih' in name:
+                nn.init.xavier_uniform_(param)
+            elif 'bias' in name:
+                nn.init.zeros_(param)
+
         # ── Actor head ─────────────────────────────────────────────────────────
-        # Maps GRU features + skipped input embedding to the mean of the Gaussian latent intent distribution.
-        self.actor_latent_mean = nn.Linear(GRU_HIDDEN_DIM + 128, latent_dim)
+        # 2-layer MLP: adds a nonlinear hidden layer so the actor can learn
+        # stage-dependent, resource-aware control strategies that a single
+        # affine transform from GRU features cannot represent.
+        head_hidden = 128
+        self.actor_latent_mean = nn.Sequential(
+            nn.Linear(GRU_HIDDEN_DIM + 128, head_hidden),
+            nn.LayerNorm(head_hidden),
+            nn.ELU(),
+            nn.Linear(head_hidden, latent_dim)
+        )
         # Trainable log-σ annealed by the entropy schedule in the training loop.
         self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
         # ── Critic head ────────────────────────────────────────────────────────
-        # Scalar value estimate V(s, h) conditioned on the recurrent hidden state and skip connection.
-        self.critic = nn.Linear(GRU_HIDDEN_DIM + 128, 1)
+        # 2-layer MLP: the value function must fit a highly nonlinear landscape
+        # (production reward + 4 Lagrangian penalties + buffer zones + log
+        # barriers + smoothness penalty).  A single linear layer underfits this,
+        # causing noisy GAE advantages and unstable policy gradients.
+        self.critic = nn.Sequential(
+            nn.Linear(GRU_HIDDEN_DIM + 128, head_hidden),
+            nn.LayerNorm(head_hidden),
+            nn.ELU(),
+            nn.Linear(head_hidden, 1)
+        )
 
     # ── Internal: shared embed + GRU forward ──────────────────────────────────
     def _encode_sequence(self, state_seq, h_init, done_seq=None):
@@ -398,7 +435,7 @@ class ActorCritic(nn.Module):
 
         feat = self.gru_ln(gru_out)
 
-        # Add skip connection: concatenate dedicated skip embedding to the GRU output
+        # Concatenate skip embedding to GRU output
         feat_with_skip = torch.cat([feat, emb_skip], dim=-1)
         return feat_with_skip, h
 
@@ -418,7 +455,7 @@ class ActorCritic(nn.Module):
         """
         B = state.size(0)
         if h is None:
-            h = torch.zeros(1, B, self.gru_hidden, device=state.device)
+            h = torch.zeros(GRU_NUM_LAYERS, B, self.gru_hidden, device=state.device)
 
         # Single-step fast path (no done_seq: episode restarts manage h externally).
         feat, h_new = self._encode_sequence(state.unsqueeze(1), h)
@@ -682,7 +719,7 @@ class PPO_Agent:
         self._proj_calls = self._proj_noop = self._proj_iters = 0
         return {'calls': calls, 'noop': noop, 'iters': iters, 'avg_it': avg_it}
 
-    def _project_to_safe(self, state, action, max_steps=5, lr=0.3, threshold=0.95):
+    def _project_to_safe(self, state, action, max_steps=3, lr=0.4, threshold=0.95):
         """
         Gradient-ascend the APN margin surface until the action is classified safe.
 
@@ -835,7 +872,7 @@ class PPO_Agent:
             # chunk initial state for whichever SEQ_LEN window starts here.
             _n_react = state_t.size(0)
             h_snap = (self.h.cpu().numpy() if self.h is not None
-                      else np.zeros((1, _n_react, GRU_HIDDEN_DIM), dtype=np.float32))
+                      else np.zeros((GRU_NUM_LAYERS, _n_react, GRU_HIDDEN_DIM), dtype=np.float32))
             self._h_buffer.append(h_snap)
 
             unsafe_action, log_prob, h_new = self.policy_old.act(
@@ -954,7 +991,7 @@ class PPO_Agent:
         with torch.no_grad():
             # [B, T, D]
             seq = old_states.permute(1, 0, 2)
-            h_v = torch.zeros(1, B, GRU_HIDDEN_DIM, device=device)
+            h_v = torch.zeros(GRU_NUM_LAYERS, B, GRU_HIDDEN_DIM, device=device)
             feat_v, _ = self.policy._encode_sequence(
                 seq, h_v, done_seq=done_t)  # [B, T, H]
             values_t = self.policy.critic(
@@ -1027,7 +1064,7 @@ class PPO_Agent:
                 h_init = torch.tensor(
                     h_stored[s], dtype=torch.float32, device=device)
             else:
-                h_init = torch.zeros(1, B, GRU_HIDDEN_DIM, device=device)
+                h_init = torch.zeros(GRU_NUM_LAYERS, B, GRU_HIDDEN_DIM, device=device)
 
             # Old critic values for clipped value-loss computation in STEP 4.
             c_old_vals = values_t[:, s:e]   # [B, L] – critic baseline pre-update

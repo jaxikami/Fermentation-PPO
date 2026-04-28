@@ -146,8 +146,9 @@ def _generate_raw_batch(num_samples, bias=0.8):
     norm_M = norm_M[perm]
 
     # C) Stage one-hot + credit
-    # Stage 1 (feed-active) is boosted to 30% to increase overflow boundary coverage.
-    # The other four stages share the remaining 70% equally (17.5% each).
+    # Stage 0 (Inoculation) and Stage 1 (Fed-batch) are boosted to 30% each to increase
+    # overflow boundary coverage during LF-active steps. Stage 3 (Unload) is also
+    # boosted for outflow/storage overflow coverage. Stages 2 and 4 share the rest.
     stage_weights = torch.tensor([0.3, 0.3, 0.05, 0.3, 0.05], device=device)
     discrete_stage = torch.multinomial(
         stage_weights.repeat(num_samples * n_reactors, 1),
@@ -221,7 +222,9 @@ def _generate_raw_batch(num_samples, bias=0.8):
     n_boundary = int(num_samples * 0.20)
     actions[:n_boundary, :, 1:] = -1.0 + torch.rand(n_boundary, n_reactors, actionDim - 1, device=device) * 0.50
 
-    # Sweeps high-flow actions [0.0, 1.0] exclusively into feed-active (Stage 1) samples.
+    # Sweeps high-flow actions [0.0, 1.0] exclusively into LF-feed-active (Stage 0+1) samples.
+    # mask_lf (index 1) covers Stage 0 and Stage 1 after the mask fix, so this
+    # correctly targets both inoculation and LF-feed stages.
     # Creates a continuous gradient slope towards the overflow constraint boundary.
     feed_active_idx = stage_mask[:, :, 1].any(dim=1).nonzero(as_tuple=True)[0]
     n_high_flow = min(int(num_samples * 0.25), feed_active_idx.size(0))

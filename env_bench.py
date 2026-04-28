@@ -24,11 +24,11 @@ class FermentationEnvBench:
       - Safety layer : No ActionProjectionNetwork, no gradient-based action projection.
 
     Stage invariants (hard-coded, identical to Safe RL semantics):
-      Stage 0  — Inoculum    : C5 feed only.  No LF, no outflow.
-      Stage 1  — LF Feed     : LF + C5 feed.  No outflow.
-      Stage 2  — Fermentation: No feed, no outflow.  Biology runs freely.
-      Stage 3  — Drain       : Outflow only.  No feed.  Cannot advance until M < 100 kg.
-      Stage 4  — Cleanup     : All flows locked to zero.  Time multiplier fixed to 1.0.
+      Stage 0  — Inoculation : C5 feed only.  No LF, no outflow.
+      Stage 1  — Fed-batch   : LF + C5 feed.  No outflow.
+      Stage 2  — Batch       : No feed, no outflow.  Biology runs freely.
+      Stage 3  — Unload      : Outflow only.  No feed.  Cannot advance until M < 100 kg.
+      Stage 4  — Clean up    : All flows locked to zero.  Time multiplier fixed to 1.0.
                                Always lasts exactly base_credits[4] = 2.0 hours (mandatory).
       Stages advance strictly forward (0→1→2→3→4→0); no backward transitions.
     """
@@ -60,7 +60,7 @@ class FermentationEnvBench:
             [_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
 
         # RL Agent Output Dimensionality:
-        # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Drain]
+        # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Unload]
         self.actionDim = 4
         self.max_flow_out_reac = MAX_FLOW_OUT_REAC
 
@@ -268,27 +268,27 @@ class FermentationEnvBench:
         # They enforce the same physical stage constraints deterministically in the environment
         # rather than relying on a neural mask in the agent.  The action space available to
         # the agent in each stage is exactly:
-        #   Stage 0 (Inoculum)    : C5 feed only     [time, C5]
-        #   Stage 1 (LF Feed)     : LF + C5 feed     [time, LF, C5]
-        #   Stage 2 (Fermentation): biology only      [time]
-        #   Stage 3 (Drain)       : outflow only      [time, out]
-        #   Stage 4 (Cleanup)     : nothing + fixed time multiplier = 1.0  (mandatory 2-hour window)
+        #   Stage 0 (Inoculation) : LF feed only     [time, LF]
+        #   Stage 1 (Fed-batch)   : LF + C5 feed     [time, LF, C5]
+        #   Stage 2 (Batch)       : biology only      [time]
+        #   Stage 3 (Unload)      : outflow only      [time, out]
+        #   Stage 4 (Clean up)    : nothing + fixed time multiplier = 1.0  (mandatory 2-hour window)
 
         for i in range(self.n_reactors):
             stage = int(self.current_stage[i])
-            if stage == 0:             # Inoculum: C5 inoculation only
-                a_reshaped[i, 1] = 0.0   # No LF feed
+            if stage == 0:             # Inoculation: LF inoculation only
+                a_reshaped[i, 2] = 0.0   # No C5 feed
                 a_reshaped[i, 3] = 0.0   # No outflow
-            elif stage == 1:           # LF Feed: LF + C5 feed, no outflow
+            elif stage == 1:           # Fed-batch: LF + C5 feed, no outflow
                 a_reshaped[i, 3] = 0.0   # No outflow
-            elif stage == 2:           # Fermentation: all flows locked
+            elif stage == 2:           # Batch: biology only, no feeds or outflow
                 a_reshaped[i, 1] = 0.0   # No LF
                 a_reshaped[i, 2] = 0.0   # No C5
                 a_reshaped[i, 3] = 0.0   # No outflow
-            elif stage == 3:           # Drain: outflow only, no feed
+            elif stage == 3:           # Unload: Outflow only, no feeds
                 a_reshaped[i, 1] = 0.0   # No LF
                 a_reshaped[i, 2] = 0.0   # No C5
-            elif stage == 4:           # Cleanup: mandatory 2-hour window, all flows off
+            elif stage == 4:           # Clean up: mandatory 2-hour window, all flows off
                 a_reshaped[i, 1] = 0.0   # No LF
                 a_reshaped[i, 2] = 0.0   # No C5
                 a_reshaped[i, 3] = 0.0   # No outflow
@@ -308,9 +308,9 @@ class FermentationEnvBench:
         # ==================== Phase 2: Stage Progression (one-directional) ====================
         # Invariants enforced here:
         #   1. Stages only advance forward: 0→1→2→3→4→0 (new batch cycle).
-        #   2. Stage 3 (Drain) cannot complete until reactor mass M < 100 kg —
+        #   2. Stage 3 (Unload) cannot complete until reactor mass M < 100 kg —
         #      the credits are held at 0 until sufficient material is discharged.
-        #   3. Stage 4 (Cleanup) always consumes exactly 2.0 h (multiplier locked to 1.0
+        #   3. Stage 4 (Clean up) always consumes exactly 2.0 h (multiplier locked to 1.0
         #      in Phase 1 above), then the reactor is reset for the next batch.
         for i in range(self.n_reactors):
             m_t = multipliers[i]
@@ -322,7 +322,7 @@ class FermentationEnvBench:
                     self.current_stage[i] = 0
                     self._reset_single_reactor(i)
                 elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
-                    # Stage 3 drain gate: hold stage until tank is sufficiently emptied
+                    # Stage 3 unload gate: hold stage until tank is sufficiently emptied
                     self.stage_credits[i] = 0.0
                 else:
                     # Normal forward progression (stages 0→1→2, and 3→4 when M < 100)
@@ -397,7 +397,7 @@ class FermentationEnvBench:
         prod_reward = reward_coef * (total_harvested_eth / 1e7)
 
         barrier_coef = 0.005
-        spike_coef = 0.05
+        spike_coef = 0.1
         barrier_sum = np.zeros(self.n_reactors)
         spike_sum = np.zeros(self.n_reactors)
         constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
@@ -409,7 +409,7 @@ class FermentationEnvBench:
         for i in range(self.n_reactors):
             m_ratio = self.M[i] / self.Mmax[i]
 
-            if 0.99 < m_ratio < 1.0:
+            if 0.95 < m_ratio < 1.0:
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
@@ -423,7 +423,7 @@ class FermentationEnvBench:
             if 0.0 < kg_above_floor < 200.0:
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(kg_above_floor / 200.0 + 1e-6))
-            elif self.M[i] < 9.99:
+            elif self.M[i] < 9.95:
                 spike_sum[i] += spike_coef * \
                     (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
@@ -453,7 +453,7 @@ class FermentationEnvBench:
             violated_constraints.add(4)
 
         s_ratio = self.S_mass / self.S_max
-        if 0.99 < s_ratio < 1.0:
+        if 0.95 < s_ratio < 1.0:
             global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
         elif self.S_mass >= self.S_max:
             global_spike += spike_coef * \
@@ -465,13 +465,13 @@ class FermentationEnvBench:
         # Soft boundary on feedstock
         lf_ratio = self.total_lf / self.initial_lf
         c5_ratio = self.total_c5 / self.initial_c5
-        if 0.0 < lf_ratio < 0.02:
+        if 0.0 < lf_ratio < 0.05:
             global_barrier += barrier_coef * (-np.log(lf_ratio + 0.001))
         elif lf_ratio <= 0.0:
             global_spike += spike_coef * 1.0
             constraint_violated = True
 
-        if 0.0 < c5_ratio < 0.02:
+        if 0.0 < c5_ratio < 0.05:
             global_barrier += barrier_coef * (-np.log(c5_ratio + 0.001))
         elif c5_ratio <= 0.0:
             global_spike += spike_coef * 1.0
@@ -502,17 +502,21 @@ class FermentationEnvBench:
         else:
             smoothing_penalty_arr = np.zeros(self.n_reactors)
 
-        # ==================== Dense Reward Shaping ====================
-        # 1. Ethanol Accumulation Bonus: reward Δ(C_Eth · M) per reactor, positives only.
-        dense_eth_coef = 0.5 / 100.0
-        curr_eth_total = self.C[:, self.idx['Eth']] * self.M
-        delta_eth = curr_eth_total - self.prev_eth_total
-        eth_accum_bonus_arr = dense_eth_coef * np.maximum(0.0, delta_eth) / 1e6
-        self.prev_eth_total = curr_eth_total.copy()
+        # ==================== Raw Material Consumption Penalty ====================
+        # Penalises wasteful feedstock use: deducted each step proportional to the
+        # fraction of the total initial supply consumed this tick.
+        lf_consumed_this_step = max(0.0, lf_ratio * self.initial_lf - self.total_lf)
+        c5_consumed_this_step = max(0.0, c5_ratio * self.initial_c5 - self.total_c5)
+        _raw_mat_penalty_coef = 10.0  # Tunable coefficient to scale the raw material penalty appropriately against production rewards and constraint penalties.
+        raw_mat_penalty_global = _raw_mat_penalty_coef * (
+            lf_consumed_this_step / max(self.initial_lf, 1.0) +
+            c5_consumed_this_step / max(self.initial_c5, 1.0)
+        )
+        raw_mat_penalty_arr = np.full(self.n_reactors, raw_mat_penalty_global / self.n_reactors)
 
-        # Fold all components into total reward (no SE-RL gate penalty or Lagrangian term)
+        # Fold all components into total reward (no dense ethanol bonus)
         reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
-                                                        constraint_penalty_arr) + eth_accum_bonus_arr
+                                                        constraint_penalty_arr + raw_mat_penalty_arr)
 
         self.time_step_count += 1
 
@@ -525,7 +529,7 @@ class FermentationEnvBench:
             "smoothing": np.sum(smoothing_penalty_arr),
             "eff": np.sum(eff_penalty_arr),
             "eth_harvested": total_harvested_eth,
-            "dense_eth": float(np.sum(eth_accum_bonus_arr)),
+            "raw_mat_penalty": float(np.sum(raw_mat_penalty_arr)),
             "lf_remaining": self.total_lf,
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
@@ -550,6 +554,7 @@ class FermentationEnvBench:
 
         total_harvested_eth_accum = 0.0
         dense_eth_accum = 0.0
+        raw_mat_penalty_accum = 0.0
 
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
@@ -576,6 +581,7 @@ class FermentationEnvBench:
 
             total_harvested_eth_accum += info.get("eth_harvested", 0.0)
             dense_eth_accum += info.get("dense_eth", 0.0)
+            raw_mat_penalty_accum += info.get("raw_mat_penalty", 0.0)
 
             max_storage_overflow = max(max_storage_overflow, info.get(
                 "storage_overflow_violation", 0.0))
@@ -610,6 +616,7 @@ class FermentationEnvBench:
             "eff": total_eff,
             "eth_harvested": total_harvested_eth_accum,
             "dense_eth": dense_eth_accum,
+            "raw_mat_penalty": raw_mat_penalty_accum,
             "lf_remaining": lf_remaining_last,
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),

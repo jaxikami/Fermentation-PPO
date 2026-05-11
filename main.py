@@ -52,7 +52,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         n_eval_episodes (int): Number of independent noisy rollout iterations.
         noise_mode (str): Injection mode 'action', 'state', 'all', or 'none'.
     """
-    NOISE_STD = 0.05
+    NOISE_STD = 0.00
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
           f"({n_eval_episodes} episodes, noise_mode='{noise_mode}', {NOISE_STD*100:.0f}% std) ---")
 

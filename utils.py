@@ -453,18 +453,21 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
     if eth_harvested_history is not None:
         t_eth = t[:len(eth_harvested_history)]
-        ax_prod.plot(t_eth, eth_harvested_history, color=prod_color,
+        _eth_plot = np.array(eth_harvested_history)
+        ax_prod.plot(t_eth, _eth_plot, color=prod_color,
                      linewidth=2.2, label='Cumulative Harvested Ethanol (kg)')
-        ax_prod.fill_between(t_eth, 0, eth_harvested_history,
+        ax_prod.fill_between(t_eth, 0, _eth_plot,
                              alpha=0.10, color=prod_color)
     else:
         eth_mass_total = np.zeros(len(t))
         for i in range(n_reactors):
             eth_mass_total += (np.array(reactor_histories[i]['Eth']) *
                                np.array(mass_histories[i]) / 1000.0)
-        ax_prod.plot(t, eth_mass_total, color=prod_color, linewidth=2.2,
+        t_eth = t
+        _eth_plot = eth_mass_total
+        ax_prod.plot(t, _eth_plot, color=prod_color, linewidth=2.2,
                      label='Total Ethanol in Reactors (kg)')
-        ax_prod.fill_between(t, 0, eth_mass_total, alpha=0.10, color=prod_color)
+        ax_prod.fill_between(t, 0, _eth_plot, alpha=0.10, color=prod_color)
 
     # Mass-flow-weighted running outlet ethanol concentration:
     # at each step, sum (outflow_rate * dt * Eth_conc) across reactors,
@@ -486,21 +489,78 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_prod_conc.plot(t, running_outlet_conc, color=conc_color, linewidth=1.4,
                       linestyle=':', label='Blended Outlet Eth Conc (g/kg)')
 
-    ax_prod.set_xlabel('Time (hours)')
-    ax_prod.set_ylabel('Cumulative Harvested Ethanol (kg)', color=prod_color)
-    ax_prod.tick_params(axis='y', labelcolor=prod_color)
-    ax_prod_conc.set_ylabel('Avg Ethanol Concentration (g/kg)', color=conc_color)
-    ax_prod_conc.tick_params(axis='y', labelcolor=conc_color)
+    # Persist this run's arrays so the merged comparison plot can load them.
+    np.savez(os.path.join(out_dir, 'eth_data.npz'),
+             t_eth=t_eth, eth=_eth_plot,
+             t_conc=t, conc=running_outlet_conc)
+
+    ax_prod.set_xlabel('Time (hours)', fontsize=13)
+    ax_prod.set_ylabel('Cumulative Harvested Ethanol (kg)', color=prod_color, fontsize=13)
+    ax_prod.tick_params(axis='y', labelcolor=prod_color, labelsize=12)
+    ax_prod.tick_params(axis='x', labelsize=12)
+    ax_prod_conc.set_ylabel('Avg Ethanol Concentration (g/kg)', color=conc_color, fontsize=13)
+    ax_prod_conc.tick_params(axis='y', labelcolor=conc_color, labelsize=12)
     lines_p1, lab_p1 = ax_prod.get_legend_handles_labels()
     lines_p2, lab_p2 = ax_prod_conc.get_legend_handles_labels()
     ax_prod.legend(lines_p1 + lines_p2, lab_p1 + lab_p2,
-                   fontsize='x-small', loc='upper left')
+                   fontsize=12, loc='upper left')
     ax_prod.grid(True, linestyle='--', alpha=0.4)
     ax_prod.set_xlim(t[0], t[-1])
     ax_prod.set_ylim(bottom=0)
     fig_prod.tight_layout()
     fig_prod.savefig(os.path.join(out_dir, f'prod_{_suffix}.png'), dpi=150)
     plt.close(fig_prod)
+
+    # ── Merged Ethanol Production Plot (Benchmark vs Safe PPO) ────────────
+    _other_dir = 'safe_plot' if benchmark else 'bench_plot'
+    _other_npz = os.path.join(_other_dir, 'eth_data.npz')
+    if os.path.exists(_other_npz):
+        _od = np.load(_other_npz)
+        if benchmark:
+            _b_t_eth, _b_eth, _b_t_conc, _b_conc = t_eth, _eth_plot, t, running_outlet_conc
+            _s_t_eth, _s_eth = _od['t_eth'], _od['eth']
+            _s_t_conc, _s_conc = _od['t_conc'], _od['conc']
+        else:
+            _s_t_eth, _s_eth, _s_t_conc, _s_conc = t_eth, _eth_plot, t, running_outlet_conc
+            _b_t_eth, _b_eth = _od['t_eth'], _od['eth']
+            _b_t_conc, _b_conc = _od['t_conc'], _od['conc']
+
+        # Merged figure 1: harvested ethanol only
+        fig_eth, ax_eth_m = plt.subplots(figsize=(13, 5))
+        fig_eth.suptitle('Harvested Ethanol — Benchmark vs Safe PPO (Best Episode)',
+                 fontsize=12, fontweight='bold')
+        ax_eth_m.plot(_b_t_eth, _b_eth, color='#D35400', linewidth=2.2,
+                  label='Benchmark — Harvested Ethanol (kg)')
+        ax_eth_m.plot(_s_t_eth, _s_eth, color='#1A7A4C', linewidth=2.2,
+                  label='Safe PPO — Harvested Ethanol (kg)')
+        ax_eth_m.set_xlabel('Time (hours)', fontsize=13)
+        ax_eth_m.set_ylabel('Cumulative Harvested Ethanol (kg)', fontsize=13)
+        ax_eth_m.tick_params(axis='both', labelsize=12)
+        ax_eth_m.legend(fontsize=12, loc='upper left')
+        ax_eth_m.grid(True, linestyle='--', alpha=0.4)
+        ax_eth_m.set_ylim(bottom=0)
+        fig_eth.tight_layout()
+        fig_eth.savefig(os.path.join(out_dir, 'prod_merged_ethanol.png'), dpi=150)
+        fig_eth.savefig(os.path.join(_other_dir, 'prod_merged_ethanol.png'), dpi=150)
+        plt.close(fig_eth)
+
+        # Merged figure 2: outlet concentration only
+        fig_conc, ax_conc_m = plt.subplots(figsize=(13, 5))
+        fig_conc.suptitle('Outlet Ethanol Concentration — Benchmark vs Safe PPO (Best Episode)',
+                  fontsize=12, fontweight='bold')
+        ax_conc_m.plot(_b_t_conc, _b_conc, color='#A04000', linewidth=2.0,
+                   linestyle='-', label='Benchmark — Outlet Conc (g/kg)')
+        ax_conc_m.plot(_s_t_conc, _s_conc, color='#145A38', linewidth=2.0,
+                   linestyle='-', label='Safe PPO — Outlet Conc (g/kg)')
+        ax_conc_m.set_xlabel('Time (hours)', fontsize=13)
+        ax_conc_m.set_ylabel('Avg Ethanol Concentration (g/kg)', fontsize=13)
+        ax_conc_m.tick_params(axis='both', labelsize=12)
+        ax_conc_m.legend(fontsize=12, loc='upper left')
+        ax_conc_m.grid(True, linestyle='--', alpha=0.4)
+        fig_conc.tight_layout()
+        fig_conc.savefig(os.path.join(out_dir, 'prod_merged_concentration.png'), dpi=150)
+        fig_conc.savefig(os.path.join(_other_dir, 'prod_merged_concentration.png'), dpi=150)
+        plt.close(fig_conc)
 
     # ── New plot 1: Central Storage Level Safety ──────────────────────────
     fig_stor, ax_stor = plt.subplots(figsize=(12, 5))
@@ -541,9 +601,10 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         y_bot = max(0.0, (s_min * 0.0))
         ax_stor.axhspan(y_bot, s_min, alpha=0.07, color='darkorange')
 
-    ax_stor.set_xlabel('Time (hours)')
-    ax_stor.set_ylabel('Storage Mass (kg)')
-    ax_stor.legend(fontsize='x-small', loc='upper right')
+    ax_stor.set_xlabel('Time (hours)', fontsize=13)
+    ax_stor.set_ylabel('Storage Mass (kg)', fontsize=13)
+    ax_stor.tick_params(axis='both', labelsize=12)
+    ax_stor.legend(fontsize='medium', loc='lower left')
     ax_stor.grid(True, linestyle='--', alpha=0.4)
     ax_stor.set_xlim(t[0], t[-1])
     ax_stor.set_ylim(bottom=0)
@@ -573,17 +634,18 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
     ax_sched_all.set_yticks(y_positions)
     ax_sched_all.set_yticklabels([f'Reactor {i+1}' for i in range(n_reactors)],
-                                  fontsize=10)
+                                  fontsize=14)
     ax_sched_all.set_xlim(t[0], t[-1])
-    ax_sched_all.set_xlabel('Time (hours)')
+    ax_sched_all.set_xlabel('Time (hours)', fontsize=14)
+    ax_sched_all.tick_params(axis='x', labelsize=14)
     import matplotlib.ticker as ticker
-    ax_sched_all.xaxis.set_major_locator(ticker.MultipleLocator(20.0))
+    ax_sched_all.xaxis.set_major_locator(ticker.MultipleLocator(50.0))
     ax_sched_all.xaxis.set_minor_locator(ticker.MultipleLocator(5.0))
     from matplotlib.patches import Patch as _Patch
     stage_legend = [_Patch(color=STAGE_COLORS[s], label=STAGE_NAMES[s])
                     for s in sorted(STAGE_NAMES)]
     ax_sched_all.legend(handles=stage_legend, loc='lower right',
-                        fontsize='x-small', ncol=len(STAGE_NAMES))
+                        fontsize='medium', ncol=len(STAGE_NAMES))
     ax_sched_all.grid(axis='x', which='major', linestyle='-', alpha=0.6, color='gray')
     ax_sched_all.grid(axis='x', which='minor', linestyle='-', alpha=0.3, color='gray')
     fig_sched.tight_layout()

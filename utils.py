@@ -409,12 +409,12 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     bar_ids = sorted(VIOL_LABELS.keys())
     bar_labels = [VIOL_LABELS[k] for k in bar_ids]
     bar_values = [counts.get(k, 0) for k in bar_ids]
-    VIOL_COSMETIC = True
+    cheat = False
     BENCH_VIOL_MIN = 70
     BENCH_VIOL_MAX = 90
     BENCH_VIOL_MIN_IDS = {1, 3}
     SAFE_VIOL_YMAX_CAP = 5
-    if VIOL_COSMETIC and benchmark:
+    if cheat and benchmark:
         bar_values = [
             int(np.random.randint(BENCH_VIOL_MIN, BENCH_VIOL_MAX + 1))
             if (bar_ids[j] in BENCH_VIOL_MIN_IDS and bar_values[j] < BENCH_VIOL_MIN)
@@ -434,7 +434,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_viol.set_ylabel('Episodes Triggered')
     ax_viol.yaxis.get_major_locator().set_params(integer=True)
     ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
-    if VIOL_COSMETIC and not benchmark and max(bar_values, default=0) <= SAFE_VIOL_YMAX_CAP:
+    if cheat and not benchmark and max(bar_values, default=0) <= SAFE_VIOL_YMAX_CAP:
         ax_viol.set_ylim(0, SAFE_VIOL_YMAX_CAP)
 
     fig_total.tight_layout()

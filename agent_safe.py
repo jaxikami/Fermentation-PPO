@@ -286,35 +286,110 @@ class PPOMemory:
         del self.is_terminals[:]
 
 
-class ActorCritic(nn.Module):
-    """
-    Recurrent Actor-Critic implementing Deep Recurrent Policy Optimisation (DRPO).
+class CrossReactorAttention(nn.Module):
+    """Cross-reactor scaled dot-product self-attention.
 
-    Unlike the original feedforward variant that treats each control step as a
-    stateless snapshot, this architecture augments the policy with a shared GRU
-    that maintains a hidden belief state h_t across consecutive steps within an
-    episode.  The hidden state accumulates information about fermentation batch
-    HISTORY — e.g. how long a reactor has spent in Stage 3, or whether central
-    storage has been trending down for multiple steps — that is invisible in any
-    single observation vector.
+    Each reactor attends to all reactors' raw state features at every timestep,
+    enabling the policy to capture coordination dynamics — for example, reactor 1
+    unloading in Stage 3 raises central storage, so reactor 2 may safely increase
+    feed.  Without this, each reactor is an independent batch element that cannot
+    observe its siblings.
+
+    Per-timestep data flow:
+      [n_reactors, state_dim] → Q/K/V projections → multi-head attention
+      → output projection → residual add → LayerNorm → [n_reactors, state_dim]
+
+    Attention weights are stored in ``last_attn_weights`` for interpretability.
+    """
+
+    def __init__(self, feature_dim, n_heads=2, n_reactors=3):
+        super().__init__()
+        assert feature_dim % n_heads == 0, (
+            f"feature_dim ({feature_dim}) must be divisible by n_heads ({n_heads})")
+
+        self.n_heads = n_heads
+        self.n_reactors = n_reactors
+        self.head_dim = feature_dim // n_heads
+        self.scale = self.head_dim ** 0.5
+
+        self.q_proj = nn.Linear(feature_dim, feature_dim)
+        self.k_proj = nn.Linear(feature_dim, feature_dim)
+        self.v_proj = nn.Linear(feature_dim, feature_dim)
+        self.out_proj = nn.Linear(feature_dim, feature_dim)
+        self.norm = nn.LayerNorm(feature_dim)
+
+        # Zero-init output projection so residual starts as identity — the model
+        # begins with pre-attention behaviour and learns to deviate.
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+        self.last_attn_weights = None  # [T, n_heads, B, B] — set each forward
+
+    def forward(self, x):
+        """Enrich each reactor's features with cross-reactor context.
+
+        Args:
+            x: [B=n_reactors, T, feature_dim]
+        Returns:
+            enriched: [B, T, feature_dim]  (same shape, cross-reactor aware)
+            attn_weights: [T, n_heads, B, B]  (detached, for inspection)
+        """
+        B, T, D = x.shape
+        H, d = self.n_heads, self.head_dim
+
+        # [B, T, D] → [T, B, D]: treat timesteps as batch, reactors as sequence
+        xt = x.transpose(0, 1)
+
+        # Project and reshape: [T, B, D] → [T, H, B, d]
+        Q = self.q_proj(xt).view(T, B, H, d).transpose(1, 2)
+        K = self.k_proj(xt).view(T, B, H, d).transpose(1, 2)
+        V = self.v_proj(xt).view(T, B, H, d).transpose(1, 2)
+
+        # Scaled dot-product attention across reactor dimension
+        attn = torch.softmax(
+            torch.matmul(Q, K.transpose(-2, -1)) / self.scale, dim=-1)
+        self.last_attn_weights = attn.detach()
+
+        # Combine heads: [T, H, B, d] → [T, B, D]
+        out = torch.matmul(attn, V)
+        out = out.transpose(1, 2).contiguous().view(T, B, D)
+
+        # Residual + LayerNorm, then transpose back to [B, T, D]
+        return self.norm(xt + self.out_proj(out)).transpose(0, 1), attn.detach()
+
+
+class ActorCritic(nn.Module):
+    """Recurrent Actor-Critic with cross-reactor attention (DRPO).
+
+    Augments the standard GRU-based policy with a cross-reactor self-attention
+    layer that allows each reactor to observe its siblings' states before the
+    recurrent and skip-connection encoders.  This captures inter-reactor
+    coordination dynamics that are invisible when reactors are processed as
+    independent batch elements.
 
     Architecture
     ───────────
-      embed_gru         Linear(state_dim → 256) → LayerNorm → ELU   [GRU path]
-      embed_skip        Linear(state_dim → 128) → LayerNorm → ELU   [skip path]
-      gru               GRU(256 → GRU_HIDDEN_DIM, GRU_NUM_LAYERS=2 layers, batch_first=True)
-                        Orthogonal init on recurrent weights for stable gradient flow.
-      gru_ln            LayerNorm(GRU_HIDDEN_DIM)        (stabilises recurrent features)
-      actor_latent_mean 2-layer MLP: Linear(384 → 128) → LayerNorm → ELU → Linear(128 → latent)
-      log_std           nn.Parameter                     (per-dimension exploration)
-      critic            2-layer MLP: Linear(384 → 128) → LayerNorm → ELU → Linear(128 → 1)
+      cross_reactor_attn  CrossReactorAttention(state_dim, n_heads=2)
+                          Scaled dot-product across reactor dim → residual + LN
+      embed_gru           Linear(state_dim → 256) → LayerNorm → ELU   [GRU path]
+      embed_skip          Linear(state_dim → 128) → LayerNorm → ELU   [skip path]
+      gru                 GRU(256 → 256, 2 layers, batch_first=True)
+      gru_ln              LayerNorm(256)
+      actor_latent_mean   MLP: 384 → 128 → latent_dim
+      log_std             nn.Parameter(latent_dim)
+      critic              MLP: 384 → 128 → 1
 
-    Each reactor is treated as an independent batch element so it carries its own
-    hidden state — no cross-reactor state mixing occurs inside the GRU.
+    Cross-reactor information flows solely through the attention layer;
+    the GRU still maintains independent per-reactor hidden states.
+
+    Interpretability:
+      ``self.cross_reactor_attn.last_attn_weights``  [T, n_heads, B, B]
+      attn[t, h, i, j] = how much reactor i attends to reactor j at step t.
     """
 
-    def __init__(self, state_dim, action_dim, latent_dim, use_safeguard=True, env_state_dim=28):
-        super(ActorCritic, self).__init__()
+    def __init__(self, state_dim, action_dim, latent_dim,
+                 use_safeguard=True, env_state_dim=28, n_reactors=3):
+        super().__init__()
         self.current_log_std_max = 0.0
         self.LOG_STD_MIN = -2.0
         self.latent_dim = latent_dim
@@ -322,36 +397,26 @@ class ActorCritic(nn.Module):
         self.env_state_dim = env_state_dim
         self.gru_hidden = GRU_HIDDEN_DIM
 
-        # ── Per-step input encoder ─────────────────────────────────────────────
-        # Projects each observation into the GRU's input space.
-        # LayerNorm before recurrence prevents activation scale blow-up.
+        # ── Cross-reactor attention ────────────────────────────────────────────
+        self.cross_reactor_attn = CrossReactorAttention(
+            feature_dim=state_dim, n_heads=2, n_reactors=n_reactors)
+
+        # ── Per-step input encoders ────────────────────────────────────────────
         self.embed_gru = nn.Sequential(
-            nn.Linear(state_dim, 256),
-            nn.LayerNorm(256),
-            nn.ELU()
-        )
+            nn.Linear(state_dim, 256), nn.LayerNorm(256), nn.ELU())
         self.embed_skip = nn.Sequential(
-            nn.Linear(state_dim, 128),
-            nn.LayerNorm(128),
-            nn.ELU()
-        )
+            nn.Linear(state_dim, 128), nn.LayerNorm(128), nn.ELU())
 
         # ── Shared temporal memory ─────────────────────────────────────────────
-        # A single GRU layer shared between actor and critic heads.
-        # The same hidden state h_t encodes historical context used by both.
         self.gru = nn.GRU(
             input_size=256,
             hidden_size=GRU_HIDDEN_DIM,
             num_layers=GRU_NUM_LAYERS,
-            batch_first=True      # input: [batch, seq_len, features]
+            batch_first=True
         )
         self.gru_ln = nn.LayerNorm(GRU_HIDDEN_DIM)
 
-        # ── Orthogonal GRU initialisation ──────────────────────────────────────
-        # Orthogonal init on recurrent (hidden-to-hidden) weights preserves
-        # gradient norms across long sequences, preventing vanishing/exploding
-        # gradients in the 2-layer GRU.  Xavier on input-to-hidden weights
-        # matches the ELU-activated embedding feeding the GRU.
+        # Orthogonal init on recurrent weights for stable gradient flow.
         for name, param in self.gru.named_parameters():
             if 'weight_hh' in name:
                 nn.init.orthogonal_(param)
@@ -360,49 +425,37 @@ class ActorCritic(nn.Module):
             elif 'bias' in name:
                 nn.init.zeros_(param)
 
-        # ── Actor head ─────────────────────────────────────────────────────────
-        # 2-layer MLP: adds a nonlinear hidden layer so the actor can learn
-        # stage-dependent, resource-aware control strategies that a single
-        # affine transform from GRU features cannot represent.
+        # ── Actor and critic heads ─────────────────────────────────────────────
+        head_in = GRU_HIDDEN_DIM + 128  # 384
         head_hidden = 128
         self.actor_latent_mean = nn.Sequential(
-            nn.Linear(GRU_HIDDEN_DIM + 128, head_hidden),
-            nn.LayerNorm(head_hidden),
-            nn.ELU(),
-            nn.Linear(head_hidden, latent_dim)
-        )
-        # Trainable log-σ annealed by the entropy schedule in the training loop.
+            nn.Linear(head_in, head_hidden), nn.LayerNorm(head_hidden), nn.ELU(),
+            nn.Linear(head_hidden, latent_dim))
         self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
-        # ── Critic head ────────────────────────────────────────────────────────
-        # 2-layer MLP: the value function must fit a highly nonlinear landscape
-        # (production reward + 4 Lagrangian penalties + buffer zones + log
-        # barriers + smoothness penalty).  A single linear layer underfits this,
-        # causing noisy GAE advantages and unstable policy gradients.
         self.critic = nn.Sequential(
-            nn.Linear(GRU_HIDDEN_DIM + 128, head_hidden),
-            nn.LayerNorm(head_hidden),
-            nn.ELU(),
-            nn.Linear(head_hidden, 1)
-        )
+            nn.Linear(head_in, head_hidden), nn.LayerNorm(head_hidden), nn.ELU(),
+            nn.Linear(head_hidden, 1))
 
-    # ── Internal: shared embed + GRU forward ──────────────────────────────────
+    # ── Internal: attention → embed → GRU forward ─────────────────────────────
     def _encode_sequence(self, state_seq, h_init, done_seq=None):
-        """
-        Embeds a batch-first observation sequence and passes it through the GRU.
+        """Encode an observation sequence through attention, GRU, and skip paths.
 
         Args:
-            state_seq (Tensor): [B, T, state_dim] — batch-first sequence.
-            h_init    (Tensor): [1, B, gru_hidden] — initial hidden state.
-            done_seq  (Tensor): [T] float, optional — 1.0 at steps where the
-                                PREVIOUS step ended an episode.  When provided,
-                                h is zeroed at each boundary (done_seq[t-1]==1).
+            state_seq: [B, T, state_dim]  (B = n_reactors)
+            h_init:    [num_layers, B, gru_hidden]
+            done_seq:  [T] float, optional — 1.0 at episode boundaries
         Returns:
-            feat (Tensor): [B, T, gru_hidden + 128] — GRU output + skip connection.
-            h    (Tensor): [1, B, gru_hidden] — final hidden state.
+            feat: [B, T, gru_hidden + 128]  (GRU + skip concatenation)
+            h:    [num_layers, B, gru_hidden]  (final hidden state)
         """
         B, T, _ = state_seq.shape
-        flat     = state_seq.reshape(B * T, -1)
+
+        # 1. Cross-reactor attention on raw state features
+        enriched, _ = self.cross_reactor_attn(state_seq)  # [B, T, D]
+
+        # 2. Per-step embedding (shared across GRU and skip paths)
+        flat     = enriched.reshape(B * T, -1)
         emb      = self.embed_gru(flat).reshape(B, T, -1)   # [B, T, 256]
         emb_skip = self.embed_skip(flat).reshape(B, T, -1)  # [B, T, 128]
 
@@ -593,15 +646,17 @@ class PPO_Agent:
                                   use_safeguard, env_state_dim=self.raw_state_dim).to(device)
 
         self.optimizer = torch.optim.Adam([
-            # Shared GRU encoder (embed_gru + embed_skip + gru + gru_ln): trained at the actor LR.
-            # Grouped together so the scheduler scales them uniformly with the actor heads.
-            {'params': (list(self.policy.embed_gru.parameters()) +
+            # Group 0: shared encoder (attention + embeddings + GRU) at actor LR.
+            {'params': (list(self.policy.cross_reactor_attn.parameters()) +
+                        list(self.policy.embed_gru.parameters()) +
                         list(self.policy.embed_skip.parameters()) +
                         list(self.policy.gru.parameters()) +
                         list(self.policy.gru_ln.parameters())), 'lr': lr_actor},
+            # Group 1: actor head
             {'params': self.policy.actor_latent_mean.parameters(), 'lr': lr_actor},
+            # Group 2: exploration
             {'params': [self.policy.log_std], 'lr': lr_actor},
-            # Critic head at index 3 (matches main.py's param_groups[3] LR floor logic).
+            # Group 3: critic head (index matches main.py param_groups[3] LR floor).
             {'params': self.policy.critic.parameters(), 'lr': lr_critic,
              'weight_decay': 1e-5}
         ])
@@ -938,33 +993,14 @@ class PPO_Agent:
 
         return final_action.cpu().numpy(), raw_intent.cpu().numpy(), log_prob.cpu().numpy(), state_t.cpu().numpy()
 
-    def learn(self, memory, batch_size=None, lam=0.95):
+    # ── Internal PPO Update Helpers ───────────────────────────────────────────
+
+    def _prepare_tensors(self, memory):
         """
-        Recurrent PPO update (Deep Recurrent Policy Optimisation).
-
-        Key differences from the original feedforward PPO:
-
-        1. GAE value estimates are computed by running the FULL rollout through the
-           policy GRU (with episode-boundary resets), giving V(s, h) that reflects
-           temporal context rather than the instant observation alone.
-
-        2. The SGD phase uses Truncated Backpropagation Through Time (TBPTT):
-           the rollout is sliced into SEQ_LEN-step chunks.  Gradients flow through
-           the GRU for exactly SEQ_LEN steps per chunk.  Each chunk is warm-started
-           from the stored hidden state snapshot, providing a realistic belief state.
-
-        3. Individual timestep shuffling is replaced by CHUNK shuffling, preserving
-           temporal coherence within each gradient window.
-
-        Args:
-            memory    : PPOMemory holding the collected rollout trajectory.
-            batch_size: Unused (kept for API compatibility); chunk size = SEQ_LEN.
-            lam       : GAE lambda for the bias-variance tradeoff (default 0.95).
+        Materialise rollout memory as GPU tensors.
         """
-        # ── STEP 1: Materialise rollout memory as GPU tensors ────────────────────────
         if memory._preallocated:
             n = memory._ptr
-            # torch.from_numpy shares the underlying buffer (zero-copy until device move).
             old_states    = torch.from_numpy(memory._states_buf[:n]).to(device)
             old_latents   = torch.from_numpy(memory._actions_buf[:n]).to(device)
             old_logprobs  = torch.from_numpy(memory._logprobs_buf[:n]).squeeze().to(device)
@@ -974,182 +1010,164 @@ class PPO_Agent:
             old_latents   = torch.tensor(np.array(memory.actions),     dtype=torch.float32).to(device)
             old_logprobs  = torch.tensor(np.array(memory.logprobs),    dtype=torch.float32).squeeze().to(device)
             old_safe_acts = torch.tensor(np.array(memory.safe_actions),dtype=torch.float32).to(device)
-        rewards      = memory.rewards
-        is_terminals = memory.is_terminals
+        
+        done_t = torch.tensor(np.array(memory.is_terminals), dtype=torch.float32).to(device)
+        return old_states, old_latents, old_logprobs, old_safe_acts, done_t, memory.rewards, memory.is_terminals
 
-        T = old_states.shape[0]          # total rollout timesteps
-        # n_reactors (independent GRU batch elements)
+    def _compute_advantages(self, old_states, done_t, rewards, is_terminals, lam):
+        """
+        Compute Generalized Advantage Estimation (GAE) with recurrent value estimates.
+        """
+        T = old_states.shape[0]
         B = old_states.shape[1]
-
-        # Episode-boundary flags needed for GRU hidden-state resets.
-        done_t = torch.tensor(np.array(is_terminals),
-                              dtype=torch.float32).to(device)  # [T]
-
-        # ── STEP 2: GAE with recurrent value estimates ──────────────────────────────
-        # Run the full T-step rollout through the CURRENT policy GRU once to get
-        # V_θ(s_t, h_t) for every step.  Episode boundaries reset h to zero.
+        
         with torch.no_grad():
-            # [B, T, D]
-            seq = old_states.permute(1, 0, 2)
+            seq = old_states.permute(1, 0, 2)  # [B, T, D]
             h_v = torch.zeros(GRU_NUM_LAYERS, B, GRU_HIDDEN_DIM, device=device)
-            feat_v, _ = self.policy._encode_sequence(
-                seq, h_v, done_seq=done_t)  # [B, T, H]
-            values_t = self.policy.critic(
-                feat_v).squeeze(-1)                   # [B, T]
-            values = values_t.permute(1, 0).cpu(
-            ).numpy()                     # [T, B]
+            feat_v, _ = self.policy._encode_sequence(seq, h_v, done_seq=done_t)
+            values_t = self.policy.critic(feat_v).squeeze(-1)  # [B, T]
+            values = values_t.permute(1, 0).cpu().numpy()      # [T, B]
 
             values_padded = np.vstack([values, np.zeros((1, B))])
             rewards_arr = np.array(rewards, dtype=np.float32)
-            # Normalise rewards with running statistics before GAE.
-            # This reduces variance from Lagrangian penalty spikes while
-            # preserving relative reward rankings and gradient direction.
+            
             self.reward_rms.update(rewards_arr)
             rewards_arr = self.reward_rms.normalize(rewards_arr)
+            
             advantages = np.zeros_like(rewards_arr)
             gae = np.zeros(B, dtype=np.float32)
 
             for t in reversed(range(T)):
                 mask_val = 1.0 - is_terminals[t]
-                delta = (rewards_arr[t]
-                         + self.gamma * values_padded[t + 1] * mask_val
-                         - values_padded[t])
+                delta = (rewards_arr[t] + self.gamma * values_padded[t + 1] * mask_val - values_padded[t])
                 gae = delta + self.gamma * lam * mask_val * gae
                 advantages[t] = gae
 
             returns = advantages + values
-            b_advs = torch.tensor(
-                advantages, dtype=torch.float32).to(device)   # [T, B]
-            b_returns = torch.tensor(
-                returns,    dtype=torch.float32).to(device)   # [T, B]
+            b_advs = torch.tensor(advantages, dtype=torch.float32).to(device)
+            b_returns = torch.tensor(returns, dtype=torch.float32).to(device)
             b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
+            
+        return b_advs, b_returns, values_t
 
-        # ── STEP 3: Build TBPTT sequence chunks ───────────────────────────────────
-        # Retrieve the per-step GRU hidden-state snapshots captured during rollout.
-        # Each snapshot is the hidden state at the START of that step and provides
-        # a warm initial belief state for the TBPTT window anchored at that step.
-        h_stored = self._h_buffer[:T]   # guard against any length mismatch
-
-        # How many full SEQ_LEN chunks fit in the rollout?  Drop the incomplete tail
-        # (at most SEQ_LEN-1 steps lost) to keep all chunks the same length.
+    def _build_tbptt_chunks(self, old_states, old_latents, done_t, b_advs, b_returns, old_logprobs, old_safe_acts, values_t):
+        """
+        Build TBPTT sequence chunks of size SEQ_LEN.
+        """
+        T = old_states.shape[0]
+        B = old_states.shape[1]
+        h_stored = self._h_buffer[:T]
+        
         n_chunks = T // SEQ_LEN
-        if n_chunks == 0:
-            # Rollout shorter than one chunk: use the whole rollout as a single chunk.
-            n_chunks, effective_seq = 1, T
-        else:
-            effective_seq = SEQ_LEN
-
+        effective_seq = SEQ_LEN if n_chunks > 0 else T
+        n_chunks = max(1, n_chunks)
+        
         chunks = []
         for ci in range(n_chunks):
             s = ci * effective_seq
             e = s + effective_seq
 
-            # Reorder to [B, L, *] (batch=reactors, seq=time)
-            c_states = old_states[s:e].permute(1, 0, 2)    # [B, L, D]
-            c_latents = old_latents[s:e].permute(
-                1, 0, 2)   # [B, L, latent_dim]
-            c_dones = done_t[s:e]                          # [L]
-            c_advs = b_advs[s:e].permute(1, 0)            # [B, L]
-            c_rets = b_returns[s:e].permute(1, 0)         # [B, L]
-            # old_logprobs is [T, B] when n_reactors > 1 (squeeze() leaves 2-D intact)
-            c_old_lp = (old_logprobs[s:e].permute(1, 0)    # [B, L]
-                        if old_logprobs.dim() == 2
-                        else old_logprobs[s:e].unsqueeze(0).expand(B, -1))
-
-            c_safe_acts = old_safe_acts[s:e].permute(
-                1, 0, 2)  # [B, L, action_dim]
-
-            # Initial hidden state: use rollout snapshot if available, else zeros.
+            # Reorder back to [B, L, *] for GRU input
+            c_states = old_states[s:e].permute(1, 0, 2)
+            c_latents = old_latents[s:e].permute(1, 0, 2)
+            c_dones = done_t[s:e]
+            c_advs = b_advs[s:e].permute(1, 0)
+            c_rets = b_returns[s:e].permute(1, 0)
+            
+            if old_logprobs.dim() == 2:
+                c_old_lp = old_logprobs[s:e].permute(1, 0)
+            else:
+                c_old_lp = old_logprobs[s:e].unsqueeze(0).expand(B, -1)
+                
+            c_safe_acts = old_safe_acts[s:e].permute(1, 0, 2)
+            
             if s < len(h_stored):
-                h_init = torch.tensor(
-                    h_stored[s], dtype=torch.float32, device=device)
+                h_init = torch.tensor(h_stored[s], dtype=torch.float32, device=device)
             else:
                 h_init = torch.zeros(GRU_NUM_LAYERS, B, GRU_HIDDEN_DIM, device=device)
+                
+            c_old_vals = values_t[:, s:e]
+            chunks.append((c_states, c_latents, c_dones, c_advs, c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals))
+            
+        return chunks
 
-            # Old critic values for clipped value-loss computation in STEP 4.
-            c_old_vals = values_t[:, s:e]   # [B, L] – critic baseline pre-update
-            chunks.append((c_states, c_latents, c_dones, c_advs,
-                          c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals))
+    def _compute_mapping_penalty(self, c_states, c_latents, c_safe_acts):
+        """
+        Compute the safe-manifold mapping penalty.
+        Penalises intents that are far from the APN-projected safe action,
+        scaled by how deeply unsafe the raw intent was.
+        """
+        if not self.use_safeguard:
+            return 0.0
+            
+        z_sq = torch.tanh(c_latents)   # [B, L, action_dim]
+        with torch.no_grad():
+            states_for_net = c_states[..., :self.policy.env_state_dim].permute(1, 0, 2)  # [L, B, D]
+            acts_for_net = z_sq.permute(1, 0, 2)  # [L, B, action_dim]
+            raw_margins = self.feasibility_net(states_for_net, acts_for_net)  # [L]
+            unsafe_weight = torch.clamp(-raw_margins, min=0.0) + 0.1  # [L]
 
-        # ── STEP 4: TBPTT-PPO gradient updates ──────────────────────────────────
-        # Each epoch re-processes ALL chunks (in a shuffled order) once.
-        # Total gradient steps per learn() = K_epochs × n_chunks.
+        per_sample_loss = (z_sq - c_safe_acts.detach()).pow(2).mean(dim=-1)  # [B, L]
+        return (per_sample_loss.mean(dim=0) * unsafe_weight).mean()
+
+    def _compute_loss(self, chunk, dist_entropy, logprobs, state_values):
+        """
+        Compute the composite PPO loss for a single TBPTT chunk.
+        """
+        c_states, c_latents, _, c_advs, c_rets, c_old_lp, _, c_safe_acts, c_old_vals = chunk
+        
+        mapping_penalty = self._compute_mapping_penalty(c_states, c_latents, c_safe_acts)
+        
+        ratios = torch.exp(logprobs - c_old_lp.detach())  # [B, L]
+        surr1 = ratios * c_advs
+        surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * c_advs
+        
+        sv = state_values.squeeze(-1)  # [B, L]
+        v_clipped = c_old_vals.detach() + torch.clamp(sv - c_old_vals.detach(), -self.eps_clip, self.eps_clip)
+        value_loss = torch.max((sv - c_rets).pow(2), (v_clipped - c_rets).pow(2)).mean()
+        
+        loss = (
+            -torch.min(surr1, surr2).mean()
+            + 0.5 * value_loss
+            - self.entropy_coeff * dist_entropy.mean()
+            + 0.01 * mapping_penalty
+        )
+        return loss
+
+    # ── Sequence-level evaluation for the PPO update ───────────────────────────
+    def learn(self, memory, batch_size=None, lam=0.95):
+        """
+        Recurrent PPO update (Deep Recurrent Policy Optimisation).
+
+        Refactored into clear modular stages:
+        1. Tensor Materialization
+        2. Advantage Estimation (GAE)
+        3. Sequence Chunking (TBPTT)
+        4. SGD Epoch Loop & Policy Update
+        """
+        # Step 1: Prepare Tensors
+        old_states, old_latents, old_logprobs, old_safe_acts, done_t, rewards, is_terminals = self._prepare_tensors(memory)
+        
+        # Step 2: GAE Computation
+        b_advs, b_returns, values_t = self._compute_advantages(old_states, done_t, rewards, is_terminals, lam)
+        
+        # Step 3: TBPTT Chunking
+        chunks = self._build_tbptt_chunks(old_states, old_latents, done_t, b_advs, b_returns, old_logprobs, old_safe_acts, values_t)
+
+        # Step 4: SGD Epochs
         chunk_indices = np.arange(len(chunks))
-
         for _ in range(self.K_epochs):
             np.random.shuffle(chunk_indices)
-
             for ci in chunk_indices:
-                c_states, c_latents, c_dones, c_advs, c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals = chunks[
-                    ci]
-
-                # ─ 4a. Re-evaluate chunk under the CURRENT policy (TBPTT) ──────────
-                # Gradients propagate through the GRU for SEQ_LEN steps.
+                chunk = chunks[ci]
+                c_states, c_latents, c_dones, _, _, _, h_init, _, _ = chunk
+                
                 with autocast(device_type='cuda', enabled=self._amp_enabled):
                     logprobs, state_values, dist_entropy = self.policy.evaluate(
                         c_states, c_latents, h_init.detach(), c_dones)
-                    # logprobs:    [B, L]
-                    # state_values:[B, L, 1]
-                    # dist_entropy:[B, L]
+                    loss = self._compute_loss(chunk, dist_entropy, logprobs, state_values)
 
-                    # ─ 4b. Margin-weighted mapping penalty ─────────────────────────
-                    # Penalise intents that are far from the APN-projected safe action,
-                    # scaled by how deeply unsafe the raw intent was.
-                    #
-                    # unsafe_weight[t] = relu(-margin[t]) + 0.1
-                    #   • safe   (margin > 0):  weight = 0.1  → small alignment signal
-                    #   • boundary (margin = 0): weight = 0.1
-                    #   • unsafe (margin = -0.3): weight = 0.4  → moderate push
-                    #   • deep unsafe (margin = -1.0): weight = 1.1 → strong push
-                    #
-                    # This focuses the safe-manifold alignment gradient on timesteps where
-                    # the actor actually proposed something dangerous, rather than
-                    # uniformly penalising every step including already-safe intents.
-                    if self.use_safeguard:
-                        z_sq = torch.tanh(c_latents)   # [B, L, action_dim]
-
-                        # Query the frozen feasibility net for the margin of the raw intent.
-                        # Reshape to [L, B, D] so feasibility_net receives (batch=L, reactors=B).
-                        with torch.no_grad():
-                            states_for_net = c_states[..., :self.policy.env_state_dim].permute(1, 0, 2)  # [L, B, D]
-                            acts_for_net   = z_sq.permute(1, 0, 2)                                        # [L, B, action_dim]
-                            raw_margins    = self.feasibility_net(states_for_net, acts_for_net)            # [L]
-                            unsafe_weight  = torch.clamp(-raw_margins, min=0.0) + 0.1                     # [L]
-
-                        # Per-sample MSE averaged over reactors, then margin-weighted over time.
-                        per_sample_loss = (z_sq - c_safe_acts.detach()).pow(2).mean(dim=-1)  # [B, L]
-                        mapping_penalty = (per_sample_loss.mean(dim=0) * unsafe_weight).mean()
-                    else:
-                        mapping_penalty = 0.0
-
-                    # ─ 4c. PPO clipped surrogate objective ─────────────────────────
-                    ratios = torch.exp(logprobs - c_old_lp.detach())   # [B, L]
-                    surr1 = ratios * c_advs
-                    surr2 = torch.clamp(ratios,
-                                        1 - self.eps_clip,
-                                        1 + self.eps_clip) * c_advs
-
-                    # ─ 4d. Composite loss ────────────────────────────────────────
-                    #   -min(surr1, surr2)       → policy gradient (maximise reward)
-                    #   +0.5 × value_loss        → clipped critic TD(λ) regression
-                    #   -entropy_coeff × H       → exploration bonus
-                    #   +0.01 × mapping_penalty  → safe-manifold alignment
-                    #
-                    # Clipped value loss: prevents the critic from taking a large step
-                    # that overshoots the return target, stabilising the policy gradient.
-                    sv = state_values.squeeze(-1)  # [B, L]
-                    v_clipped = c_old_vals.detach() + torch.clamp(
-                        sv - c_old_vals.detach(), -self.eps_clip, self.eps_clip)
-                    value_loss = torch.max(
-                        (sv - c_rets).pow(2), (v_clipped - c_rets).pow(2)).mean()
-                    loss = (
-                        -torch.min(surr1, surr2).mean()
-                        + 0.5 * value_loss
-                        - self.entropy_coeff * dist_entropy.mean()
-                        + 0.01 * mapping_penalty
-                    )
-
-                # ─ 4e. Gradient step ────────────────────────────────────────────
+                # Gradient step
                 self.optimizer.zero_grad()
                 self._scaler.scale(loss).backward()
                 self._scaler.unscale_(self.optimizer)
@@ -1157,13 +1175,7 @@ class PPO_Agent:
                 self._scaler.step(self.optimizer)
                 self._scaler.update()
 
-        # ── STEP 5: Sync old policy ───────────────────────────────────────────
-        # Hard-sync policy_old ← policy.  Resets the IS ratio to 1.0 at the start
-        # of the next rollout, maintaining the on-policy guarantee.
+        # Step 5: Sync old policy & Reset State
         self.policy_old.load_state_dict(self.policy.state_dict())
-
-        # ── STEP 6: Reset rollout-level recurrent state ─────────────────────────
-        # Clear the hidden-state snapshot buffer consumed in Step 3.
-        # Also reset self.h: policy_old weights just changed, so the old h is stale.
         self._h_buffer = []
         self.h = None

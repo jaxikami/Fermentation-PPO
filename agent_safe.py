@@ -34,11 +34,7 @@ import os
 from collections import deque
 
 from env_safe import FermentationEnv
-from storage_forecaster import (
-    StorageForecaster, extract_features, compute_severity,
-    WINDOW_SIZE as SF_WINDOW_SIZE, FEATURE_DIM as SF_FEATURE_DIM,
-    ACTION_DIM_TOTAL as SF_ACTION_DIM
-)
+
 
 
 # ── Recurrent policy hyperparameters ─────────────────────────────────────────
@@ -638,7 +634,7 @@ class PPO_Agent:
         self.latent_dim = latent_dim
         self.use_safeguard = use_safeguard
 
-        # The actor-critic operates directly on the raw env state (no forecaster augmentation).
+        # The actor-critic operates directly on the raw env state.
         self.aug_state_dim = state_dim
 
         # 1. Initialize Primary Policy (Predicts Z)
@@ -683,36 +679,12 @@ class PPO_Agent:
                 print(
                     "WARNING: action_projection_network.pth not found in policy folder. Actions will be unmapped.")
 
-        # 3. Load the Pretrained Storage Forecaster (strategic underflow advisor)
-        self.storage_forecaster = None
-        # if self.use_safeguard:
-        #     sf_path = os.path.join("policy", "storage_forecaster.pth")
-        #     if os.path.exists(sf_path):
-        #         self.storage_forecaster = StorageForecaster(
-        #             SF_FEATURE_DIM, SF_ACTION_DIM).to(device)
-        #         self.storage_forecaster.load_state_dict(torch.load(
-        #             sf_path, map_location=device, weights_only=True))
-        #         self.storage_forecaster.eval()
-        #         for p in self.storage_forecaster.parameters():
-        #             p.requires_grad_(False)
-        #         print("Successfully loaded Storage Forecaster.")
-        #     else:
-        #         print(
-        #             "WARNING: storage_forecaster.pth not found. "
-        #             "Storage underflow nudge disabled.")
-
         self.valueLoss = nn.SmoothL1Loss()
 
         # Running stats for reward normalisation (Welford online estimator).
         # Updated once per learn() call with the full rollout reward batch.
         self.reward_rms = RunningMeanStd()
 
-        # ── Storage Forecaster sliding window ─────────────────────────────────────────
-        # Holds the last SF_WINDOW_SIZE (30) feature snapshots extracted from
-        # the environment state at each control step.  Consumed by
-        # _apply_forecaster_nudge() to predict storage 50 hours ahead.
-        # Cleared in reset() at each episode boundary.
-        self._sf_window = deque(maxlen=SF_WINDOW_SIZE)
 
         # Nudge magnitude constants (pre-Tanh latent-space offsets at severity=1.0).
         # These scale linearly with severity ∈ [0, 1].  After Tanh squash the
@@ -743,7 +715,7 @@ class PPO_Agent:
         self._proj_iters = 0   # total iteration steps across all non-noop calls
 
     def reset(self):
-        """Clears per-episode recurrent and forecaster state at episode boundaries.
+        """Clears per-episode recurrent state at episode boundaries.
 
         Must be called immediately after env.reset() in both the training and
         evaluation loops to prevent GRU hidden-state leakage from the previous
@@ -752,9 +724,6 @@ class PPO_Agent:
         """
         # Reset recurrent hidden state: the next episode starts from h=0.
         self.h = None
-        # Clear the forecaster's sliding feature window so the new episode
-        # starts with a clean history buffer (no cross-episode leakage).
-        self._sf_window.clear()
 
     def get_and_reset_proj_stats(self):
         """Return projection counters for the last episode and reset them.

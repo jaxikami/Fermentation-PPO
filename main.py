@@ -34,8 +34,6 @@ MODEL_PATH = os.path.join(
 LOG_FILE = "training_bench_log.csv" if RUN_BASELINE else "training_log.csv"
 n_reactors = 3
 EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
-# Episodes between incremental forecaster fine-tuning sessions
-SF_FINETUNE_INTERVAL = 5000
 
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
@@ -387,11 +385,6 @@ def train():
     # reconstruction overhead at learn() time (see PPOMemory.reserve).
     memory.reserve(update_timestep, env.n_reactors, env.stateDim, env.actionDim)
 
-    # Explicitly disabled per user request during training
-    if hasattr(agent, 'storage_forecaster') and agent.storage_forecaster is not None:
-        agent.storage_forecaster = None
-        env.use_forecaster = False
-
     # ---------------- LR scheduler ----------------
     # Linear decay: LR falls monotonically from init → min over the full training
     # run, eliminating the periodic restart spikes that caused catastrophic forgetting.
@@ -472,25 +465,6 @@ def train():
 
         # Perfect run flag: survived full episode horizon.
         is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
-
-        # ── Periodic Storage Forecaster fine-tuning ────────────────────────
-        # Every SF_FINETUNE_INTERVAL episodes, retrain the forecaster on fresh
-        # trajectories so its predictions track the evolving policy.  After
-        # fine-tuning, reload the updated weights into the live agent.
-        if (not RUN_BASELINE
-                and episode % SF_FINETUNE_INTERVAL == 0
-                and agent.storage_forecaster is not None):
-            print(
-                f"\n[SF] Incremental forecaster fine-tuning at episode {episode}...")
-            from train_forecaster import run_pretraining
-            run_pretraining(incremental=True, incremental_epochs=200)
-            # Reload the updated forecaster weights into the live agent.
-            sf_path = os.path.join("policy", "storage_forecaster.pth")
-            if os.path.exists(sf_path):
-                agent.storage_forecaster.load_state_dict(
-                    torch.load(sf_path, map_location=device, weights_only=True))
-                agent.storage_forecaster.eval()
-                print("[SF] Reloaded updated forecaster weights.")
 
         # Advance LR schedule after optimizer has already stepped this episode.
         scheduler.step()
@@ -634,9 +608,6 @@ def evaluate_only():
             latent_dim=env.actionDim,
             use_safeguard=True,
         )
-
-    if hasattr(agent, 'storage_forecaster') and agent.storage_forecaster is not None:
-        env.use_forecaster = True
 
     if not os.path.exists(MODEL_PATH):
         raise FileNotFoundError(

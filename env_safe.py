@@ -127,7 +127,6 @@ class FermentationEnv:
 
         self.lagrange_updates_enabled = True
         self.reset_lambdas_per_episode = False
-        self.use_forecaster = False
 
         # Episode-end numerical stability guardrail via mass conservation residual.
         self.mass_balance_abs_tol = 5.0

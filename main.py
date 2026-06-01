@@ -1,25 +1,30 @@
+"""Training and evaluation entrypoints for the multi-reactor PPO setup."""
+
+# ─── Standard Library ─────────────────────────────────────────────────────────
+from collections import deque
+import os
+import warnings
+
+# ─── Third-Party ──────────────────────────────────────────────────────────────
+import numpy as np
+import torch
+import tqdm
+
+# ─── Local ────────────────────────────────────────────────────────────────────
+from agent_bench import PPO_Agent as BenchPPO_Agent
+from agent_safe import PPO_Agent as SafePPO_Agent, PPOMemory, device
+from env_bench import FermentationEnvBench
+from env_config import get_main_reactor_config
+from env_safe import FermentationEnv
 from utils import (
     initialize_csv,
     log_to_csv,
     plot_evaluation_results,
     plot_training_results
 )
-from agent_safe import PPO_Agent as SafePPO_Agent, PPOMemory, device
-from agent_bench import PPO_Agent as BenchPPO_Agent
-from env_safe import FermentationEnv
-from env_config import get_main_reactor_config
-from env_bench import FermentationEnvBench
-from collections import deque
-import tqdm
-import numpy as np
-import torch
-import os
 
-import warnings
 warnings.filterwarnings("ignore", category=UserWarning,
                         message=r".*Detected call of `lr_scheduler\.step\(\)` before `optimizer\.step\(\)`.*")
-
-"""Training and evaluation entrypoints for the multi-reactor PPO setup."""
 
 # Suppress library warnings BEFORE importing heavy libraries
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -37,7 +42,8 @@ EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
 
 
 def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
-    """
+    """Run noisy policy evaluation and plot the best trajectory.
+
     Execute a robust evaluation of the trained policy by running multiple episodes 
     with injected Gaussian noise. This empirical test probes the policy's resilience 
     to real-world sensor/actuator imprecision. The single best performing episode exactly 
@@ -45,10 +51,13 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     trajectory is plotted for rigorous diagnostic analysis.
 
     Args:
-        env (FermentationEnv): The instantiated physical simulation environment.
-        agent (PPO_Agent): The trained Continuous Multi-Agent PPO policy network.
-        n_eval_episodes (int): Number of independent noisy rollout iterations.
-        noise_mode (str): Injection mode 'action', 'state', 'all', or 'none'.
+        env: Instantiated physical simulation environment.
+        agent: Trained PPO policy object with select_action/reset interfaces.
+        n_eval_episodes: Number of independent noisy rollout iterations.
+        noise_mode: Injection mode, one of {'action', 'state', 'all', 'none'}.
+
+    Returns:
+        None. Prints evaluation summaries and generates diagnostic plots.
     """
     NOISE_STD = 0.00
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
@@ -313,12 +322,17 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
 
 def train():
-    """
+    """Run the primary PPO training loop and post-training evaluation.
+
     Primary training loop orchestrating the PPO Reinforcement Learning algorithm.
     Instantiates the heterogeneous multi-reactor environment, configures the strictly 
     tuned RL hyperparameters and Learning Rate schedules, runs continuous trajectory 
     collection rollouts, and executes batch gradient descent optimization. 
     Performance is tracked and recorded to CSV, automatically saving the best actor models.
+
+    Returns:
+        None. Saves checkpoints, logs training statistics, plots curves, and
+        runs final evaluation.
     """
     algo_label = "Standard PPO" if RUN_BASELINE else "Safe PPO"
     print(f"--- Training {algo_label} (Device: {device}) ---")
@@ -563,11 +577,18 @@ def train():
 
 
 def evaluate_only():
-    """
+    """Load a trained checkpoint and run evaluation without training.
+
     Standalone diagnostic mode for analyzing pre-trained models.
     Instantiates the evaluation environment, strictly loads the frozen weights 
     from the target model file, completely bypasses the training routines, 
     and directly executes the rigorous `run_evaluation` noise-testing procedure.
+
+    Raises:
+        FileNotFoundError: If MODEL_PATH does not exist.
+
+    Returns:
+        None. Runs evaluation and produces summary output/plots.
     """
     algo_label = "Standard PPO" if RUN_BASELINE else "Safe PPO"
     print(f"--- Evaluating {algo_label} (Device: {device}) ---")

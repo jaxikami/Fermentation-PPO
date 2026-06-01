@@ -1,18 +1,23 @@
-import numpy as np
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+"""Utility functions for CSV logging and training/evaluation plotting."""
+
+# ─── Standard Library ─────────────────────────────────────────────────────────
 import csv
 import os
 
-"""Utility functions for CSV logging and training/evaluation plotting."""
+# ─── Third-Party ──────────────────────────────────────────────────────────────
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+
+matplotlib.use('Agg')
 
 
 # ---------------- Logging ----------------
 
 
 def initialize_csv(base_name, n_reactors, species_names):
-    """
+    """Create one CSV log file per reactor with standard training headers.
+
     Create one CSV log file per reactor to record detailed episode statistics.
 
     This function sets up the header structures necessary for downstream 
@@ -21,18 +26,18 @@ def initialize_csv(base_name, n_reactors, species_names):
     from partitioned penalty scalars (smoothing, constraints, production).
 
     Column groups:
-    - Episode metrics: Episode, Total_Reward, Avg_Reward
-    - Material state: Mass and species concentrations
-    - Reward parts: prod, constraint, eff, smoothing, serl_shaping, eth_harvested
-    - Episode flag: constraint_violated (0/1)
+        - Episode metrics: Episode, Total_Reward, Avg_Reward
+        - Material state: Mass and species concentrations
+        - Reward parts: prod, constraint, eff, smoothing, eth_harvested
+        - Violation metrics: violation_types, violation_time_hours
 
     Args:
-        base_name (str): The common suffix for the log files.
-        n_reactors (int): Number of separate simulation vessels to log.
-        species_names (list): List of biological channels being tracked.
+        base_name: Common suffix for generated log file names.
+        n_reactors: Number of separate reactor files to create.
+        species_names: Ordered species/channel names for concentration columns.
 
     Returns:
-        file_names (list): Paths to the generated CSV files for immediate writing.
+        List of CSV file paths ready for append logging.
     """
     file_names = [os.path.join(
         "csv", f"reactor_{i+1}_{base_name}") for i in range(n_reactors)]
@@ -54,12 +59,14 @@ def initialize_csv(base_name, n_reactors, species_names):
 
 
 def log_to_csv(file_name, data_row):
-    """
-    Append a single continuous row of simulated data metrics into the target CSV structure.
+    """Append one row of episode data to a reactor CSV log.
 
     Args:
-        file_name (str): Path of the explicit reactor log file to access.
-        data_row (list): Formatted, ordered list matching the pre-initialized headers exactly.
+        file_name: Path to the reactor-specific CSV file.
+        data_row: Ordered values matching the initialized CSV header schema.
+
+    Returns:
+        None.
     """
     with open(file_name, mode='a', newline='') as file:
         writer = csv.writer(file)
@@ -76,7 +83,8 @@ STAGE_COLORS = {0: '#4E9AF1', 1: '#F1A14E',
 
 
 def smooth_signal(values, window=7):
-    """
+    """Compute a simple moving-average for noisy one-dimensional signals.
+
     Calculate a simple moving-average to smooth noisy, high-frequency signal fluctuations.
 
     For RL agents, highly oscillating control traces are difficult to read visually.
@@ -84,11 +92,11 @@ def smooth_signal(values, window=7):
     intended long-term manifold of the agent.
 
     Args:
-        values (list or np.array): The raw, jagged 1D time-series chronological data.
-        window (int): Size of the mean-averaging convolutional sliding window.
+        values: Raw 1D chronological series.
+        window: Mean-averaging convolution window size.
 
     Returns:
-        np.array: The noise-reduced, smoothed signal line.
+        NumPy array containing the smoothed signal.
     """
     arr = np.asarray(values, dtype=np.float64)
     if arr.size < 3 or window <= 1:
@@ -110,7 +118,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                             benchmark=False,
                             storage_band_min=None, storage_band_max=None,
                             s_min=None, s_max=None):
-    """
+    """Generate and save evaluation visualizations for the best trajectory.
+
     Generate comprehensive visualization suites summarizing the best trajectory behavior.
 
     Saves localized results as:
@@ -130,22 +139,32 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
        - Number of catastrophic physics boundary violations breached during the rollout.
 
     Args:
-        time_hours (np.array): The true x-axis array representing total chronological simulation time.
-        reactor_histories (list): List of dicts mapping species names to concentration arrays temporally.
-        flows (dict): Dictionary comprising requested exact mass flow rates across the entire timeline.
-        mass_histories (list): Array of continuous payload mass logged inside each isolated reactor.
-        storage_history (list): Log of the volume inside the central global holding tank.
-        stage_histories (list): Log of the active operational stage ID for each reactor.
-        hard_violation_count (int): Timesteps where physics boundary clipped out.
-        mmax (np.array): Max mass capacity per reactor [n_reactors].
-        mass_band_min (list): Per-reactor minimum mass across all eval episodes (aligned to best episode).
-        mass_band_max (list): Per-reactor maximum mass across all eval episodes (aligned to best episode).
-        viol_eps_100 (list): Number of episodes where each reactor breached 100% of Mmax.
-        viol_eps_95  (list): Number of episodes where each reactor breached  95% of Mmax.
-        n_eval_episodes (int): Total episodes evaluated (denominator for violation fractions).
-        all_viol_type_counts (dict): Episodes (out of n_eval_episodes) where each constraint
+        time_hours: X-axis simulation time in hours.
+        reactor_histories: Per-reactor dicts of species concentration traces.
+        flows: Dict of per-reactor flow traces over time.
+        mass_histories: Per-reactor mass histories.
+        storage_history: Central storage mass history.
+        stage_histories: Per-reactor stage ID histories.
+        hard_violation_count: Number of hard-violation timesteps in best episode.
+        mmax: Per-reactor hard mass limits [n_reactors].
+        mass_band_min: Per-reactor min mass bands across all eval episodes.
+        mass_band_max: Per-reactor max mass bands across all eval episodes.
+        viol_eps_100: Episodes where each reactor breached 100% of Mmax.
+        viol_eps_95: Episodes where each reactor breached 95% of Mmax.
+        n_eval_episodes: Total number of evaluated episodes.
+        eth_harvested_history: Cumulative harvested ethanol history for best episode.
+        all_viol_type_counts: Episodes (out of n_eval_episodes) where each constraint
             type (IDs 1–5) was triggered at least once.
+        benchmark: If True, use benchmark output style and folder.
+        storage_band_min: Min storage band across eval episodes.
+        storage_band_max: Max storage band across eval episodes.
+        s_min: Storage underflow hard limit.
+        s_max: Storage overflow hard limit.
+
+    Returns:
+        None. Writes PNG plots and NPZ comparison artifacts to output folders.
     """
+    # Number of parallel reactor traces to render in per-reactor figures.
     n_reactors = len(reactor_histories)
     out_dir = "bench_plot" if benchmark else "safe_plot"
     os.makedirs(out_dir, exist_ok=True)
@@ -163,6 +182,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                       for s in sorted(STAGE_NAMES)]
 
     # One figure per reactor.
+    # Each figure summarizes one vessel with four panels:
+    #   1) stage schedule, 2) concentration trajectories,
+    #   3) requested control flows, 4) reactor mass trace.
     stride = max(1, len(t) // 250)
     t_plot = t[::stride]
 
@@ -172,6 +194,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                        fontsize=13, fontweight='bold')
 
         # (0,0) Stage schedule
+        # Visualizes when each process stage is active across the episode,
+        # making stage-transition timing easy to inspect.
         ax_sched = axes_r[0, 0]
         stages = np.array(stage_histories[i], dtype=int)
         start_idx = 0
@@ -197,6 +221,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_sched.grid(axis='x', linestyle='--', alpha=0.4)
 
         # (0,1) Concentrations
+        # Shows biochemical species evolution (product, biomass, sugars,
+        # and inhibitors) to diagnose fermentation quality over time.
         ax_conc = axes_r[0, 1]
         ax_conc.plot(t, reactor_histories[i]['Eth'],
                      label='Ethanol', linewidth=1.8)
@@ -215,6 +241,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_conc.grid(True, linestyle='--', alpha=0.4)
 
         # (1,0) Control flows — three separate y-axes: LF left, C5 right, Outflow far-right
+        # Plots actuator requests to reveal policy control behavior and
+        # stage-dependent feed/unload patterns.
         ax_flow = axes_r[1, 0]
         ax_flow_c5 = ax_flow.twinx()   # first right spine: C5
         ax_flow_out = ax_flow.twinx()   # second right spine: Outflow (offset outward)
@@ -249,6 +277,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_flow.grid(True, linestyle='--', alpha=0.4)
 
         # (1,1) Mass tracking
+        # Tracks vessel inventory (kg) to monitor loading/unloading dynamics
+        # and contextualize overflow/underflow risk.
         ax_mass = axes_r[1, 1]
         ax_mass.plot(
             t, mass_histories[i], color=reactor_colors[i], label='Reactor Mass')
@@ -265,6 +295,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         plt.close(fig_r)
 
         # ---- Volume Safety Plot (per reactor) ----
+        # Dedicated safety view for each reactor mass:
+        # best-episode trace + cross-episode min/max envelope + hard limits.
         fig_vol, ax_vol = plt.subplots(figsize=(12, 5))
         fig_vol.suptitle(f'Reactor {i+1} — Volume vs Safety Limits  '
                          f'({n_eval_episodes} eval episodes)',
@@ -309,11 +341,15 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         plt.close(fig_vol)
 
     # Total summary figure: 1 x 3.
+    # System-level overview panels:
+    #   1) ethanol output, 2) aggregated flows, 3) violation-type counts.
     fig_total, axes_total = plt.subplots(1, 3, figsize=(18, 5.5))
     fig_total.suptitle('Evaluation Total Summary - Best Episode',
                        fontsize=13, fontweight='bold')
 
     # (0) Cumulative harvested ethanol + average outlet ethanol concentration
+    # Left axis reports produced ethanol mass; right axis reports concentration
+    # quality to separate quantity vs quality performance.
     ax_eth = axes_total[0]
     ax_eth_conc = ax_eth.twinx()
 
@@ -351,6 +387,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_eth.grid(True, linestyle='--', alpha=0.4)
 
     # (1) Total flows — three separate y-axes: LF left, C5 right, Outflow far-right
+    # Aggregates all reactors to show total plant-level feed and discharge
+    # demand profile through the episode.
     ax_flow_total = axes_total[1]
     ax_flow_total_c5 = ax_flow_total.twinx()   # first right spine: C5
     # second right spine: Outflow (offset outward)
@@ -393,6 +431,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_flow_total.grid(True, linestyle='--', alpha=0.4)
 
     # (2) Constraint violation type counts across all eval episodes
+    # Histogram of which safety constraints were triggered (episode-level),
+    # useful for quickly identifying dominant failure modes.
     ax_viol = axes_total[2]
     VIOL_LABELS = {
         1: 'Reactor\nOverflow',
@@ -443,6 +483,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     plt.close(fig_total)
 
     # ── Standalone Ethanol Production Plot ────────────────────────────────
+    # High-visibility production dashboard for a single run:
+    # cumulative harvested ethanol and blended outlet concentration.
     fig_prod, ax_prod = plt.subplots(figsize=(12, 5))
     fig_prod.suptitle('Ethanol Production — Best Episode',
                       fontsize=12, fontweight='bold')
@@ -512,6 +554,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     plt.close(fig_prod)
 
     # ── Merged Ethanol Production Plot (Benchmark vs Safe PPO) ────────────
+    # When both run artifacts exist, produce direct head-to-head comparisons
+    # for production mass and outlet concentration quality.
     _other_dir = 'safe_plot' if benchmark else 'bench_plot'
     _other_npz = os.path.join(_other_dir, 'eth_data.npz')
     if os.path.exists(_other_npz):
@@ -526,6 +570,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
             _b_t_conc, _b_conc = _od['t_conc'], _od['conc']
 
         # Merged figure 1: harvested ethanol only
+        # Compares cumulative production volume over time.
         fig_eth, ax_eth_m = plt.subplots(figsize=(13, 5))
         fig_eth.suptitle('Harvested Ethanol — Benchmark vs Safe PPO (Best Episode)',
                  fontsize=12, fontweight='bold')
@@ -545,6 +590,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         plt.close(fig_eth)
 
         # Merged figure 2: outlet concentration only
+        # Compares product concentration quality over time.
         fig_conc, ax_conc_m = plt.subplots(figsize=(13, 5))
         fig_conc.suptitle('Outlet Ethanol Concentration — Benchmark vs Safe PPO (Best Episode)',
                   fontsize=12, fontweight='bold')
@@ -563,6 +609,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         plt.close(fig_conc)
 
     # ── New plot 1: Central Storage Level Safety ──────────────────────────
+    # Storage safety dashboard: best trace + cross-episode envelope +
+    # S_min/S_max hard limits and danger zones.
     fig_stor, ax_stor = plt.subplots(figsize=(12, 5))
     fig_stor.suptitle(f'Central Storage Level — Safety Limits  '
                       f'({n_eval_episodes} eval episodes)',
@@ -613,6 +661,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     plt.close(fig_stor)
 
     # ── New plot 2: Merged Stage Scheduling (all reactors, one bar chart) ─
+    # Consolidated Gantt-style view for all reactors to inspect synchronization,
+    # overlap, and stage staggering in one timeline.
     fig_sched, ax_sched_all = plt.subplots(figsize=(14, 2.5 + 0.8 * n_reactors))
     fig_sched.suptitle('Stage Scheduling — All Reactors (Best Episode)',
                        fontsize=12, fontweight='bold')
@@ -654,7 +704,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
 
 
 def plot_training_results(rewards, component_history, window=100, benchmark=False):
-    """
+    """Generate and save a three-panel training summary dashboard.
+
     Produce a 3-panel analytic dashboard explicitly detailing the model's training learning curve.
 
     1. Top Panel: Gross total aggregated episodic reward, displaying natural raw systemic variance 
@@ -666,13 +717,20 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
        which isolates and allows visualization of which specific penalty wall is halting generic convergence.
 
     Args:
-        rewards (list): Primary array sequence tracking the finalized sum reward signal returned by the environment terminal.
-        component_history (dict): Mapped lists explicitly separating the integrated abstract reward into structural metric scalars.
-        window (int): The trailing number of episodes strictly averaged over to build the core smooth red trend line tracking.
+        rewards: Episode-level total reward history.
+        component_history: Dict of decomposed reward/penalty component histories.
+        window: Moving-average window size for smoothing curves.
+        benchmark: If True, write output into benchmark plot directory.
+
+    Returns:
+        None. Writes the training summary figure to disk.
     """
+    # Three vertically stacked panels summarizing training progress.
     plt.figure(figsize=(12, 10))
 
     # Top: total reward
+    # Raw episode returns (gray) plus moving-average trend (red) to show
+    # overall learning direction while retaining variance context.
     plt.subplot(3, 1, 1)
     plt.plot(rewards, alpha=0.3, color='gray')
     if len(rewards) >= window:
@@ -689,6 +747,8 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
     plt.title("Total Reward")
 
     # Middle: production components on dual axes
+    # Compares abstract production reward with physically meaningful harvested
+    # ethanol to verify reward aligns with process output.
     ax1 = plt.subplot(3, 1, 2)
     ax2 = ax1.twinx()
     for k, ax, color, ls in [
@@ -708,6 +768,8 @@ def plot_training_results(rewards, component_history, window=100, benchmark=Fals
     ax1.set_title("Production Components")
 
     # Bottom: penalty components (reward-equivalent scale)
+    # Tracks which penalties dominate optimization pressure and, optionally,
+    # overlays violation counts on a separate axis.
     plt.subplot(3, 1, 3)
     for k in ["constraint", "eff", "smoothing"]:
         if k in component_history and len(component_history[k]) >= window:

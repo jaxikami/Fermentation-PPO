@@ -1,7 +1,24 @@
+"""Benchmark PPO agent for multi-reactor fermentation control.
+
+This module implements the non-safe baseline used for comparison against the
+safe recurrent PPO agent. It uses a feedforward Actor-Critic model with no
+recurrent memory, no action projection, and no safety masking.
+
+Pipeline overview::
+
+    Actor (MLP policy) -> tanh squash -> environment
+
+Key components:
+    PPOMemory: Rollout buffer for trajectory storage.
+    ActorCritic: Feedforward shared encoder with separate actor/critic heads.
+    PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT).
+"""
+
+# ─── Third-Party ──────────────────────────────────────────────────────────────
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.distributions import Normal
-import numpy as np
 
 # Apply backend fixes for AMD ROCm/HIP on Windows to prevent C++ compiler failure
 torch.backends.cudnn.enabled = False
@@ -12,7 +29,21 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 class PPOMemory:
+    """Rollout buffer for benchmark PPO training.
+
+    Stores one rollout segment before learn() consumes it.
+
+    Attributes:
+        states: Observed states for each step.
+        actions: Latent actions z from the actor (pre-tanh).
+        safe_actions: Tanh-squashed actions sent to environment.
+        logprobs: Action log-probabilities under policy_old.
+        rewards: Reward arrays for each step.
+        is_terminals: Terminal flags for each step.
+    """
+
     def __init__(self):
+        """Initialise an empty rollout buffer."""
         self.states = []
         self.actions = []       # Latent 'z' from the actor (pre-tanh)
         self.safe_actions = []  # Tanh-squashed action actually sent to env
@@ -21,6 +52,7 @@ class PPOMemory:
         self.is_terminals = []
 
     def clear(self):
+        """Clear all stored rollout data in-place."""
         del self.states[:]
         del self.actions[:]
         del self.safe_actions[:]
@@ -30,22 +62,39 @@ class PPOMemory:
 
 
 class ActorCritic(nn.Module):
-    """
+    """Simple feedforward Actor-Critic for the benchmark PPO agent.
+
     Simple feedforward Actor-Critic for the benchmark PPO agent.
 
     No recurrent state, no skip connection — a plain MLP shared encoder with
     separate actor and critic heads.  Used as the baseline to compare against
     the safe (recurrent) PPO agent.
 
-    Architecture
-    ────────────
+    Architecture::
+
       encoder           Linear(state_dim → 256) → LayerNorm → ELU
       actor_latent_mean Linear(256 → latent_dim)
       log_std           nn.Parameter
       critic            Linear(256 → 1)
+
+    Attributes:
+        current_log_std_max: Upper clamp for log standard deviation.
+        LOG_STD_MIN: Lower clamp for log standard deviation.
+        latent_dim: Width of latent action space.
+        encoder: Shared feedforward feature extractor.
+        actor_latent_mean: Actor mean head.
+        log_std: Learnable global log standard deviation parameter.
+        critic: Critic value head.
     """
 
     def __init__(self, state_dim, action_dim, latent_dim):
+        """Initialise benchmark feedforward actor-critic.
+
+        Args:
+            state_dim: Observation dimensionality.
+            action_dim: Physical action dimensions per reactor.
+            latent_dim: Width of the latent Gaussian policy.
+        """
         super(ActorCritic, self).__init__()
         self.current_log_std_max = 0.0
         self.LOG_STD_MIN = -2.0
@@ -63,14 +112,17 @@ class ActorCritic(nn.Module):
         self.critic = nn.Linear(256, 1)
 
     def act(self, state):
-        """
+        """Sample a latent intent for the current control step.
+
         Samples a latent intent for the current control step.
 
         Args:
-            state (Tensor): [B, state_dim]
+            state: Tensor of shape [B, state_dim].
+
         Returns:
-            z        (Tensor): [B, latent_dim] — raw latent intent (pre-tanh).
-            log_prob (Tensor): [B]
+            A tuple of:
+                - z: Tensor of shape [B, latent_dim], raw latent intent (pre-tanh).
+                - log_prob: Tensor of shape [B], log pi(z | s).
         """
         feat = self.encoder(state)
 
@@ -85,16 +137,19 @@ class ActorCritic(nn.Module):
         return z.detach(), log_prob.detach()
 
     def evaluate(self, states, z_seq):
-        """
+        """Evaluate a batch of transitions under the current policy.
+
         Evaluates a batch of transitions under the current policy.
 
         Args:
-            states (Tensor): [N, state_dim] — flattened T*B states.
-            z_seq  (Tensor): [N, latent_dim] — corresponding latent actions.
+            states: Tensor of shape [N, state_dim], flattened T*B states.
+            z_seq: Tensor of shape [N, latent_dim], corresponding latent actions.
+
         Returns:
-            log_probs    (Tensor): [N]
-            state_values (Tensor): [N, 1]
-            dist_entropy (Tensor): [N]
+            A tuple of:
+                - log_probs: Tensor of shape [N].
+                - state_values: Tensor of shape [N, 1].
+                - dist_entropy: Tensor of shape [N].
         """
         feat = self.encoder(states)
 
@@ -111,15 +166,41 @@ class ActorCritic(nn.Module):
 
 
 class PPO_Agent:
-    """
+    """Standard feedforward Proximal Policy Optimization agent.
+
     Standard feedforward Proximal Policy Optimization agent.
 
     No recurrent state, no safety projection, no ActionProjectionNetwork.
     Used as the benchmark baseline to compare against the safe PPO agent.
+
+    Attributes:
+        gamma: Discount factor.
+        eps_clip: PPO ratio clipping coefficient.
+        K_epochs: Number of PPO epochs per learn() call.
+        entropy_coeff: Entropy bonus coefficient.
+        action_dim: Physical action dimensionality.
+        latent_dim: Latent policy dimensionality.
+        policy: Current actor-critic network.
+        optimizer: Optimizer over actor/critic parameter groups.
+        policy_old: Rollout policy snapshot.
+        valueLoss: Value-loss criterion.
     """
 
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma,
                  K_epochs, eps_clip, entropy_coeff, latent_dim=12):
+        """Initialise benchmark PPO agent.
+
+        Args:
+            state_dim: Observation dimensionality.
+            action_dim: Number of physical action dimensions.
+            lr_actor: Learning rate for shared encoder and actor parameters.
+            lr_critic: Learning rate for critic parameters.
+            gamma: Discount factor for future rewards.
+            K_epochs: Number of PPO training epochs per update.
+            eps_clip: Clipping range for PPO objective.
+            entropy_coeff: Coefficient for entropy regularisation.
+            latent_dim: Width of latent Gaussian policy space.
+        """
         self.gamma = gamma
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
@@ -152,14 +233,19 @@ class PPO_Agent:
         pass
 
     def select_action(self, state):
-        """
+        """Sample an action from policy_old and return rollout payload.
+
         Samples an action from the policy and returns it.
 
+        Args:
+            state: NumPy array of shape [n_reactors, state_dim].
+
         Returns:
-            action   (np.ndarray): [n_reactors, action_dim] — tanh-squashed action.
-            latent_z (np.ndarray): [n_reactors, latent_dim] — raw pre-tanh intent.
-            log_prob (np.ndarray): [n_reactors] — log π(z | s).
-            state_np (np.ndarray): [n_reactors, state_dim] — observed state.
+            A tuple of:
+                - action: np.ndarray [n_reactors, action_dim], tanh-squashed action.
+                - latent_z: np.ndarray [n_reactors, latent_dim], raw pre-tanh intent.
+                - log_prob: np.ndarray [n_reactors], log pi(z | s).
+                - state_np: np.ndarray [n_reactors, state_dim], observed state.
         """
         with torch.no_grad():
             state_t = torch.FloatTensor(state).to(device)
@@ -172,12 +258,18 @@ class PPO_Agent:
                 state_t.cpu().numpy())
 
     def learn(self, memory, batch_size=None, lam=0.95):
-        """
+        """Run a flat PPO update with feedforward value estimation.
+
         Flat PPO update — no TBPTT, no recurrent state.
 
         All T*B transitions are treated as independent samples.  GAE is
         computed per-reactor with episode-boundary masks, then flattened
         for minibatch gradient updates.
+
+        Args:
+            memory: Rollout buffer containing trajectories.
+            batch_size: Unused, kept for API compatibility.
+            lam: GAE lambda for bias-variance trade-off.
         """
         # ── Materialise rollout memory as GPU tensors ────────────────────────
         if memory._preallocated:

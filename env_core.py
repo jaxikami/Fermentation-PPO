@@ -1,7 +1,14 @@
+"""Core kinetic and integration kernels for fermentation simulation.
+
+This module contains Numba-jitted numerical routines used by the environment
+to compute biochemical reaction rates and advance reactor states via RK4.
+"""
+
+# ─── Third-Party ──────────────────────────────────────────────────────────────
 import numpy as np
 from numba import njit
 
-# pre-calculated kinetic modifiers
+# ─── Pre-Calculated Kinetic Modifiers ────────────────────────────────────────
 _PH = 5.39
 _ETA = 1.0 * 0.3 * np.exp(-((_PH - 5.178044612)**2) / (2 * (1.088854751**2)))
 _PH_G_FACTOR = np.exp(-((_PH - 5.3887586428)**2) / (2 * (0.0096983961**2)))
@@ -10,6 +17,15 @@ _PH_X_FACTOR = np.exp(-((_PH - 5.3752378194)**2) / (2 * (0.0093149827**2)))
 
 @njit(fastmath=True, cache=True)
 def calculate_rates_numba(C, params):
+    """Compute biochemical reaction rates for each reactor.
+
+    Args:
+        C: Concentration matrix of shape [n_reactors, 15].
+        params: Kinetic modifier array [eta, ph_g_factor, ph_x_factor].
+
+    Returns:
+        Rate matrix of shape [n_reactors, 15] for tracked species.
+    """
     i_CS, i_XS, i_LS, i_C, i_G, i_X, i_F, i_E, i_AC, i_Cell, i_Eth, i_CO2, i_ACT, i_HMF, i_Base = range(
         15)
     eps = 1e-8
@@ -89,6 +105,24 @@ def calculate_rates_numba(C, params):
 
 @njit(fastmath=True, cache=True)
 def ode_system(C, M, F_in, F_out, Cin, params):
+    """Evaluate reactor ODE derivatives for concentrations and mass.
+
+    Applies lower bounds to concentrations and masses in intermediate RK4
+    stages for numerical stability.
+
+    Args:
+        C: Concentration matrix [n_reactors, 15].
+        M: Reactor mass vector [n_reactors].
+        F_in: Inflow rates [n_reactors].
+        F_out: Outflow rates [n_reactors].
+        Cin: Inlet concentrations [n_reactors, 15].
+        params: Kinetic modifier array [eta, ph_g_factor, ph_x_factor].
+
+    Returns:
+        A tuple of:
+            - dCdt: Concentration derivatives [n_reactors, 15].
+            - dMdt: Mass derivatives [n_reactors].
+    """
     # Ensure physical bounds for intermediate RK4 step stability to prevent ZeroDivisionError
     n_reactors = C.shape[0]
     C_safe = np.empty_like(C)
@@ -110,6 +144,25 @@ def ode_system(C, M, F_in, F_out, Cin, params):
 
 @njit(fastmath=True, cache=True)
 def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
+    """Integrate coupled reactor dynamics with fixed-step RK4.
+
+    Args:
+        c_init: Initial concentrations [n_reactors, 15].
+        m_init: Initial reactor masses [n_reactors].
+        F_in: Inflow rates [n_reactors].
+        F_out: Outflow rates [n_reactors].
+        Cin: Inlet concentrations [n_reactors, 15].
+        params: Kinetic modifier array [eta, ph_g_factor, ph_x_factor].
+        dt: RK4 integration step size.
+        n_steps: Number of RK4 sub-steps to execute.
+
+    Returns:
+        A tuple of:
+            - c: Final concentrations [n_reactors, 15].
+            - m: Final masses [n_reactors].
+            - instability_detected: True if NaN or concentration overflow
+              instability is detected.
+    """
     c = c_init.copy()
     m = m_init.copy()
     n_reactors = c.shape[0]

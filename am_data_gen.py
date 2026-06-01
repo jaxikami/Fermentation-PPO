@@ -1,15 +1,4 @@
-import torch
-import numpy as np
-from env_safe import FermentationEnv
-from env_config import get_main_reactor_config
-
-# ─── Global Safety Parameters ────────────────────────────────────────────────
-BACKOFF = 0.05
-SAFE_BUFFER = 1.0 - BACKOFF
-DRY_FLOOR = 50.0 * (1.0 + BACKOFF)
-
-"""
-Dataset generation for safety boundary classifier pretraining.
+"""Dataset generation for safety boundary classifier pretraining.
 
 This module generates (state, action, is_safe) tuples by sampling random
 states and actions, then checking whether the action would cause immediate
@@ -21,10 +10,22 @@ action held constant for the control_action_interval, would the physical
 constraints be violated?
 """
 
+# ─── Third-Party ──────────────────────────────────────────────────────────────
+import numpy as np
+import torch
+
+# ─── Local ────────────────────────────────────────────────────────────────────
+from env_config import get_main_reactor_config
+from env_safe import FermentationEnv
+
+# ─── Global Safety Parameters ────────────────────────────────────────────────
+BACKOFF = 0.05
+SAFE_BUFFER = 1.0 - BACKOFF
+DRY_FLOOR = 50.0 * (1.0 + BACKOFF)
+
 
 def _generate_raw_batch(num_samples, bias=0.8):
-    """
-    Internal function to generate a raw, unbalanced synthetic training batch.
+    """Generate a raw, unbalanced synthetic training batch.
 
     For each sample:
       1. Sample a random boundary-biased state.
@@ -38,20 +39,22 @@ def _generate_raw_batch(num_samples, bias=0.8):
       - Storage Overflow:   S_next > S_MAX * SAFE_BUFFER
 
     Args:
-        num_samples (int): Total number of samples to generate.
-        bias (float): Fraction biased toward boundary conditions.
+        num_samples: Total number of samples to generate.
+        bias: Fraction biased toward boundary conditions.
 
     Returns:
-        states:              [N, n_reactors, state_dim] — normalized observation vectors.
-        actions:             [N, n_reactors, action_dim] — random actions in [-1, 1].
-        is_safe:             [N] — 1.0 if safe, 0.0 if any constraint violated.
-        min_margin:          [N] — signed distance to nearest constraint boundary.
-        reactor_overflow:    [N] — True if any reactor overflows.
-        reactor_underflow:   [N] — True if any reactor underflows.
-        storage_overflow:    [N] — True if storage overflows.
-        is_near_boundary_state: [N] — True if any physical variable is close to a constraint
-                             limit (regardless of action outcome). Used to separate safe
-                             near-boundary samples from safe regular samples.
+        A tuple of:
+            - states: Tensor [N, n_reactors, state_dim], normalized observation vectors.
+            - actions: Tensor [N, n_reactors, action_dim], random actions in [-1, 1].
+            - is_safe: Tensor [N], 1.0 if safe, 0.0 if any constraint violated.
+            - min_margin: Tensor [N], signed distance to nearest constraint boundary.
+            - reactor_overflow: Bool tensor [N], True if any reactor overflows.
+            - reactor_underflow: Bool tensor [N], True if any reactor underflows.
+            - storage_overflow: Bool tensor [N], True if storage overflows.
+            - is_near_boundary_state: Bool tensor [N], True if any physical
+              variable is close to a constraint limit (regardless of action
+              outcome). Used to separate safe near-boundary samples from safe
+              regular samples.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -351,9 +354,9 @@ def _generate_raw_batch(num_samples, bias=0.8):
 
 
 def get_fresh_batch_dataset(num_samples, bias=0.8):
-    """
-    Build one synthetic training batch for the safety boundary classifier
-    with a 40% safe / 60% unsafe split:
+    """Build one synthetic training batch for the safety boundary classifier.
+
+    Uses a 40% safe / 60% unsafe split:
 
         Safe (40%):
             - 15% regular safe       — states from the general operational volume,
@@ -374,14 +377,16 @@ def get_fresh_batch_dataset(num_samples, bias=0.8):
     in the projection loop and is independent of this class ratio.
 
     Args:
-        num_samples (int): Total number of samples to generate.
-        bias (float): Fraction of raw-batch states biased toward boundary conditions.
+        num_samples: Total number of samples to generate.
+        bias: Fraction of raw-batch states biased toward boundary conditions.
 
     Returns:
-        states:   [N, n_reactors, state_dim]
-        actions:  [N, n_reactors, action_dim]
-        labels:   [N] — 1.0 if safe, 0.0 if any constraint violated.
-        margins:  [N] — continuous signed distance to nearest constraint boundary.
+        A tuple of:
+            - states: Tensor [N, n_reactors, state_dim].
+            - actions: Tensor [N, n_reactors, action_dim].
+            - labels: Tensor [N], smoothed labels (0.95 safe / 0.05 unsafe).
+            - margins: Tensor [N], continuous signed distance to nearest
+              constraint boundary.
     """
     target_safe_reg = num_samples * 15 // 100
     target_safe_bnd = num_samples * 25 // 100

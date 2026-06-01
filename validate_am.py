@@ -1,15 +1,17 @@
-"""
-Validation Suite for the Safety Boundary Classifier.
+"""Validation suite for the safety boundary classifier.
 
-Runs diagnostic stress tests to verify that the trained ActionProjectionNetwork
-correctly classifies unsafe actions and that gradient-based projection maps
-correctly classifies unsafe actions and that gradient-based projection maps
-them to safe actions. The validation focuses strictly on verifying action safety.
+Runs diagnostic stress tests to verify that the trained
+ActionProjectionNetwork:
+        1. Classifies unsafe actions correctly.
+        2. Projects unsafe actions back to safe actions using margin gradients.
+        3. Preserves safe actions (pass-through identity behavior).
 
-Tests cover three constraints:
-  1. Reactor Overflow  (M > Mmax * SAFE_BUFFER)
-  2. Reactor Underflow (M < DRY_FLOOR)
-  3. Storage Overflow  (S > S_max * SAFE_BUFFER)
+Validation is focused on immediate action safety over the control hold horizon.
+
+Constraints evaluated:
+        1. Reactor overflow  (M_next > Mmax * SAFE_BUFFER)
+        2. Reactor underflow (M_next < DRY_FLOOR)
+        3. Storage overflow  (S_next > S_max * SAFE_BUFFER)
 """
 
 import os
@@ -34,20 +36,22 @@ DRY_FLOOR = 50.0 * (1.0 + BACKOFF)
 
 # ─── Mass-Balance Safety Check ─────────────────────────────────────────────
 def check_mass_balance_safety(states, actions, env, device):
-    """
+    """Compute ground-truth safety labels via one-step mass-balance physics.
+
     Vectorised mass-balance check returning per-sample safety labels.
 
     Mirrors the same physics used in am_data_gen.py for label generation
     so we can independently verify classifier predictions against ground truth.
 
     Args:
-        states:  [N, n_reactors, state_dim] — normalised state tensors.
-        actions: [N, n_reactors, action_dim] — action tensors in [-1, 1].
-        env:     FermentationEnv instance (for physical constants).
-        device:  torch device.
+        states: Normalized state tensor with shape [N, n_reactors, state_dim].
+        actions: Action tensor in [-1, 1] with shape [N, n_reactors, action_dim].
+        env: FermentationEnv instance providing physical constants.
+        device: Torch device used for tensor calculations.
 
     Returns:
-        is_safe: [N] bool tensor — True if no constraint violated.
+        Bool tensor with shape [N], where True indicates no constraint
+        violation over the control interval.
     """
     n_reactors = env.n_reactors
     M_MAX = torch.tensor(env.Mmax, device=device)
@@ -95,12 +99,24 @@ def check_mass_balance_safety(states, actions, env, device):
 
 # ─── Gradient Projection (standalone version for validation) ───────────────
 def project_to_safe(model, state, action, max_steps=3, lr=0.4, threshold=0.95):
-    """
+    """Project candidate actions toward the learned safe manifold.
+
     Gradient-based projection toward the learned safety boundary.
     Mirrors the exact logic used in agent_safe.py.
 
     The model outputs a continuous signed margin.  classify() maps it
     through sigmoid so the 0.95 threshold applies as a noise-robust buffer.
+
+    Args:
+        model: Trained ActionProjectionNetwork (or API-compatible module).
+        state: State tensor of shape [batch, n_reactors, state_dim].
+        action: Action tensor of shape [batch, n_reactors, action_dim].
+        max_steps: Maximum projection iterations.
+        lr: Base projection step size.
+        threshold: Safety score threshold on sigmoid(margin).
+
+    Returns:
+        Projected action tensor with same shape as action.
     """
     a = action.clone().detach()
     state_fixed = state.detach()
@@ -163,7 +179,8 @@ def project_to_safe(model, state, action, max_steps=3, lr=0.4, threshold=0.95):
 
 # ─── Test Suite ────────────────────────────────────────────────────────────
 def run_validation(model=None):
-    """
+    """Run full validation suite for the safety boundary classifier.
+
     Comprehensive validation of the safety boundary classifier.
 
     Test 1: Classification Accuracy — random data, compare classifier vs ground truth.
@@ -171,6 +188,16 @@ def run_validation(model=None):
     Test 3: Reactor Underflow Stress — near-empty reactor + max outflow → project → check safe.
     Test 4: Storage Overflow Stress — near-full storage + max outflow → project → check safe.
     Test 5: Safe Zone Identity — safe states + small actions → verify pass-through.
+
+    Args:
+        model: Optional pre-loaded ActionProjectionNetwork. If None, loads from
+            policy/action_projection_network.pth.
+
+    Returns:
+        True if all validation checks meet thresholds, otherwise False.
+
+    Raises:
+        SystemExit: If model is None and checkpoint file is not found.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Validation] Using device: {device}")

@@ -1,10 +1,22 @@
+"""Static configuration for multi-reactor fermentation environments.
+
+This module centralizes structural limits, feed compositions, species metadata,
+and timing constants shared by benchmark and safe environment variants.
+"""
+
+# ─── Third-Party ──────────────────────────────────────────────────────────────
 import numpy as np
 
+
+# ─── Reactor Configuration ────────────────────────────────────────────────────
 def get_main_reactor_config():
-    """
-    Defines the structural capacities for the heterogeneous 3-reactor setup.
+    """Define structural capacities for the heterogeneous 3-reactor setup.
+
     Returns:
-        Dictionary containing arrays for maximum mass and flow limits.
+        Dictionary containing arrays for:
+            - Mmax: Maximum reactor mass limits.
+            - max_flow_LF: Maximum LF feed flow rates.
+            - max_flow_C5: Maximum C5 feed flow rates.
     """
     return {
         'Mmax': np.array([220000.0, 220000.0, 220000.0], dtype=np.float64),
@@ -14,17 +26,17 @@ def get_main_reactor_config():
             [(628/3600), (628/3600) * 4, (628/3600) / 2], dtype=np.float64),
     }
 
-# ---------------- Global Resource Pool ----------------
+# ─── Global Resource Pool ────────────────────────────────────────────────────
 INITIAL_LF = 2000000.0
 INITIAL_C5 = 600000.0
 
-# Central Storage Hardware Specifications
+# ─── Central Storage Hardware Specifications ─────────────────────────────────
 S_MAX = 400000.0
 S_MIN = 5000.0
 S_OUT_RATE = 1500.0 / 3600.0
 S_INITIAL = 350000.0
 
-# ---------------- Tracked Species Definition ----------------
+# ─── Tracked Species Definition ───────────────────────────────────────────────
 SPECIES_NAMES = ['CS', 'XS', 'LS', 'C', 'G', 'X', 'F', 'E', 'AC', 'Cell', 'Eth', 'CO2', 'ACT', 'HMF', 'Base']
 SPECIES_IDX = {name: i for i, name in enumerate(SPECIES_NAMES)}
 
@@ -48,15 +60,26 @@ C_MAX_LIMITS = np.array([
     20.0    # Base
 ], dtype=np.float32)
 
-# ---------------- Feed Flow Properties ----------------
+# ─── Feed Flow Properties ─────────────────────────────────────────────────────
 def get_C_C5():
+    """Build baseline C5 feed composition vector across tracked species.
+
+    Returns:
+        NumPy array of length 15 containing species concentrations for C5 feed.
+    """
     arr = np.zeros(15)
     vals = {'CS': 1.2, 'XS': 0.5, 'LS': 0.7, 'G': 10.0, 'X': 29.7, 'F': 0.5, 'AC': 4.1, 'ACT': 0.1, 'HMF': 0.3}
     for k, v in vals.items():
         arr[SPECIES_IDX[k]] = v
     return arr
 
+
 def get_C_LF():
+    """Build baseline LF feed composition vector across tracked species.
+
+    Returns:
+        NumPy array of length 15 containing species concentrations for LF feed.
+    """
     arr = np.zeros(15)
     vals = {'CS': 50.0, 'XS': 1.0, 'LS': 78.0, 'G': 98.0, 'X': 59.0, 'F': 0.2, 'E': 4.9, 'AC': 16.0, 'ACT': 0.1, 'HMF': 0.1, 'Base': 8.6}
     for k, v in vals.items():
@@ -66,7 +89,7 @@ def get_C_LF():
 C_C5_BASE = get_C_C5()
 C_LF_BASE = get_C_LF()
 
-# ---------------- Time Credit and Flow Integration ----------------
+# ─── Time Credit and Flow Integration ────────────────────────────────────────
 BASE_CREDITS = np.array([10.0, 60.0, 120.0, 70.0, 2.0])
 TIME_STEP_DURATION = 3600.0
 MAX_FLOW_OUT_REAC = 5000.0 / 3600.0

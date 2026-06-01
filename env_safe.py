@@ -1,10 +1,21 @@
+"""Safe fermentation environment with Lagrangian constraint shaping.
+
+This module defines FermentationEnv, the environment variant used with the
+safe PPO agent. It includes biochemical simulation, staged process logic, and
+constraint-aware reward shaping with both soft buffers and adaptive Lagrange
+multipliers.
+"""
+
+# ─── Third-Party ──────────────────────────────────────────────────────────────
 import numpy as np
-from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, ode_system, integrate_rk4
+
+# ─── Local ────────────────────────────────────────────────────────────────────
 from env_config import (
     INITIAL_LF, INITIAL_C5, S_MAX, S_MIN, S_OUT_RATE, S_INITIAL,
     SPECIES_NAMES, SPECIES_IDX, C_C5_BASE, C_LF_BASE,
     BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC, C_MAX_LIMITS
 )
+from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, ode_system, integrate_rk4
 
 # =============================================================================
 # ENVIRONMENT CLASS DEFINITION
@@ -12,12 +23,34 @@ from env_config import (
 
 
 class FermentationEnv:
-    """
-    The full Reinforcement Learning environment wrapping the biochemical physics.
-    Manages state framing, observation generation, and reward shaping.
+    """Full RL environment wrapping biochemical physics and safe shaping.
+
+    Manages reactor dynamics, normalized observation construction, process
+    stage progression, and constraint-aware rewards including Lagrangian
+    penalties.
+
+    Attributes:
+        control_action_interval: Number of inner 1-hour steps per outer action.
+        n_reactors: Number of parallel reactors.
+        stateDim: Per-reactor observation width (includes shared global fields).
+        actionDim: Per-reactor action width.
+        max_steps: Episode horizon in inner steps.
     """
     @staticmethod
     def _array_expand(arr, default_value, size):
+        """Expand scalar/short arrays to match reactor count.
+
+        Args:
+            arr: Optional input array-like to expand.
+            default_value: Fill value when arr is None or shorter than size.
+            size: Target output length.
+
+        Returns:
+            NumPy array of length size with dtype float64.
+
+        Raises:
+            ValueError: If arr has more elements than size.
+        """
         if arr is None:
             return np.full(size, default_value, dtype=np.float64)
         arr = np.array(arr, dtype=np.float64)
@@ -30,6 +63,16 @@ class FermentationEnv:
         return arr
 
     def __init__(self, n_reactors=3, Mmax=None, max_flow_LF=None, max_flow_C5=None, control_action_interval=5):
+        """Initialise the safe fermentation environment.
+
+        Args:
+            n_reactors: Number of reactors to simulate in parallel.
+            Mmax: Optional per-reactor max mass values.
+            max_flow_LF: Optional per-reactor LF max flow rates.
+            max_flow_C5: Optional per-reactor C5 max flow rates.
+            control_action_interval: Number of inner simulation steps to repeat
+                each outer agent action.
+        """
         # ---------------- Core dimensions ----------------
         self.control_action_interval = control_action_interval
         self.n_reactors = n_reactors
@@ -137,8 +180,12 @@ class FermentationEnv:
         self.reset()
 
     def reset(self):
-        """
+        """Reset biological state, resources, and episode bookkeeping.
+
         Hard-resets the biological state and flow tracking for a new episode.
+
+        Returns:
+            Normalized observation array of shape [n_reactors, 28].
         """
         self.time_step_count = 0
 
@@ -179,13 +226,23 @@ class FermentationEnv:
         return self.get_state_norm()
 
     def _compute_total_tracked_mass(self):
-        """Tracked in-system mass in kg (reactors + storage + remaining feedstocks)."""
+        """Compute tracked in-system mass in kilograms.
+
+        Includes reactor masses, central storage mass, and remaining feedstocks.
+
+        Returns:
+            Total tracked mass in kg.
+        """
         return float(np.sum(self.M) + self.S_mass + self.total_lf + self.total_c5)
 
     def get_state_norm(self):
-        """
+        """Build the normalized observation tensor for the RL policy.
+
         Builds the normalized flat array required by the RL algorithm tensor.
         Every dimension is strictly squashed to mathematically stable bounds (usually [0,1]).
+
+        Returns:
+            NumPy array of shape [n_reactors, 28].
         """
         # 1. Normalize Chemical Concentrations
         norm_C = self.C / C_MAX_LIMITS
@@ -233,10 +290,19 @@ class FermentationEnv:
 
     @staticmethod
     def get_action_mask(state_tensor):
-        """
+        """Calculate stage-based structural action mask from normalized state.
+
         Calculates the SE-RL discrete logistic constraint mask directly from the normalized state tensor.
         A return value of 1.0 means the flow action is structurally allowed for that reactor and stage.
         A return value of 0.0 means the action is 'greyed out' and forced to a safe baseline.
+
+        Args:
+            state_tensor: Tensor with final dimension 28 (or broadcastable batch
+                shape ending in 28).
+
+        Returns:
+            Torch tensor mask with final dimension 4 ordered as
+            [time_multiplier, LF, C5, outflow].
         """
         import torch
         # state_tensor shape is [..., 28]
@@ -263,7 +329,8 @@ class FermentationEnv:
         return mask
 
     def _reset_single_reactor(self, i):
-        """
+        """Reset one reactor after completing cleanup stage (4).
+
         Reinitializes a singular reactor upon completing Clean up Stage (4).
         Prepares the vessel for the next seamless batch integration.
 
@@ -278,6 +345,9 @@ class FermentationEnv:
           Using a signed accumulation keeps `episode_mass_discharged` in sync with
           the actual change in tracked in-system mass so the episode-end balance
           check (violation ID 6) does not fire spuriously.
+
+                Args:
+                        i: Reactor index to reset.
         """
         # Signed net discharge: positive = mass left system, negative = mass added from outside.
         net_discharge = float(self.M[i]) - 10000.0
@@ -295,7 +365,11 @@ class FermentationEnv:
     # --- INTERNAL STATE MANAGEMENT ---
 
     def _get_full_internal_state(self):
-        """Diagnostic state grab for seamless trajectory resumption."""
+        """Capture full internal state for diagnostics and trajectory resumption.
+
+        Returns:
+            Dict containing copies of dynamic environment state fields.
+        """
         return {
             'C': self.C.copy(),
             'M': self.M.copy(),
@@ -315,7 +389,11 @@ class FermentationEnv:
         }
 
     def _set_full_internal_state(self, state_dict):
-        """Diagnostic state restore from environment copies."""
+        """Restore full internal state from a diagnostic snapshot.
+
+        Args:
+            state_dict: Dict produced by _get_full_internal_state().
+        """
         self.C = state_dict['C'].copy()
         self.M = state_dict['M'].copy()
         self.current_stage = state_dict['current_stage'].copy()
@@ -335,9 +413,22 @@ class FermentationEnv:
         )
 
     def _step_internal(self, action, is_first=True):
-        """
+        """Execute one inner simulation step given the agent action request.
+
         Executes a 1-hour interval simulation given an Agent Flow Request.
         Integrates biology, time credits, penalty scaling, and Lagrangian constraints.
+
+        Args:
+            action: Flattened action array in [-1, 1], shape [n_reactors * 4].
+            is_first: True when this is the first inner step of an outer action,
+                used for smoothing penalty bookkeeping.
+
+        Returns:
+            A tuple of:
+                - state: Next normalized state, shape [n_reactors, 28].
+                - reward_arr: Per-reactor reward array.
+                - done: Episode termination flag.
+                - info: Dict of decomposed reward terms and constraint flags.
         """
         # Lock action space bounds
         a_clipped = np.clip(action, -1.0, 1.0)
@@ -694,8 +785,20 @@ class FermentationEnv:
         return self.get_state_norm(), reward_arr, done, info
 
     def step(self, action):
-        """
-        Outer step function that repeats the agent's action for 'control_action_interval' hours.
+        """Execute one outer environment step with action repeat.
+
+        Outer step function that repeats the agent's action for
+        control_action_interval inner steps.
+
+        Args:
+            action: Flattened action array in [-1, 1], shape [n_reactors * 4].
+
+        Returns:
+            A tuple of:
+                - state: Next normalized state, shape [n_reactors, 28].
+                - total_reward: Per-reactor accumulated reward over repeats.
+                - done: Episode termination flag.
+                - info_out: Aggregated diagnostics for the outer step.
         """
         total_prod = 0.0
         total_constraint = 0.0

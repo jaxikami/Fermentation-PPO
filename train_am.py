@@ -1,26 +1,29 @@
-"""
-Pretraining loop for the Safety Boundary Classifier.
+"""Pretraining loop for the safety boundary classifier.
 
 This script trains the ActionProjectionNetwork as a binary classifier that
 learns whether a given (state, action) pair would cause constraint violations
 (reactor overflow/underflow, storage overflow) over the next control interval.
 
 The trained classifier is used by the PPO agent during inference to:
-  1. Detect whether a proposed action is unsafe (p_safe < threshold).
-  2. Project unsafe actions toward the nearest safe action via gradient ascent
-     on the learned safety probability surface.
+    1. Detect whether a proposed action is unsafe (p_safe < threshold).
+    2. Project unsafe actions toward the nearest safe action via gradient
+       ascent on the learned safety probability surface.
 """
 
+import concurrent.futures
 import os
+
+# ─── Third-Party ──────────────────────────────────────────────────────────────
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-import matplotlib.pyplot as plt
-import numpy as np
-import concurrent.futures
 from tqdm import tqdm
 from torch.amp import autocast, GradScaler
+
+# ─── Local ────────────────────────────────────────────────────────────────────
 from am_data_gen import get_fresh_batch_dataset
 from env_safe import FermentationEnv
 
@@ -29,7 +32,8 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 
 class ActionProjectionNetwork(nn.Module):
-    """
+    """Safety proximity regressor for the multi-reactor fermentation system.
+
     Safety Proximity Regressor for the multi-reactor fermentation system.
 
     Given a (state, action) pair, outputs a continuous signed margin score:
@@ -43,11 +47,28 @@ class ActionProjectionNetwork(nn.Module):
     manifold geometry, giving the gradient projection loop a monotonic, non-saturating
     gradient field to ascend.
 
-    Architecture:
-      Per-Reactor Encoder → Global Fusion → 1 Residual Block → Linear margin head
+    Architecture::
+
+        Per-Reactor Encoder -> Global Fusion -> 1 Residual Block -> Linear margin head
+
+    Attributes:
+        n_reactors: Number of reactors in the system.
+        action_dim: Action dimensionality per reactor.
+        reactor_encoder: Per-reactor state-action feature extractor.
+        global_fusion: Cross-reactor latent fusion network.
+        res_block: Residual refinement block.
+        margin_head: Linear head producing signed safety margin.
     """
 
     def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=64):
+        """Initialise the safety proximity regressor.
+
+        Args:
+            state_dim: Observation width per reactor.
+            action_dim: Number of physical action dimensions per reactor.
+            n_reactors: Number of reactors in the system.
+            latent_dim: Width of shared fusion latent space.
+        """
         super(ActionProjectionNetwork, self).__init__()
         self.n_reactors = n_reactors
         self.action_dim = action_dim
@@ -90,12 +111,15 @@ class ActionProjectionNetwork(nn.Module):
         nn.init.zeros_(self.margin_head.bias)
 
     def forward(self, state_norm, action_norm):
-        """
-        Returns the predicted safety margin for batched (state, action) pairs.
+        """Predict the signed safety margin for batched (state, action) pairs.
+
+        Args:
+            state_norm: Normalized state tensor [batch, n_reactors, state_dim].
+            action_norm: Normalized action tensor [batch, n_reactors, action_dim].
 
         Returns:
-            margin: [batch] — signed proximity score. Positive = safe, negative = unsafe.
-                    Magnitude reflects distance to the nearest constraint boundary.
+            Margin tensor [batch], where positive means safe, negative means
+            unsafe, and magnitude reflects distance to nearest constraint boundary.
         """
         batch_size = state_norm.size(0)
 
@@ -109,8 +133,7 @@ class ActionProjectionNetwork(nn.Module):
         return margin
 
     def classify(self, state_norm, action_norm):
-        """
-        Returns a safety proximity score in [0, 1] for gradient projection.
+        """Map predicted margin to safety score in [0, 1] for projection.
 
         Maps the raw margin through a shifted sigmoid so that:
           margin = 0  → score = 0.5  (on the boundary)
@@ -120,19 +143,37 @@ class ActionProjectionNetwork(nn.Module):
         The projection threshold of 0.95 (in agent_safe.py) therefore corresponds
         to a margin of ~log(0.95/0.05) ≈ +2.94 normalised units above the boundary,
         which is a conservative safety headroom.
+
+        Args:
+            state_norm: Normalized state tensor [batch, n_reactors, state_dim].
+            action_norm: Normalized action tensor [batch, n_reactors, action_dim].
+
+        Returns:
+            Safety score tensor [batch] in [0, 1].
         """
         margin = self.forward(state_norm, action_norm)
         return torch.sigmoid(margin)
 
 
 def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refresh_interval=100, load=False):
-    """
+    """Train the safety boundary classifier on simulation-generated labels.
+
     Trains the safety boundary classifier via Binary Cross-Entropy on
     mass-balance simulation labels.
 
     The training loop continuously generates fresh randomized datasets
     (biased toward boundary states) so the classifier generalizes across
     the full state-action space rather than memorizing a fixed dataset.
+
+    Args:
+        epochs: Maximum training epochs.
+        batch_size: Minibatch size per optimization step.
+        buffer_size: Number of generated samples per refresh buffer.
+        refresh_interval: Epochs between dataset refreshes.
+        load: If True, resume from saved checkpoint when available.
+
+    Returns:
+        None. Saves trained weights and diagnostic plots.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
@@ -287,7 +328,8 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
             optimizer.zero_grad()
 
             def calculate_loss():
-                """
+                """Compute composite boundary-learning loss and sign accuracy.
+
                 Composite boundary-learning loss with two components:
 
                 1. BCE (boundary signal, primary, 60% weight):
@@ -301,6 +343,12 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
                    the 0.95 inference threshold correctly for comfortable safe actions.
 
                 Sign-accuracy: fraction where predicted sign matches ground truth.
+
+                Returns:
+                    A tuple of:
+                        - loss: Scalar tensor composite loss.
+                        - correct: Number of sign-correct predictions in batch.
+                        - total: Batch size.
                 """
                 margin_pred = model(b_s, b_a)   # [batch]
 
@@ -425,6 +473,15 @@ def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refres
     ax2 = ax1.twinx()
 
     def moving_average(values, window):
+        """Compute causal moving average with adaptive warm-up window.
+
+        Args:
+            values: Sequence of numeric values.
+            window: Window length for smoothing.
+
+        Returns:
+            NumPy array of smoothed values with same length as input.
+        """
         values_np = np.asarray(values, dtype=np.float64)
         cumulative = np.cumsum(values_np)
         smoothed = np.empty_like(values_np)

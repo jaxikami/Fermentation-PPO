@@ -19,6 +19,7 @@ from env_safe import FermentationEnv
 from utils import (
     initialize_csv,
     log_to_csv,
+    plot_cross_reactor_attention,
     plot_evaluation_results,
     plot_training_results
 )
@@ -31,8 +32,8 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-RUN_BASELINE = True
-EVAL_ONLY = True
+RUN_BASELINE = False
+EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
     'policy', 'bench_f.pth' if RUN_BASELINE else 'safe_f.pth')
@@ -124,6 +125,9 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         eth_harvested_history = []
         flows = {key: [] for key in flow_keys}
         flows['time'] = []
+        # Attention weights: list of [1, n_heads, B, B] arrays, one per step.
+        # Only populated for the Safe PPO agent (baseline has no attention layer).
+        attn_history = []
 
         cumulative_eth_kg = 0.0
 
@@ -165,6 +169,16 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
 
             with torch.no_grad():
                 action, _, _, _ = agent.select_action(observed_state)
+
+            # Collect attention weights produced by this forward pass.
+            # last_attn_weights has shape [T=1, n_heads, B, B] for single-step
+            # inference; only present on the Safe PPO agent.
+            _attn_mod = getattr(
+                getattr(getattr(agent, 'policy_old', None), 'cross_reactor_attn', None),
+                'last_attn_weights', None
+            )
+            if _attn_mod is not None:
+                attn_history.append(_attn_mod.squeeze(0).cpu().numpy())  # [n_heads, B, B]
 
             noisy_action = action.copy()
             # Inject actuator noise onto feed and product lines (Multiplicative to physical flow)
@@ -218,6 +232,9 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                 'hard_violation_count': ep_hard_violations,
                 'eth_harvested_history': eth_harvested_history,
                 'viol_type_counts': dict(ep_viol_type_counts),
+                # attn_history: list of [n_heads, B, B] arrays; stacked to
+                # [T, n_heads, B, B] when passed to the plot function.
+                'attn_history': list(attn_history),
             }
 
     print(f"\n[Evaluation] Best episode reward: {best_reward:.3f}")
@@ -318,6 +335,39 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         s_min=env.S_min,
         s_max=env.S_max,
     )
+
+    # ── Attention interpretability plots (Safe PPO only) ──────────────────
+    _raw_attn = t.get('attn_history')
+    if _raw_attn:
+        # Stack per-step [n_heads, B, B] slices into [T, n_heads, B, B]
+        attn_array = np.stack(_raw_attn, axis=0)
+
+        # Persist the full attention tensor to policy/ as a compressed archive.
+        # Layout of saved arrays:
+        #   attn        float32  [T, n_heads, n_reactors, n_reactors]
+        #   time_hours  float64  [T]   — wall-clock simulation time axis
+        #   stages      int32    [n_reactors, T] — stage ID per reactor per step
+        # The file is self-contained: reload with np.load('policy/attn_safe.npz').
+        os.makedirs('policy', exist_ok=True)
+        _attn_tag = 'bench' if RUN_BASELINE else 'safe'
+        _attn_path = os.path.join('policy', f'attn_{_attn_tag}.npz')
+        np.savez_compressed(
+            _attn_path,
+            attn=attn_array.astype(np.float32),
+            time_hours=np.array(t['time_hours'], dtype=np.float64),
+            stages=np.array(t['stage_histories'], dtype=np.int32),
+        )
+        print(f"[Attention] Saved best-episode attention archive → {_attn_path} "
+              f"(shape {attn_array.shape}, "
+              f"{os.path.getsize(_attn_path) / 1024:.1f} KB)")
+
+        plot_cross_reactor_attention(
+            attn_array,
+            t['time_hours'],
+            t['stage_histories'],
+            benchmark=RUN_BASELINE,
+        )
+
     env.lagrange_updates_enabled = lagrange_updates_prev
 
 

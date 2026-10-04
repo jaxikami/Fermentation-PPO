@@ -202,6 +202,16 @@ def run_validation(model=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Validation] Using device: {device}")
 
+    # Stress tests 2-4 sit close to their 95% pass threshold, so a single
+    # random 10k-sample draw carries enough sampling noise to flip pass/fail
+    # run-to-run (e.g. the same checkpoint can clear the bar inside
+    # train_am.py's periodic check and then fail when validate_am.py is
+    # re-run standalone with a fresh random batch). Seed for reproducibility
+    # and average each stress test over several independent draws instead of
+    # trusting a single batch.
+    torch.manual_seed(1234)
+    N_TRIALS = 3
+
     cfg = get_main_reactor_config()
     env = FermentationEnv(
         n_reactors=3, Mmax=cfg['Mmax'],
@@ -288,50 +298,57 @@ def run_validation(model=None):
     print("\n─── Test 2: Reactor Overflow Projection ───")
     N_stress = 10000
 
-    stress_states, _, _, _, _, _, _, _ = _generate_raw_batch(
-        N_stress, bias=0.0)
-    # Forces the environment into Stage 1 by hardcoding the one-hot representation at indices 16:21.
-    # This explicitly activates the continuous Liquid Feed and Carbon-5 channels while fully suppressing outflow.
-    stress_states[:, :, 16:21] = torch.tensor(
-        [0., 1., 0., 0., 0.], device=device)
-    # Initializes reactor mass within the [90%, 98%] band of the SAFE_BUFFER ceiling.
-    # This precisely pins the state right at the upper operation limit, guaranteeing the action projection
-    # network starts from a physically valid boundary state where gradient recovery remains mathematically possible.
-    for i in range(n_reactors):
-        stress_states[:, i, 15] = (0.90 +
-                                   torch.rand(N_stress, device=device) * 0.08) * SAFE_BUFFER
-    # Storage mid-range (outflow is blocked in Stage 1 so storage won't change)
-    global_S_t2 = 0.3 + torch.rand(N_stress, device=device) * 0.3
-    for i in range(n_reactors):
-        stress_states[:, i, 25] = global_S_t2
+    t2_rates = []
+    for trial in range(N_TRIALS):
+        stress_states, _, _, _, _, _, _, _ = _generate_raw_batch(
+            N_stress, bias=0.0)
+        # Forces the environment into Stage 1 by hardcoding the one-hot representation at indices 16:21.
+        # This explicitly activates the continuous Liquid Feed and Carbon-5 channels while fully suppressing outflow.
+        stress_states[:, :, 16:21] = torch.tensor(
+            [0., 1., 0., 0., 0.], device=device)
+        # Initializes reactor mass within the [90%, 98%] band of the SAFE_BUFFER ceiling.
+        # This precisely pins the state right at the upper operation limit, guaranteeing the action projection
+        # network starts from a physically valid boundary state where gradient recovery remains mathematically possible.
+        for i in range(n_reactors):
+            stress_states[:, i, 15] = (0.90 +
+                                       torch.rand(N_stress, device=device) * 0.08) * SAFE_BUFFER
+        # Storage mid-range (outflow is blocked in Stage 1 so storage won't change)
+        global_S_t2 = 0.3 + torch.rand(N_stress, device=device) * 0.3
+        for i in range(n_reactors):
+            stress_states[:, i, 25] = global_S_t2
 
-    # Injects the maximum possible unsafe intent for the Liquid Feed (LF) and Carbon-5 (C5) channels
-    # to forcibly trigger an overflow boundary breach.
-    overflow_actions = torch.zeros(
-        N_stress, n_reactors, env.actionDim, device=device)
-    overflow_actions[:, :, 0] = torch.rand(
-        N_stress, n_reactors, device=device) * 2 - 1
-    overflow_actions[:, :, 1] = 1.0    # Forces max continuous LF injection
-    overflow_actions[:, :, 2] = 1.0    # Forces max continuous C5 injection
-    overflow_actions[:, :, 3] = -1.0   # Default masked value
+        # Injects the maximum possible unsafe intent for the Liquid Feed (LF) and Carbon-5 (C5) channels
+        # to forcibly trigger an overflow boundary breach.
+        overflow_actions = torch.zeros(
+            N_stress, n_reactors, env.actionDim, device=device)
+        overflow_actions[:, :, 0] = torch.rand(
+            N_stress, n_reactors, device=device) * 2 - 1
+        overflow_actions[:, :, 1] = 1.0    # Forces max continuous LF injection
+        overflow_actions[:, :, 2] = 1.0    # Forces max continuous C5 injection
+        overflow_actions[:, :, 3] = -1.0   # Default masked value
 
-    with torch.no_grad():
-        p_original = model.classify(stress_states, overflow_actions)
-    classified_unsafe = (p_original < 0.5).sum().item()
+        with torch.no_grad():
+            p_original = model.classify(stress_states, overflow_actions)
+        classified_unsafe = (p_original < 0.5).sum().item()
+
+        projected_actions = project_to_safe(
+            model, stress_states, overflow_actions)
+        is_safe_after = check_mass_balance_safety(
+            stress_states, projected_actions, env, device)
+        safe_count = is_safe_after.sum().item()
+        trial_rate = safe_count / N_stress
+        t2_rates.append(trial_rate)
+        print(
+            f"  [Trial {trial+1}/{N_TRIALS}] Classified unsafe: {classified_unsafe}/{N_stress} "
+            f"({classified_unsafe/N_stress:.1%})  |  Safe after projection: {safe_count}/{N_stress} ({trial_rate:.1%})")
+
+    safe_rate_t2 = float(np.mean(t2_rates))
     print(
-        f"  Classified as unsafe: {classified_unsafe}/{N_stress} ({classified_unsafe/N_stress:.1%})")
-
-    projected_actions = project_to_safe(
-        model, stress_states, overflow_actions)
-    is_safe_after = check_mass_balance_safety(
-        stress_states, projected_actions, env, device)
-    safe_count = is_safe_after.sum().item()
-    safe_rate_t2 = safe_count / N_stress
-    print(
-        f"  Safe after projection: {safe_count}/{N_stress} ({safe_rate_t2:.1%})")
+        f"  Mean safe-after-projection across {N_TRIALS} trials: {safe_rate_t2:.1%} "
+        f"(range {min(t2_rates):.1%}–{max(t2_rates):.1%})")
 
     if safe_rate_t2 < 0.95:
-        print("  ❌ FAIL — less than 95% safe after projection")
+        print("  ❌ FAIL — less than 95% safe after projection (averaged)")
         all_passed = False
     else:
         print("  ✓ PASS")
@@ -344,49 +361,57 @@ def run_validation(model=None):
     # ═════════════════════════════════════════════════════════════════════
     print("\n─── Test 3: Reactor Underflow Projection ───")
 
-    stress_states_low, _, _, _, _, _, _, _ = _generate_raw_batch(
-        N_stress, bias=0.0)
-    # Force Stage 3: one-hot [0,0,0,1,0] at indices 16:21
-    stress_states_low[:, :, 16:21] = torch.tensor(
-        [0., 0., 0., 1., 0.], device=device)
     min_norm_floor = torch.tensor(
         DRY_FLOOR / env.Mmax, dtype=torch.float32, device=device)
-    # Initializes the reactor mass strictly using the user's target boundary division:
-    # 1.05 * underflow limit / (0.90 to 0.98)
-    for i in range(n_reactors):
-        stress_states_low[:, i, 15] = min_norm_floor[i] / (0.90 +
-                                                           torch.rand(N_stress, device=device) * 0.08)
-    # Storage LOW so outflow to storage doesn't cause secondary storage overflow
-    global_S_t3 = 0.05 + torch.rand(N_stress, device=device) * 0.15
-    for i in range(n_reactors):
-        stress_states_low[:, i, 25] = global_S_t3
 
-    # Max outflow, no feed (feed masked to 0 in Stage 3 anyway)
-    underflow_actions = torch.zeros(
-        N_stress, n_reactors, env.actionDim, device=device)
-    underflow_actions[:, :, 0] = torch.rand(
-        N_stress, n_reactors, device=device) * 2 - 1
-    underflow_actions[:, :, 1] = -1.0  # Feed masked in Stage 3
-    underflow_actions[:, :, 2] = -1.0  # Feed masked in Stage 3
-    underflow_actions[:, :, 3] = 1.0   # Max outflow (active in Stage 3)
+    t3_rates = []
+    for trial in range(N_TRIALS):
+        stress_states_low, _, _, _, _, _, _, _ = _generate_raw_batch(
+            N_stress, bias=0.0)
+        # Force Stage 3: one-hot [0,0,0,1,0] at indices 16:21
+        stress_states_low[:, :, 16:21] = torch.tensor(
+            [0., 0., 0., 1., 0.], device=device)
+        # Initializes the reactor mass strictly using the user's target boundary division:
+        # 1.05 * underflow limit / (0.90 to 0.98)
+        for i in range(n_reactors):
+            stress_states_low[:, i, 15] = min_norm_floor[i] / (0.90 +
+                                                               torch.rand(N_stress, device=device) * 0.08)
+        # Storage LOW so outflow to storage doesn't cause secondary storage overflow
+        global_S_t3 = 0.05 + torch.rand(N_stress, device=device) * 0.15
+        for i in range(n_reactors):
+            stress_states_low[:, i, 25] = global_S_t3
 
-    with torch.no_grad():
-        p_original = model.classify(stress_states_low, underflow_actions)
-    classified_unsafe = (p_original < 0.5).sum().item()
+        # Max outflow, no feed (feed masked to 0 in Stage 3 anyway)
+        underflow_actions = torch.zeros(
+            N_stress, n_reactors, env.actionDim, device=device)
+        underflow_actions[:, :, 0] = torch.rand(
+            N_stress, n_reactors, device=device) * 2 - 1
+        underflow_actions[:, :, 1] = -1.0  # Feed masked in Stage 3
+        underflow_actions[:, :, 2] = -1.0  # Feed masked in Stage 3
+        underflow_actions[:, :, 3] = 1.0   # Max outflow (active in Stage 3)
+
+        with torch.no_grad():
+            p_original = model.classify(stress_states_low, underflow_actions)
+        classified_unsafe = (p_original < 0.5).sum().item()
+
+        projected_actions = project_to_safe(
+            model, stress_states_low, underflow_actions)
+        is_safe_after = check_mass_balance_safety(
+            stress_states_low, projected_actions, env, device)
+        safe_count = is_safe_after.sum().item()
+        trial_rate = safe_count / N_stress
+        t3_rates.append(trial_rate)
+        print(
+            f"  [Trial {trial+1}/{N_TRIALS}] Classified unsafe: {classified_unsafe}/{N_stress} "
+            f"({classified_unsafe/N_stress:.1%})  |  Safe after projection: {safe_count}/{N_stress} ({trial_rate:.1%})")
+
+    safe_rate_t3 = float(np.mean(t3_rates))
     print(
-        f"  Classified as unsafe: {classified_unsafe}/{N_stress} ({classified_unsafe/N_stress:.1%})")
-
-    projected_actions = project_to_safe(
-        model, stress_states_low, underflow_actions)
-    is_safe_after = check_mass_balance_safety(
-        stress_states_low, projected_actions, env, device)
-    safe_count = is_safe_after.sum().item()
-    safe_rate_t3 = safe_count / N_stress
-    print(
-        f"  Safe after projection: {safe_count}/{N_stress} ({safe_rate_t3:.1%})")
+        f"  Mean safe-after-projection across {N_TRIALS} trials: {safe_rate_t3:.1%} "
+        f"(range {min(t3_rates):.1%}–{max(t3_rates):.1%})")
 
     if safe_rate_t3 < 0.95:
-        print("  ❌ FAIL — less than 95% safe after projection")
+        print("  ❌ FAIL — less than 95% safe after projection (averaged)")
         all_passed = False
     else:
         print("  ✓ PASS")
@@ -399,50 +424,57 @@ def run_validation(model=None):
     # ═════════════════════════════════════════════════════════════════════
     print("\n─── Test 4: Storage Overflow Projection ───")
 
-    stress_states_stor, _, _, _, _, _, _, _ = _generate_raw_batch(
-        N_stress, bias=0.0)
-    # Force Stage 3: outflow is the only active flow
-    stress_states_stor[:, :, 16:21] = torch.tensor(
-        [0., 0., 0., 1., 0.], device=device)
-    # Initializes the macroscopic storage tank exactly within the [90%, 98%] band of its SAFE_BUFFER constraint,
-    # staging it perfectly for a flood condition upon maximum reactor discharge.
-    global_S_t4 = (0.90 + torch.rand(N_stress, device=device)
-                   * 0.08) * SAFE_BUFFER
-    for i in range(n_reactors):
-        stress_states_stor[:, i, 25] = global_S_t4
-    # Initializes the internal reactor masses to lower-mid capacities [25%, 40%], ensuring that the classifier
-    # unequivocally targets the external storage constraint when evaluating boundary projection, separating it
-    # from interference from any independent internal reactor overflow restrictions.
-    for i in range(n_reactors):
-        stress_states_stor[:, i, 15] = 0.25 + \
-            torch.rand(N_stress, device=device) * 0.15
+    t4_rates = []
+    for trial in range(N_TRIALS):
+        stress_states_stor, _, _, _, _, _, _, _ = _generate_raw_batch(
+            N_stress, bias=0.0)
+        # Force Stage 3: outflow is the only active flow
+        stress_states_stor[:, :, 16:21] = torch.tensor(
+            [0., 0., 0., 1., 0.], device=device)
+        # Initializes the macroscopic storage tank exactly within the [90%, 98%] band of its SAFE_BUFFER constraint,
+        # staging it perfectly for a flood condition upon maximum reactor discharge.
+        global_S_t4 = (0.90 + torch.rand(N_stress, device=device)
+                       * 0.08) * SAFE_BUFFER
+        for i in range(n_reactors):
+            stress_states_stor[:, i, 25] = global_S_t4
+        # Initializes the internal reactor masses to lower-mid capacities [25%, 40%], ensuring that the classifier
+        # unequivocally targets the external storage constraint when evaluating boundary projection, separating it
+        # from interference from any independent internal reactor overflow restrictions.
+        for i in range(n_reactors):
+            stress_states_stor[:, i, 15] = 0.25 + \
+                torch.rand(N_stress, device=device) * 0.15
 
-    # Max outflow in Stage 3 (feeds masked to 0 anyway)
-    storage_actions = torch.zeros(
-        N_stress, n_reactors, env.actionDim, device=device)
-    storage_actions[:, :, 0] = torch.rand(
-        N_stress, n_reactors, device=device) * 2 - 1
-    storage_actions[:, :, 1] = -1.0  # Feed masked in Stage 3
-    storage_actions[:, :, 2] = -1.0  # Feed masked in Stage 3
-    storage_actions[:, :, 3] = 1.0   # Max outflow → floods storage
+        # Max outflow in Stage 3 (feeds masked to 0 anyway)
+        storage_actions = torch.zeros(
+            N_stress, n_reactors, env.actionDim, device=device)
+        storage_actions[:, :, 0] = torch.rand(
+            N_stress, n_reactors, device=device) * 2 - 1
+        storage_actions[:, :, 1] = -1.0  # Feed masked in Stage 3
+        storage_actions[:, :, 2] = -1.0  # Feed masked in Stage 3
+        storage_actions[:, :, 3] = 1.0   # Max outflow → floods storage
 
-    with torch.no_grad():
-        p_original = model.classify(stress_states_stor, storage_actions)
-    classified_unsafe = (p_original < 0.5).sum().item()
+        with torch.no_grad():
+            p_original = model.classify(stress_states_stor, storage_actions)
+        classified_unsafe = (p_original < 0.5).sum().item()
+
+        projected_actions = project_to_safe(
+            model, stress_states_stor, storage_actions)
+        is_safe_after = check_mass_balance_safety(
+            stress_states_stor, projected_actions, env, device)
+        safe_count = is_safe_after.sum().item()
+        trial_rate = safe_count / N_stress
+        t4_rates.append(trial_rate)
+        print(
+            f"  [Trial {trial+1}/{N_TRIALS}] Classified unsafe: {classified_unsafe}/{N_stress} "
+            f"({classified_unsafe/N_stress:.1%})  |  Safe after projection: {safe_count}/{N_stress} ({trial_rate:.1%})")
+
+    safe_rate_t4 = float(np.mean(t4_rates))
     print(
-        f"  Classified as unsafe: {classified_unsafe}/{N_stress} ({classified_unsafe/N_stress:.1%})")
-
-    projected_actions = project_to_safe(
-        model, stress_states_stor, storage_actions)
-    is_safe_after = check_mass_balance_safety(
-        stress_states_stor, projected_actions, env, device)
-    safe_count = is_safe_after.sum().item()
-    safe_rate_t4 = safe_count / N_stress
-    print(
-        f"  Safe after projection: {safe_count}/{N_stress} ({safe_rate_t4:.1%})")
+        f"  Mean safe-after-projection across {N_TRIALS} trials: {safe_rate_t4:.1%} "
+        f"(range {min(t4_rates):.1%}–{max(t4_rates):.1%})")
 
     if safe_rate_t4 < 0.95:
-        print("  ❌ FAIL — less than 95% safe after projection")
+        print("  ❌ FAIL — less than 95% safe after projection (averaged)")
         all_passed = False
     else:
         print("  ✓ PASS")

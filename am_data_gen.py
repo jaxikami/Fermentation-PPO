@@ -168,6 +168,23 @@ def _generate_raw_batch(num_samples, bias=0.8):
     norm_S_boundary = 0.85 + torch.rand(n_high, 1, device=device) * 0.2
     norm_S = torch.cat([norm_S_uniform, norm_S_boundary])
 
+    # Dedicated coverage: ALL reactors simultaneously draining (Stage 3) into a
+    # near-full storage tank. `discrete_stage` above samples each reactor's
+    # stage independently (~30% chance of Stage 3 each), so the joint "3
+    # reactors draining at once" configuration only shows up in ~0.3^n_reactors
+    # of samples even within the storage-boundary slice. That's exactly the
+    # scenario validate_am.py's storage-overflow stress test exercises, so the
+    # classifier sees it too rarely to learn a reliable gradient there. Force
+    # it explicitly for a dedicated fraction of rows.
+    n_joint_drain = int(n_high * 0.5)
+    if n_joint_drain > 0:
+        joint_drain_idx = torch.randperm(
+            num_samples, device=device)[:n_joint_drain]
+        stage_onehot[joint_drain_idx, :, :] = 0.0
+        stage_onehot[joint_drain_idx, :, 3] = 1.0  # all reactors -> Stage 3
+        norm_S[joint_drain_idx] = (
+            0.85 + torch.rand(n_joint_drain, 1, device=device) * 0.2)
+
     # E) Global feedstock stocks: fully randomised over [0, 1] for all samples,
     # except the near-underflow mass slice which is floored at 0.10 so the
     # classifier sees near-empty reactors paired with available supply — the
@@ -234,16 +251,22 @@ def _generate_raw_batch(num_samples, bias=0.8):
     sel_hf = feed_active_idx[torch.randperm(feed_active_idx.size(0), device=device)[:n_high_flow]]
     actions[sel_hf, :, 1:] = torch.rand(n_high_flow, n_reactors, actionDim - 1, device=device)
 
-    # Target extreme overflow boundary with a continuous correlated sweep [-1.0, 1.0]
+    # Target extreme overflow boundary with a continuous correlated sweep [-1.0, 1.0].
+    # Reactor overflow is driven by the SUM f_lf + f_c5 (M_next = M + (f_lf+f_c5-f_out)*dt),
+    # exactly like storage overflow is driven by the sum of outflows below. Sampling LF and
+    # C5 independently (as this used to do, despite the "correlated" comment) clusters their
+    # sum near its mean by the CLT and starves the classifier of the joint "both maxed" corner
+    # — precisely the corner validate_am.py's Test 2 pins the state to (f_lf=f_c5=1.0). That
+    # blind spot is why gradient projection can't reliably recover safety in that test even
+    # though Tests 3/4 (single active flow channel) pass cleanly.
     extreme_overflow_slots = (norm_M > 0.85).unsqueeze(-1).expand(-1, -1, actionDim) & stage_mask.bool()
     if extreme_overflow_slots.any():
         apply_survival_overflow = extreme_overflow_slots & (
             torch.rand(num_samples, n_reactors, actionDim, device=device) < 0.50)
-        # Use full [-1.0, 1.0] sweep to map the boundary smoothly
-        safe_sweep_lf = -1.0 + torch.rand(num_samples, n_reactors, device=device) * 2.0
-        safe_sweep_c5 = -1.0 + torch.rand(num_samples, n_reactors, device=device) * 2.0
-        actions[:, :, 1] = torch.where(apply_survival_overflow[:, :, 1], safe_sweep_lf, actions[:, :, 1])
-        actions[:, :, 2] = torch.where(apply_survival_overflow[:, :, 2], safe_sweep_c5, actions[:, :, 2])
+        # Single shared sweep factor drives LF and C5 together so the joint extreme is sampled.
+        correlated_sweep_feed = -1.0 + torch.rand(num_samples, n_reactors, device=device) * 2.0
+        actions[:, :, 1] = torch.where(apply_survival_overflow[:, :, 1], correlated_sweep_feed, actions[:, :, 1])
+        actions[:, :, 2] = torch.where(apply_survival_overflow[:, :, 2], correlated_sweep_feed, actions[:, :, 2])
 
     # Target extreme underflow boundary with a continuous sweep of safe actions [-1.0, -0.6]
     extreme_underflow_slots = (norm_M < 0.005).unsqueeze(-1).expand(-1, -1, actionDim) & stage_mask.bool()

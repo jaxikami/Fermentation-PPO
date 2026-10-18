@@ -33,10 +33,6 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
 RUN_BASELINE = False
-# Baseline only: if True, it learns the unsafe-transition penalty of Nangue Tasse et al.
-# (2026), R_unsafe = V_MIN - V_MAX in place of the reward of every unsafe transition
-# (agent_bench.ValueRangePenalty).  Logged rewards stay the environment's.
-BASELINE_VALUE_RANGE = True
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
@@ -433,7 +429,6 @@ def train():
             eps_clip,
             initial_entropy,
             latent_dim=env.actionDim,
-            value_range=BASELINE_VALUE_RANGE,
         )
     else:
         agent = AgentClass(
@@ -509,7 +504,7 @@ def train():
             state, reward, done, info = env.step(action)
 
             # 2) Store rollout experience (after step so reward is known).
-            # The baseline may learn from a reshaped transition (value-range
+            # The baseline learns from a reshaped transition (value-range
             # penalty); everything below logs the environment's reward.
             learn_reward, learn_done = (agent.shape_transition(reward, done, info)
                                         if RUN_BASELINE else (reward, done))
@@ -581,8 +576,7 @@ def train():
             'P_noop%': f'{100*proj_stats["noop"]/max(proj_stats["calls"],1):.0f}' if proj_stats else '-',
             'P_avgIt': f'{proj_stats["avg_it"]:.1f}' if proj_stats else '-',
             # Learned unsafe-transition penalty V_MIN - V_MAX (baseline only).
-            'R_unsafe': (f'{agent.value_range.penalty:.3f}'
-                         if getattr(agent, 'value_range', None) else '-'),
+            'R_unsafe': (f'{agent.value_range.penalty:.3f}' if RUN_BASELINE else '-'),
         })
 
         # Early stopping after warmup.

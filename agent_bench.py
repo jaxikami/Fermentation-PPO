@@ -13,7 +13,7 @@ Key components:
     ActorCritic: Feedforward shared encoder with separate actor/critic heads.
     ValueRangePenalty: Learned unsafe-transition penalty (Nangue Tasse et
         al., "An Unreasonably Simple Approach to Safe RL", RLJ 2026).
-    PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT), optionally
+    PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT), trained
         with the value-range penalty on unsafe transitions.
 """
 
@@ -235,12 +235,11 @@ class PPO_Agent:
         optimizer: Optimizer over actor/critic parameter groups.
         policy_old: Rollout policy snapshot.
         valueLoss: Value-loss criterion.
-        value_range: ValueRangePenalty, or None when the agent learns from
-            the environment's reward unchanged.
+        value_range: ValueRangePenalty applied to every stored transition.
     """
 
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma,
-                 K_epochs, eps_clip, entropy_coeff, latent_dim=12, value_range=False):
+                 K_epochs, eps_clip, entropy_coeff, latent_dim=12):
         """Initialise benchmark PPO agent.
 
         Args:
@@ -253,10 +252,8 @@ class PPO_Agent:
             eps_clip: Clipping range for PPO objective.
             entropy_coeff: Coefficient for entropy regularisation.
             latent_dim: Width of latent Gaussian policy space.
-            value_range: If True, train on the value-range penalty: see
-                shape_transition().
         """
-        self.value_range = ValueRangePenalty() if value_range else None
+        self.value_range = ValueRangePenalty()
         self._last_values = None
         self.gamma = gamma
         self.eps_clip = eps_clip
@@ -308,11 +305,10 @@ class PPO_Agent:
             state_t = torch.FloatTensor(state).to(device)
             z, log_prob = self.policy_old.act(state_t)
             action = torch.tanh(z)
-            if self.value_range is not None:
-                # V(s_t) for the value-range bounds (policy_old equals policy
-                # between updates).
-                self._last_values = self.policy_old.critic(
-                    self.policy_old.encoder(state_t)).squeeze(-1).cpu().numpy()
+            # V(s_t) for the value-range bounds (policy_old equals policy
+            # between updates).
+            self._last_values = self.policy_old.critic(
+                self.policy_old.encoder(state_t)).squeeze(-1).cpu().numpy()
 
         return (action.cpu().numpy(),
                 z.cpu().numpy(),
@@ -322,8 +318,8 @@ class PPO_Agent:
     def shape_transition(self, reward, done, info):
         """Turn one environment transition into the reward and terminal flags to learn from.
 
-        Without the value-range penalty the transition is unchanged.  With it
-        (Algorithm 1 of Nangue Tasse et al., 2026), the bounds are updated
+        Applies the value-range penalty (Algorithm 1 of Nangue Tasse et
+        al., 2026): the bounds are updated
         with this step's rewards and the V(s_t) computed in select_action(),
         and each reactor whose transition was unsafe (info["unsafe_reactors"])
         gets R_unsafe = V_MIN - V_MAX in place of its reward.  The paper
@@ -338,11 +334,9 @@ class PPO_Agent:
             info: Info dict from env.step().
 
         Returns:
-            A tuple of (rewards of shape [n_reactors], terminal flag: done,
-            or a boolean array of shape [n_reactors] with the penalty).
+            A tuple of (rewards of shape [n_reactors], boolean terminal flags
+            of shape [n_reactors]).
         """
-        if self.value_range is None:
-            return reward, done
         unsafe = np.asarray(info["unsafe_reactors"], dtype=bool)
         shaped = self.value_range.shape(reward, self._last_values, unsafe)
         return shaped, np.logical_or(done, unsafe)

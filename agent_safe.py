@@ -16,8 +16,8 @@ Key components:
         classify() maps it to [0,1] for the 0.95 safety threshold used during
         projection.
     ActorCritic: Recurrent GRU actor-critic (DRPO) shared between actor and
-        value heads.  Each reactor is an independent batch element with its
-        own hidden state.
+        value heads.  Each reactor keeps its own hidden state; a cross-reactor
+        attention layer on the GRU outputs shares context between siblings.
     PPO_Agent: Orchestrates rollout collection, GAE computation, TBPTT PPO
         updates, margin-weighted mapping penalty, and policy/old-policy
         synchronisation.
@@ -57,6 +57,19 @@ GRU_NUM_LAYERS = 2
 # shorter windows reduce memory usage; longer windows improve long-range credit
 # assignment. 32 control steps = 160 simulated hours of fermentation history.
 SEQ_LEN = 32
+
+# Width of the cross-reactor attention's Q/K/V space.  Attention runs over only
+# n_reactors (3) tokens, so the 3x3 score matrix needs far less capacity than
+# the 256-d GRU features it reads; projecting down to 64 keeps the layer at
+# ~66k parameters (vs ~263k at full width) and limits overfitting of a module
+# whose output is just a few mixing weights per step.
+ATTN_DIM = 64
+
+# Number of cross-reactor attention heads.  4 heads of 16 dims let separate
+# heads specialise on distinct coupling channels (shared feedstock draw,
+# central-storage harvesting, stage synchronisation) while each head keeps
+# enough dimensions for a meaningful dot-product similarity.
+ATTN_HEADS = 4
 
 # ─── Backend Configuration ────────────────────────────────────────────────────
 
@@ -349,16 +362,19 @@ class PPOMemory:
 class CrossReactorAttention(nn.Module):
     """Cross-reactor scaled dot-product self-attention.
 
-    Each reactor attends to all reactors' raw state features at every timestep,
+    Each reactor attends to all reactors' GRU features at every timestep,
     enabling the policy to capture coordination dynamics — for example, reactor 1
     unloading in Stage 3 raises central storage, so reactor 2 may safely increase
-    feed.  Without this, each reactor is an independent batch element that cannot
+    feed.  Because the GRU features summarise each reactor's history, a reactor
+    sees where its siblings are heading, not just their instantaneous readings.
+    Without this, each reactor is an independent batch element that cannot
     observe its siblings.
 
     Per-timestep data flow::
 
-        [n_reactors, state_dim] -> Q/K/V projections -> multi-head attention
-        -> output projection -> residual add -> LayerNorm -> [n_reactors, state_dim]
+        [n_reactors, feature_dim] -> Q/K/V projections (feature_dim -> attn_dim)
+        -> multi-head attention -> output projection (attn_dim -> feature_dim)
+        -> residual add -> LayerNorm -> [n_reactors, feature_dim]
 
     Attention weights are stored in ``last_attn_weights`` for interpretability.
 
@@ -370,30 +386,34 @@ class CrossReactorAttention(nn.Module):
         last_attn_weights: Most recent attention weights [T, n_heads, B, B].
     """
 
-    def __init__(self, feature_dim, n_heads=2, n_reactors=3):
+    def __init__(self, feature_dim, n_heads=2, n_reactors=3, attn_dim=None):
         """Initialise the cross-reactor attention layer.
 
         Args:
-            feature_dim: Input feature dimensionality (must be divisible by n_heads).
+            feature_dim: Input/output feature dimensionality.
             n_heads: Number of attention heads.
             n_reactors: Number of reactors in the system.
+            attn_dim: Width of the Q/K/V space (must be divisible by n_heads).
+                Defaults to feature_dim.
 
         Raises:
-            AssertionError: If feature_dim is not divisible by n_heads.
+            AssertionError: If attn_dim is not divisible by n_heads.
         """
         super().__init__()
-        assert feature_dim % n_heads == 0, (
-            f"feature_dim ({feature_dim}) must be divisible by n_heads ({n_heads})")
+        attn_dim = feature_dim if attn_dim is None else attn_dim
+        assert attn_dim % n_heads == 0, (
+            f"attn_dim ({attn_dim}) must be divisible by n_heads ({n_heads})")
 
         self.n_heads = n_heads
         self.n_reactors = n_reactors
-        self.head_dim = feature_dim // n_heads
+        self.attn_dim = attn_dim
+        self.head_dim = attn_dim // n_heads
         self.scale = self.head_dim ** 0.5
 
-        self.q_proj = nn.Linear(feature_dim, feature_dim)
-        self.k_proj = nn.Linear(feature_dim, feature_dim)
-        self.v_proj = nn.Linear(feature_dim, feature_dim)
-        self.out_proj = nn.Linear(feature_dim, feature_dim)
+        self.q_proj = nn.Linear(feature_dim, attn_dim)
+        self.k_proj = nn.Linear(feature_dim, attn_dim)
+        self.v_proj = nn.Linear(feature_dim, attn_dim)
+        self.out_proj = nn.Linear(attn_dim, feature_dim)
         self.norm = nn.LayerNorm(feature_dim)
 
         # Zero-init output projection so residual starts as identity — the model
@@ -415,8 +435,8 @@ class CrossReactorAttention(nn.Module):
                 - attn_weights: Tensor of shape [T, n_heads, B, B] (detached, for
                   inspection).
         """
-        B, T, D = x.shape
-        H, d = self.n_heads, self.head_dim
+        B, T, _ = x.shape
+        H, d, A = self.n_heads, self.head_dim, self.attn_dim
 
         # [B, T, D] -> [T, B, D]: treat timesteps as batch, reactors as sequence
         xt = x.transpose(0, 1)
@@ -431,9 +451,9 @@ class CrossReactorAttention(nn.Module):
             torch.matmul(Q, K.transpose(-2, -1)) / self.scale, dim=-1)
         self.last_attn_weights = attn.detach()
 
-        # Combine heads: [T, H, B, d] -> [T, B, D]
+        # Combine heads: [T, H, B, d] -> [T, B, A]
         out = torch.matmul(attn, V)
-        out = out.transpose(1, 2).contiguous().view(T, B, D)
+        out = out.transpose(1, 2).contiguous().view(T, B, A)
 
         # Residual + LayerNorm, then transpose back to [B, T, D]
         return self.norm(xt + self.out_proj(out)).transpose(0, 1), attn.detach()
@@ -443,25 +463,26 @@ class ActorCritic(nn.Module):
     """Recurrent Actor-Critic with cross-reactor attention (DRPO).
 
     Augments the standard GRU-based policy with a cross-reactor self-attention
-    layer that allows each reactor to observe its siblings' states before the
-    recurrent and skip-connection encoders.  This captures inter-reactor
-    coordination dynamics that are invisible when reactors are processed as
-    independent batch elements.
+    layer over the per-reactor GRU outputs, so each reactor sees its siblings'
+    history-aware features before the actor and critic heads.  This captures
+    inter-reactor coordination dynamics that are invisible when reactors are
+    processed as independent batch elements.
 
     Architecture::
 
-        cross_reactor_attn  CrossReactorAttention(state_dim, n_heads=2)
-                            Scaled dot-product across reactor dim -> residual + LN
         embed_gru           Linear(state_dim -> 256) -> LayerNorm -> ELU   [GRU path]
         embed_skip          Linear(state_dim -> 128) -> LayerNorm -> ELU   [skip path]
         gru                 GRU(256 -> 256, 2 layers, batch_first=True)
         gru_ln              LayerNorm(256)
+        cross_reactor_attn  CrossReactorAttention(256, n_heads=4, attn_dim=64)
+                            Scaled dot-product across reactor dim -> residual + LN
         actor_latent_mean   MLP: 384 -> 128 -> latent_dim
         log_std             nn.Parameter(latent_dim)
         critic              MLP: 384 -> 128 -> 1
 
     Cross-reactor information flows solely through the attention layer;
-    the GRU still maintains independent per-reactor hidden states.
+    the GRU maintains independent per-reactor hidden states, and sibling
+    context is recomputed from those states at every step.
 
     Interpretability:
         ``self.cross_reactor_attn.last_attn_weights``  [T, n_heads, B, B]
@@ -496,10 +517,6 @@ class ActorCritic(nn.Module):
         self.env_state_dim = env_state_dim
         self.gru_hidden = GRU_HIDDEN_DIM
 
-        # ── Cross-reactor attention ────────────────────────────────────────────
-        self.cross_reactor_attn = CrossReactorAttention(
-            feature_dim=state_dim, n_heads=2, n_reactors=n_reactors)
-
         # ── Per-step input encoders ────────────────────────────────────────────
         self.embed_gru = nn.Sequential(
             nn.Linear(state_dim, 256), nn.LayerNorm(256), nn.ELU())
@@ -524,6 +541,11 @@ class ActorCritic(nn.Module):
             elif 'bias' in name:
                 nn.init.zeros_(param)
 
+        # ── Cross-reactor attention over GRU features ──────────────────────────
+        self.cross_reactor_attn = CrossReactorAttention(
+            feature_dim=GRU_HIDDEN_DIM, n_heads=ATTN_HEADS,
+            n_reactors=n_reactors, attn_dim=ATTN_DIM)
+
         # ── Actor and critic heads ─────────────────────────────────────────────
         head_in = GRU_HIDDEN_DIM + 128  # 384
         head_hidden = 128
@@ -537,7 +559,7 @@ class ActorCritic(nn.Module):
             nn.Linear(head_hidden, 1))
 
     def _encode_sequence(self, state_seq, h_init, done_seq=None):
-        """Encode an observation sequence through attention, GRU, and skip paths.
+        """Encode an observation sequence through GRU, attention, and skip paths.
 
         Args:
             state_seq: Observation tensor of shape [B, T, state_dim] (B = n_reactors).
@@ -553,11 +575,8 @@ class ActorCritic(nn.Module):
         """
         B, T, _ = state_seq.shape
 
-        # 1. Cross-reactor attention on raw state features
-        enriched, _ = self.cross_reactor_attn(state_seq)  # [B, T, D]
-
-        # 2. Per-step embedding (shared across GRU and skip paths)
-        flat     = enriched.reshape(B * T, -1)
+        # 1. Per-step embedding of raw state (GRU and skip paths)
+        flat     = state_seq.reshape(B * T, -1)
         emb      = self.embed_gru(flat).reshape(B, T, -1)   # [B, T, 256]
         emb_skip = self.embed_skip(flat).reshape(B, T, -1)  # [B, T, 128]
 
@@ -589,6 +608,9 @@ class ActorCritic(nn.Module):
             gru_out, h = self.gru(emb, h_init)
 
         feat = self.gru_ln(gru_out)
+
+        # 2. Cross-reactor attention on per-reactor GRU features
+        feat, _ = self.cross_reactor_attn(feat)  # [B, T, gru_hidden]
 
         # Concatenate skip embedding to GRU output
         feat_with_skip = torch.cat([feat, emb_skip], dim=-1)

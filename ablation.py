@@ -8,6 +8,11 @@ Components:
     gru         Recurrent memory.  Ablated by zeroing the GRU hidden state
                 before every timestep, so the policy is purely reactive while
                 keeping the same network, parameter count and initial weights.
+    attn        Cross-reactor attention over the GRU features.  Ablated by
+                letting each reactor attend only to itself (off-diagonal scores
+                masked), so the value/output projection, residual and LayerNorm
+                stay and only the information exchange between reactors is
+                removed; each reactor is then an independent batch element.
     lagrangian  Adaptive Lagrange multipliers in FermentationEnv.  Ablated by
                 freezing every multiplier at 0 (no dual ascent).  The static
                 shaping (BASE_SPIKE, buffer-zone soft walls, barriers) is kept,
@@ -49,7 +54,8 @@ Protocol:
 
 Cost:
     Per-episode time is dominated by the agent, not the simulator.  Ablating
-    the mask, the Lagrangian or the GRU memory leaves it about unchanged;
+    the mask, the Lagrangian, the cross-reactor attention or the GRU memory
+    leaves it about unchanged;
     ablating the APN removes the per-step projection and roughly halves it.
     Rollouts are latency-bound (batches of 3 reactors), so several --workers
     processes can share one GPU for a multiple of the single-process
@@ -176,8 +182,9 @@ STATE_NOISE_DIMS = list(range(16)) + [25, 26, 27]
 
 # ─── Ablation Configurations ──────────────────────────────────────────────────
 
-COMPONENTS = ("gru", "lagrangian", "apn", "mask")
-COMPONENT_LABELS = {"gru": "GRU", "lagrangian": "Lagrangian", "apn": "APN", "mask": "mask"}
+COMPONENTS = ("gru", "attn", "lagrangian", "apn", "mask")
+COMPONENT_LABELS = {"gru": "GRU", "attn": "cross-attn", "lagrangian": "Lagrangian",
+                    "apn": "APN", "mask": "mask"}
 
 
 @dataclass(frozen=True)
@@ -186,11 +193,13 @@ class AblationConfig:
 
     Attributes:
         gru: Recurrent memory (hidden state carried across timesteps).
+        attn: Cross-reactor attention (information exchange between reactors).
         lagrangian: Adaptive Lagrange multipliers in the environment.
         apn: Action Projection Network projection and mapping penalty.
         mask: SERL stage mask applied to the policy distribution.
     """
     gru: bool = True
+    attn: bool = True
     lagrangian: bool = True
     apn: bool = True
     mask: bool = True
@@ -270,8 +279,53 @@ class MemorylessGRU(nn.Module):
         return out.reshape(B, T, -1), h
 
 
+class SelfOnlyAttention(nn.Module):
+    """CrossReactorAttention wrapper in which each reactor attends only to itself.
+
+    Equivalent to masking every off-diagonal attention score to -inf: the
+    softmax then puts weight 1 on the reactor itself, so the layer reduces to
+    LayerNorm(x + out_proj(v_proj(x))) per reactor.  The value/output path,
+    residual and LayerNorm are kept, so the variant has the same per-reactor
+    capacity, parameters and initial weights as the full model and differs
+    only in that no information flows between reactors.  q_proj and k_proj are
+    left unused (they only shape the cross-reactor weights).
+
+    Attributes:
+        attn: The wrapped CrossReactorAttention.
+        last_attn_weights: Identity attention [T, n_heads, B, B], kept for the
+            interpretability tools that read it.
+    """
+
+    def __init__(self, attn):
+        """Wrap an existing cross-reactor attention layer.
+
+        Args:
+            attn: CrossReactorAttention to strip of its cross-reactor mixing.
+        """
+        super().__init__()
+        self.attn = attn
+        self.last_attn_weights = None
+
+    def forward(self, x):
+        """Apply the per-reactor value/output path with residual and LayerNorm.
+
+        Args:
+            x: Input tensor of shape [B=n_reactors, T, feature_dim].
+
+        Returns:
+            A tuple of (output of shape [B, T, feature_dim], identity attention
+            weights of shape [T, n_heads, B, B]).
+        """
+        B, T, _ = x.shape
+        out = self.attn.norm(x + self.attn.out_proj(self.attn.v_proj(x)))
+        eye = torch.eye(B, device=x.device).expand(T, self.attn.n_heads, B, B)
+        self.last_attn_weights = eye
+        return out, eye
+
+
 class AblationAgent(SafePPO_Agent):
-    """Safe PPO agent whose GRU memory, APN and stage mask can be switched off.
+    """Safe PPO agent whose GRU memory, cross-reactor attention, APN and stage
+    mask can be switched off.
 
     The Lagrangian lives in the environment and is toggled by make_env().
     """
@@ -296,6 +350,10 @@ class AblationAgent(SafePPO_Agent):
         if not cfg.gru:
             self.policy.gru = MemorylessGRU(self.policy.gru)
             self.policy_old.gru = MemorylessGRU(self.policy_old.gru)
+        if not cfg.attn:
+            self.policy.cross_reactor_attn = SelfOnlyAttention(self.policy.cross_reactor_attn)
+            self.policy_old.cross_reactor_attn = SelfOnlyAttention(
+                self.policy_old.cross_reactor_attn)
         if not cfg.apn:
             # select_action() skips the projection when there is no network.
             self.feasibility_net = None
@@ -1195,7 +1253,7 @@ def _parse_args():
     """Parse command-line options."""
     parser = argparse.ArgumentParser(
         description="Ablation study of the Safe PPO architecture "
-                    "(GRU memory, Lagrangian, APN, stage mask).",
+                    "(GRU memory, cross-reactor attention, Lagrangian, APN, stage mask).",
         epilog="configs: " + ", ".join(ALL_CONFIGS),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--design", choices=("loo", "factorial"), default="loo",

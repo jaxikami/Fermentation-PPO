@@ -11,7 +11,10 @@ Pipeline overview::
 Key components:
     PPOMemory: Rollout buffer for trajectory storage.
     ActorCritic: Feedforward shared encoder with separate actor/critic heads.
-    PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT).
+    ValueRangePenalty: Learned unsafe-transition penalty (Nangue Tasse et
+        al., "An Unreasonably Simple Approach to Safe RL", RLJ 2026).
+    PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT), optionally
+        with the value-range penalty on unsafe transitions.
 """
 
 # ─── Third-Party ──────────────────────────────────────────────────────────────
@@ -59,6 +62,54 @@ class PPOMemory:
         del self.logprobs[:]
         del self.rewards[:]
         del self.is_terminals[:]
+
+
+class ValueRangePenalty:
+    """Learned penalty for unsafe transitions (Nangue Tasse et al., 2026, Algorithm 1).
+
+    Tracks the lowest and highest rewards and state values seen so far and
+    replaces the reward of every unsafe transition with their spread,
+    R_unsafe = V_MIN - V_MAX: worse than any return within the range the
+    agent currently perceives, so an optimal agent prefers the safest
+    behaviour available.  It has no hyperparameters.  The bounds start at 0
+    and only widen, so the penalty starts small and hardens as the agent
+    discovers larger values and as violations drive state values down.
+
+    The reactors share one critic, so one set of bounds covers all of them.
+
+    Attributes:
+        r_min, r_max: Lowest and highest reward seen.
+        v_min, v_max: Lowest and highest of those and the state values seen.
+    """
+
+    def __init__(self):
+        """Start with every bound at 0, as in the paper."""
+        self.r_min = self.r_max = 0.0
+        self.v_min = self.v_max = 0.0
+
+    @property
+    def penalty(self):
+        """The current unsafe-transition reward R_unsafe = V_MIN - V_MAX (<= 0)."""
+        return self.v_min - self.v_max
+
+    def shape(self, rewards, values, unsafe):
+        """Update the bounds with one timestep, then penalise its unsafe transitions.
+
+        Args:
+            rewards: Rewards r_t of shape [B] (one per reactor).
+            values: State values V(s_t) of shape [B].
+            unsafe: Boolean safety indicators z_t > 0 of shape [B].
+
+        Returns:
+            Rewards of shape [B] with every unsafe entry replaced by R_unsafe.
+        """
+        rewards = np.asarray(rewards, dtype=np.float64)
+        values = np.asarray(values, dtype=np.float64)
+        self.r_min = min(self.r_min, float(rewards.min()))
+        self.r_max = max(self.r_max, float(rewards.max()))
+        self.v_min = min(self.v_min, self.r_min, float(values.min()))
+        self.v_max = max(self.v_max, self.r_max, float(values.max()))
+        return np.where(unsafe, self.penalty, rewards)
 
 
 class ActorCritic(nn.Module):
@@ -184,10 +235,12 @@ class PPO_Agent:
         optimizer: Optimizer over actor/critic parameter groups.
         policy_old: Rollout policy snapshot.
         valueLoss: Value-loss criterion.
+        value_range: ValueRangePenalty, or None when the agent learns from
+            the environment's reward unchanged.
     """
 
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma,
-                 K_epochs, eps_clip, entropy_coeff, latent_dim=12):
+                 K_epochs, eps_clip, entropy_coeff, latent_dim=12, value_range=False):
         """Initialise benchmark PPO agent.
 
         Args:
@@ -200,7 +253,11 @@ class PPO_Agent:
             eps_clip: Clipping range for PPO objective.
             entropy_coeff: Coefficient for entropy regularisation.
             latent_dim: Width of latent Gaussian policy space.
+            value_range: If True, train on the value-range penalty: see
+                shape_transition().
         """
+        self.value_range = ValueRangePenalty() if value_range else None
+        self._last_values = None
         self.gamma = gamma
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
@@ -251,11 +308,44 @@ class PPO_Agent:
             state_t = torch.FloatTensor(state).to(device)
             z, log_prob = self.policy_old.act(state_t)
             action = torch.tanh(z)
+            if self.value_range is not None:
+                # V(s_t) for the value-range bounds (policy_old equals policy
+                # between updates).
+                self._last_values = self.policy_old.critic(
+                    self.policy_old.encoder(state_t)).squeeze(-1).cpu().numpy()
 
         return (action.cpu().numpy(),
                 z.cpu().numpy(),
                 log_prob.cpu().numpy(),
                 state_t.cpu().numpy())
+
+    def shape_transition(self, reward, done, info):
+        """Turn one environment transition into the reward and terminal flags to learn from.
+
+        Without the value-range penalty the transition is unchanged.  With it
+        (Algorithm 1 of Nangue Tasse et al., 2026), the bounds are updated
+        with this step's rewards and the V(s_t) computed in select_action(),
+        and each reactor whose transition was unsafe (info["unsafe_reactors"])
+        gets R_unsafe = V_MIN - V_MAX in place of its reward.  The paper
+        assumes a violation ends the episode; the plant here runs on, so an
+        unsafe transition is instead terminal for that reactor's return (no
+        bootstrapping past it).  The policy is feedforward, so the steps
+        after it are an ordinary new start from the state the plant is in.
+
+        Args:
+            reward: Environment rewards of shape [n_reactors].
+            done: Episode-end flag from env.step().
+            info: Info dict from env.step().
+
+        Returns:
+            A tuple of (rewards of shape [n_reactors], terminal flag: done,
+            or a boolean array of shape [n_reactors] with the penalty).
+        """
+        if self.value_range is None:
+            return reward, done
+        unsafe = np.asarray(info["unsafe_reactors"], dtype=bool)
+        shaped = self.value_range.shape(reward, self._last_values, unsafe)
+        return shaped, np.logical_or(done, unsafe)
 
     def learn(self, memory, batch_size=None, lam=0.95):
         """Run a flat PPO update with feedforward value estimation.

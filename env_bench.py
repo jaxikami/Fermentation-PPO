@@ -804,6 +804,13 @@ class FermentationEnvBench(DisturbanceMixin):
         if violated_constraints:
             violation_id = max(violated_constraints)
 
+        # Reactors whose transition was unsafe this step: their own overflow,
+        # underflow, titer or rejected-lot events, and every reactor for a
+        # plant-wide event (storage, instability).
+        unsafe_reactors = constraint_violated_local.copy()
+        if violated_constraints & {3, 4, 5}:
+            unsafe_reactors[:] = True
+
         hard_violation = instability_detected or constraint_violated
 
         info = {
@@ -830,6 +837,7 @@ class FermentationEnvBench(DisturbanceMixin):
             "violation_counts": counts,
             "violation_depth_sum": depth_sum,
             "violation_depth_max": depth_max,
+            "unsafe_reactors": unsafe_reactors,
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), reward_arr, done, info
@@ -869,6 +877,7 @@ class FermentationEnvBench(DisturbanceMixin):
         clawback_accum = 0.0
         # Violation events: id -> count, depth sum and depth max.
         events = ({}, {}, {})
+        unsafe_accum = np.zeros(self.n_reactors, dtype=bool)
 
         hard_violation_accum = False
         constraint_violated_accum = False
@@ -905,6 +914,7 @@ class FermentationEnvBench(DisturbanceMixin):
             clawback_accum += info["clawback"]
             _merge_events(events, info["violation_counts"], info["violation_depth_sum"],
                           info["violation_depth_max"])
+            unsafe_accum |= info["unsafe_reactors"]
 
             hard_violation_accum = hard_violation_accum or info.get(
                 "hard_violation", False)
@@ -969,6 +979,7 @@ class FermentationEnvBench(DisturbanceMixin):
                 _merge_events(events, {8: 1}, {8: lot["shortfall"]}, {8: lot["shortfall"]})
                 max_purity_violation = max(max_purity_violation, lot["shortfall"])
                 terminal_ids.add(8)
+                unsafe_accum[i] = True
             if self.product_mass <= 0.0:
                 # Shipping nothing at all fails the spec: one plant-wide event,
                 # a full miss, spread evenly like the other plant spikes.
@@ -976,6 +987,7 @@ class FermentationEnvBench(DisturbanceMixin):
                 _merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
                 max_purity_violation = 1.0
                 terminal_ids.add(8)
+                unsafe_accum[:] = True
             total_reward -= purity_penalty + clawback / self.n_reactors
             info_out["constraint"] += float(np.sum(purity_penalty))
             info_out["clawback"] += clawback
@@ -1014,6 +1026,10 @@ class FermentationEnvBench(DisturbanceMixin):
         info_out["violation_depth_sum"] = depth_sum
         info_out["violation_depth_max"] = depth_max
         info_out["violation_events"] = int(sum(counts.values()))
+        # The safety indicator z_t of a learned unsafe penalty, per reactor:
+        # any of ids 1-5, 7, 8 in this outer step (mass-balance drift is a
+        # numerical guard the policy cannot cause, so it is left out).
+        info_out["unsafe_reactors"] = unsafe_accum
         # Product ledger so far (released lots only count as on-spec).
         info_out["on_spec_eth"] = float(self.on_spec_eth)
         info_out["lots_passed"] = int(self.lots_passed)

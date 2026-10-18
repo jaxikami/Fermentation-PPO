@@ -101,8 +101,9 @@ class FermentationEnvBench:
         # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit + 3 Structural Limits] = 25 per reactor.
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
         self.stateDim = 28
-        self.params = np.array(
-            [_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64)
+        # One kinetic-parameter row per reactor (env_core reads params[i]).
+        self.params = np.tile(np.array(
+            [_ETA, _PH_G_FACTOR, _PH_X_FACTOR], dtype=np.float64), (self.n_reactors, 1))
 
         # RL Agent Output Dimensionality:
         # 4 actions per reactor: [Time Multiplier, Feed LF, Feed C5, Outflow Unload]

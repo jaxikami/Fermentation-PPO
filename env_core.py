@@ -21,7 +21,9 @@ def calculate_rates_numba(C, params):
 
     Args:
         C: Concentration matrix of shape [n_reactors, 15].
-        params: Kinetic modifier array [eta, ph_g_factor, ph_x_factor].
+        params: Kinetic modifiers of shape [n_reactors, 3], one row
+            [eta, ph_g_factor, ph_x_factor] per reactor, so a biochemical
+            disturbance can act on one vessel alone.
 
     Returns:
         Rate matrix of shape [n_reactors, 15] for tracked species.
@@ -33,11 +35,11 @@ def calculate_rates_numba(C, params):
     n_reactors = C.shape[0]
     R = np.zeros((n_reactors, 15))
 
-    _ETA_param = params[0]
-    _PH_G_param = params[1]
-    _PH_X_param = params[2]
-
     for i in range(n_reactors):
+        _ETA_param = params[i, 0]
+        _PH_G_param = params[i, 1]
+        _PH_X_param = params[i, 2]
+
         C_E_total = C[i, i_E]
         C_solid = C[i, i_CS] + C[i, i_XS] + C[i, i_LS] + eps
         Ce = np.array([0.5 * C_E_total, 0.3 * C_E_total, 0.2 * C_E_total])
@@ -116,7 +118,7 @@ def ode_system(C, M, F_in, F_out, Cin, params):
         F_in: Inflow rates [n_reactors].
         F_out: Outflow rates [n_reactors].
         Cin: Inlet concentrations [n_reactors, 15].
-        params: Kinetic modifier array [eta, ph_g_factor, ph_x_factor].
+        params: Kinetic modifiers [n_reactors, 3] (see calculate_rates_numba).
 
     Returns:
         A tuple of:
@@ -152,7 +154,7 @@ def integrate_rk4(c_init, m_init, F_in, F_out, Cin, params, dt, n_steps):
         F_in: Inflow rates [n_reactors].
         F_out: Outflow rates [n_reactors].
         Cin: Inlet concentrations [n_reactors, 15].
-        params: Kinetic modifier array [eta, ph_g_factor, ph_x_factor].
+        params: Kinetic modifiers [n_reactors, 3] (see calculate_rates_numba).
         dt: RK4 integration step size.
         n_steps: Number of RK4 sub-steps to execute.
 

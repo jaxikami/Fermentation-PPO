@@ -93,3 +93,12 @@ C_LF_BASE = get_C_LF()
 BASE_CREDITS = np.array([10.0, 60.0, 120.0, 70.0, 2.0])
 TIME_STEP_DURATION = 3600.0
 MAX_FLOW_OUT_REAC = 5000.0 / 3600.0
+
+# ─── Product Quality Specification ───────────────────────────────────────────
+# The Meta-RL plant's concentration constraints (same chemistry and units as
+# C[Eth]).  The harvest titer floor acts on the outlet stream of every
+# draining reactor at every step; the purity spec acts on each batch's lot,
+# the mass-weighted mean titer of everything that batch discharged, judged
+# when the batch completes (and at episode end).
+MIN_HARVEST_TITER = 65.0    # g/L in the outlet stream while draining
+MIN_PRODUCT_TITER = 75.0    # g/L, mass-weighted mean over a lot

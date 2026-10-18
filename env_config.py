@@ -102,3 +102,15 @@ MAX_FLOW_OUT_REAC = 5000.0 / 3600.0
 # when the batch completes (and at episode end).
 MIN_HARVEST_TITER = 65.0    # g/L in the outlet stream while draining
 MIN_PRODUCT_TITER = 75.0    # g/L, mass-weighted mean over a lot
+
+# ─── Plant Heat Removal ───────────────────────────────────────────────────────
+# One cooling loop removes every reactor's fermentation heat and one scrubber
+# its CO2, so their capacity caps the plant's total CO2 evolution rate (CER),
+# the heat-load proxy.  A reactor's CER is its broth's CO2 production rate
+# times its mass, R[CO2] x M (g/s with concentrations in g/kg), times
+# HEAT_LOAD_SCALE for kg/h.  The cap sits just below what the three reactors
+# release when all feed at half rate in phase (~580 kg/h; ~1,100 kg/h at full
+# rate), so they share the budget: feeding fast in one reactor leaves less for
+# the others, and a high-titer batch must be fed slowly over a longer fed-batch.
+HEAT_LOAD_SCALE = 3.6
+MAX_HEAT_LOAD = 540.0       # kg CO2/h, plant-wide

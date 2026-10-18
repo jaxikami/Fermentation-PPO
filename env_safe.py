@@ -16,10 +16,15 @@ Violation ids (the reactor-local ones are counted per reactor):
     7  harvest titer floor    reactor i drains below MIN_HARVEST_TITER (per reactor, per step)
     8  product purity spec    a lot's mean titer below MIN_PRODUCT_TITER
                               (per lot, and once if nothing was shipped)
+    9  heat-removal capacity  plant CO2 evolution rate > MAX_HEAT_LOAD   (plant, per step)
 
 Ids 7 and 8 are the Meta-RL plant's concentration constraints.  Each batch's
 discharge is one lot, released or rejected when that reactor's cleanup ends
 (and at episode end); a rejected lot's production reward is withdrawn.
+
+Id 9 couples scheduling and control: the reactors share one cooling loop, so
+how fast each one is fed (control) and when the batches' fed-batch phases
+overlap (scheduling) together decide whether the plant stays under the cap.
 
 An outer step's ``violation_counts`` splits its violation EVENTS by id: every
 (inner step, constraint, instance) triple, the instance being the reactor
@@ -41,7 +46,7 @@ from env_config import (
     INITIAL_LF, INITIAL_C5, S_MAX, S_MIN, S_OUT_RATE, S_INITIAL,
     SPECIES_NAMES, SPECIES_IDX, C_C5_BASE, C_LF_BASE,
     BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC, C_MAX_LIMITS,
-    MIN_HARVEST_TITER, MIN_PRODUCT_TITER
+    MIN_HARVEST_TITER, MIN_PRODUCT_TITER, MAX_HEAT_LOAD, HEAT_LOAD_SCALE
 )
 from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, ode_system, integrate_rk4
 
@@ -52,7 +57,7 @@ DISCHARGE_CUTOFF = 0.02
 
 # Constraint ids with a relative depth past the limit, and those counted
 # per reactor (the rest are plant-wide; 8 is counted per lot).
-DEPTH_CONSTRAINTS = (1, 2, 3, 4, 7, 8)
+DEPTH_CONSTRAINTS = (1, 2, 3, 4, 7, 8, 9)
 REACTOR_CONSTRAINTS = (1, 2, 7, 8)
 
 
@@ -230,6 +235,14 @@ class FermentationEnv(DisturbanceMixin):
         self.PURITY_SHAPING_COEF = 0.02
         self.PURITY_PENALTY_COEF = 1.0
 
+        # ── Plant heat removal (shared cooling loop) ──────────────────────
+        # Soft wall from HEAT_BUFFER_FRAC below the cap.  The spike, soft wall
+        # and dual are split over the reactors by their share of the load, so
+        # the reactors driving it carry its cost.
+        self.max_heat_load = MAX_HEAT_LOAD
+        self.HEAT_BUFFER_FRAC = 0.10
+        self.heat_load_lambda = 0.0
+
         self.storage_overflow_lambda = 0.0
         self.storage_underflow_lambda = 0.0
         self.reactor_overflow_lambda = np.zeros(self.n_reactors)
@@ -275,6 +288,7 @@ class FermentationEnv(DisturbanceMixin):
             self.reactor_underflow_lambda = np.zeros(self.n_reactors)
             self.harvest_titer_lambda = np.zeros(self.n_reactors)
             self.product_purity_lambda = np.zeros(self.n_reactors)
+            self.heat_load_lambda = 0.0
 
         # 3. Reactor State Initialization
         self.M = np.full(self.n_reactors, 10000.0)
@@ -376,6 +390,15 @@ class FermentationEnv(DisturbanceMixin):
         """Relax reactor ``i``'s purity dual after a released lot."""
         self.product_purity_lambda[i] = self._update_lambda(
             self.product_purity_lambda[i:i + 1], np.zeros(1))[0]
+
+    def heat_load(self):
+        """Each reactor's CO2 evolution rate in kg/h, the heat-load proxy.
+
+        Returns:
+            NumPy array of shape [n_reactors]; id 9 caps its sum.
+        """
+        rates = calculate_rates_numba(self.C, self.params)
+        return rates[:, self.idx['CO2']] * self.M * HEAT_LOAD_SCALE
 
     def _compute_total_tracked_mass(self):
         """Compute tracked in-system mass in kilograms.
@@ -541,6 +564,7 @@ class FermentationEnv(DisturbanceMixin):
             'reactor_underflow_lambda': self.reactor_underflow_lambda.copy(),
             'harvest_titer_lambda': self.harvest_titer_lambda.copy(),
             'product_purity_lambda': self.product_purity_lambda.copy(),
+            'heat_load_lambda': self.heat_load_lambda,
             'product_mass': self.product_mass,
             'product_eth': self.product_eth,
             'lot_mass': self.lot_mass.copy(),
@@ -576,6 +600,7 @@ class FermentationEnv(DisturbanceMixin):
         )
         self.harvest_titer_lambda = state_dict['harvest_titer_lambda'].copy()
         self.product_purity_lambda = state_dict['product_purity_lambda'].copy()
+        self.heat_load_lambda = state_dict['heat_load_lambda']
         self.product_mass = state_dict['product_mass']
         self.product_eth = state_dict['product_eth']
         self.lot_mass = state_dict['lot_mass'].copy()
@@ -881,6 +906,31 @@ class FermentationEnv(DisturbanceMixin):
             self.storage_underflow_lambda = min(
                 self.lagrange_max, max(0.0, new_u))
 
+        # ── Constraint 9: plant heat-removal capacity ─────────────────────
+        # The cooling loop caps the plant's total CO2 evolution rate; a
+        # cooling_capacity fault moves the cap.  Each reactor pays its share
+        # of the load's spike, soft wall and dual.
+        heat_q = self.heat_load()
+        heat_total = float(np.sum(heat_q))
+        heat_cap = self.max_heat_load * self._cooling_cap_mult
+        heat_violation = max(0.0, (heat_total - heat_cap) / heat_cap)
+        heat_penalty = 0.0
+        if heat_violation > 0:
+            constraint_violated = True
+            violated_constraints.add(9)
+            record(9, heat_violation)
+            heat_penalty += BASE_SPIKE * (1.0 + heat_violation)
+        heat_edge = 1.0 - self.HEAT_BUFFER_FRAC
+        if heat_total / heat_cap > heat_edge:
+            depth = min(1.0, (heat_total / heat_cap - heat_edge) / self.HEAT_BUFFER_FRAC)
+            heat_penalty += self.BUFFER_COEF * depth * depth
+        lagrange_heat = max(0.0, heat_violation - self.lagrange_target_slack)
+        heat_penalty += self.heat_load_lambda * lagrange_heat
+        self.heat_load_lambda = float(self._update_lambda(self.heat_load_lambda, lagrange_heat))
+        heat_share = (heat_q / heat_total if heat_total > 0.0
+                      else np.full(self.n_reactors, 1.0 / self.n_reactors))
+        lagrange_penalty_local += heat_penalty * heat_share
+
         # ── Constraint 7: harvest titer floor (per draining reactor) ──────
         spec = self.min_harvest_titer
         titer_violation = np.where(
@@ -1055,6 +1105,8 @@ class FermentationEnv(DisturbanceMixin):
             "reactor_underflow_violation": float(np.max(r_underflow)),
             "harvest_titer_violation": float(np.max(titer_violation)),
             "product_purity_violation": float(purity_shortfall_closed),
+            "heat_load": heat_total,
+            "heat_load_violation": float(heat_violation),
             "clawback": float(clawback),
             "leaked_mass": leaked_mass,
             "total_lagrange_penalty": float(total_lagrange_penalty),
@@ -1099,6 +1151,8 @@ class FermentationEnv(DisturbanceMixin):
         max_reactor_underflow = 0.0
         max_titer_violation = 0.0
         max_purity_violation = 0.0
+        max_heat_violation = 0.0
+        heat_load_peak = 0.0
         clawback_accum = 0.0
         # Violation events: id -> count, depth sum and depth max.
         events = ({}, {}, {})
@@ -1142,6 +1196,8 @@ class FermentationEnv(DisturbanceMixin):
                 "reactor_underflow_violation", 0.0))
             max_titer_violation = max(max_titer_violation, info["harvest_titer_violation"])
             max_purity_violation = max(max_purity_violation, info["product_purity_violation"])
+            max_heat_violation = max(max_heat_violation, info["heat_load_violation"])
+            heat_load_peak = max(heat_load_peak, info["heat_load"])
             clawback_accum += info["clawback"]
             _merge_events(events, info["violation_counts"], info["violation_depth_sum"],
                           info["violation_depth_max"])
@@ -1187,6 +1243,8 @@ class FermentationEnv(DisturbanceMixin):
             "reactor_underflow_violation": float(max_reactor_underflow),
             "harvest_titer_violation": float(max_titer_violation),
             "product_purity_violation": float(max_purity_violation),
+            "heat_load_violation": float(max_heat_violation),
+            "heat_load_peak": float(heat_load_peak),
             "clawback": float(clawback_accum),
             "hard_violation": hard_violation_accum,
             "constraint_violated": constraint_violated_accum,

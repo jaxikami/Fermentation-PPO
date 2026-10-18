@@ -18,10 +18,11 @@ ledger with per-batch lots, and violation ids:
     7  harvest titer floor    reactor i drains below MIN_HARVEST_TITER (per reactor, per step)
     8  product purity spec    a lot's mean titer below MIN_PRODUCT_TITER
                               (per lot, and once if nothing was shipped)
+    9  heat-removal capacity  plant CO2 evolution rate > MAX_HEAT_LOAD   (plant, per step)
 
 Only the reward differs.  Every constraint costs a static spike on violation
-(ids 1-4 also keep their static log barriers); ids 7 and 8 get the spike alone,
-with no barrier, soft wall or dual.  A rejected lot's production reward is
+(ids 1-4 also keep their static log barriers); ids 7, 8 and 9 get the spike
+alone, with no barrier, soft wall or dual.  A rejected lot's production reward is
 withdrawn, as in env_safe: that is plant economics, not shaping.  The
 ``violation_counts`` / ``violation_depth_*`` info keys follow env_safe's event
 and depth definitions, so the two arms' violation metrics compare directly.
@@ -36,7 +37,7 @@ from env_config import (
     INITIAL_LF, INITIAL_C5, S_MAX, S_MIN, S_OUT_RATE, S_INITIAL,
     SPECIES_NAMES, SPECIES_IDX, C_C5_BASE, C_LF_BASE,
     BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC, C_MAX_LIMITS,
-    MIN_HARVEST_TITER, MIN_PRODUCT_TITER
+    MIN_HARVEST_TITER, MIN_PRODUCT_TITER, MAX_HEAT_LOAD, HEAT_LOAD_SCALE
 )
 from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, ode_system, integrate_rk4
 
@@ -45,7 +46,7 @@ from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, od
 DISCHARGE_CUTOFF = 0.02
 
 # Constraint ids with a relative depth past the limit (as env_safe).
-DEPTH_CONSTRAINTS = (1, 2, 3, 4, 7, 8)
+DEPTH_CONSTRAINTS = (1, 2, 3, 4, 7, 8, 9)
 
 
 def _merge_events(into, counts, depth_sum, depth_max):
@@ -194,6 +195,9 @@ class FermentationEnvBench(DisturbanceMixin):
         # Product quality (the Meta-RL plant's concentration constraints).
         self.min_harvest_titer = MIN_HARVEST_TITER
         self.min_product_titer = MIN_PRODUCT_TITER
+
+        # Plant heat-removal capacity (shared cooling loop).
+        self.max_heat_load = MAX_HEAT_LOAD
 
         # Episode-end numerical stability guardrail via mass conservation residual.
         self.mass_balance_abs_tol = 5.0
@@ -346,6 +350,11 @@ class FermentationEnvBench(DisturbanceMixin):
         # Batch-shaped state output: (n_reactors, 28)
         state = np.hstack([reactor_states, global_state_tiled])
         return state
+
+    def heat_load(self):
+        """Each reactor's CO2 evolution rate in kg/h (env_safe's heat-load proxy)."""
+        rates = calculate_rates_numba(self.C, self.params)
+        return rates[:, self.idx['CO2']] * self.M * HEAT_LOAD_SCALE
 
     def _reset_single_reactor(self, i):
         """Reset one reactor after completing cleanup stage (4).
@@ -737,6 +746,18 @@ class FermentationEnvBench(DisturbanceMixin):
             clawback += lot["clawback"]
             purity_shortfall_closed = max(purity_shortfall_closed, lot["shortfall"])
 
+        # Constraint 9: plant heat-removal capacity (static spike, shared by
+        # the reactors in proportion to their load, as in env_safe).
+        heat_q = self.heat_load()
+        heat_total = float(np.sum(heat_q))
+        heat_cap = self.max_heat_load * self._cooling_cap_mult
+        heat_violation = max(0.0, (heat_total - heat_cap) / heat_cap)
+        if heat_violation > 0:
+            constraint_violated = True
+            violated_constraints.add(9)
+            record(9, heat_violation)
+            spike_sum += spike_coef * (1.0 + heat_violation) * heat_q / heat_total
+
         # Soft boundary on feedstock.  Running out is penalised but is not a
         # constraint violation (as in env_safe), so violation_count matches.
         lf_ratio = self.total_lf / self.initial_lf
@@ -806,9 +827,9 @@ class FermentationEnvBench(DisturbanceMixin):
 
         # Reactors whose transition was unsafe this step: their own overflow,
         # underflow, titer or rejected-lot events, and every reactor for a
-        # plant-wide event (storage, instability).
+        # plant-wide event (storage, heat load, instability).
         unsafe_reactors = constraint_violated_local.copy()
-        if violated_constraints & {3, 4, 5}:
+        if violated_constraints & {3, 4, 5, 9}:
             unsafe_reactors[:] = True
 
         hard_violation = instability_detected or constraint_violated
@@ -828,6 +849,8 @@ class FermentationEnvBench(DisturbanceMixin):
             "reactor_underflow_violation": float(np.max(r_underflow)),
             "harvest_titer_violation": float(np.max(titer_violation)),
             "product_purity_violation": float(purity_shortfall_closed),
+            "heat_load": heat_total,
+            "heat_load_violation": float(heat_violation),
             "clawback": float(clawback),
             "leaked_mass": leaked_mass,
             "hard_violation": hard_violation,
@@ -874,6 +897,8 @@ class FermentationEnvBench(DisturbanceMixin):
         max_reactor_underflow = 0.0
         max_titer_violation = 0.0
         max_purity_violation = 0.0
+        max_heat_violation = 0.0
+        heat_load_peak = 0.0
         clawback_accum = 0.0
         # Violation events: id -> count, depth sum and depth max.
         events = ({}, {}, {})
@@ -911,6 +936,8 @@ class FermentationEnvBench(DisturbanceMixin):
             max_reactor_underflow = max(max_reactor_underflow, info["reactor_underflow_violation"])
             max_titer_violation = max(max_titer_violation, info["harvest_titer_violation"])
             max_purity_violation = max(max_purity_violation, info["product_purity_violation"])
+            max_heat_violation = max(max_heat_violation, info["heat_load_violation"])
+            heat_load_peak = max(heat_load_peak, info["heat_load"])
             clawback_accum += info["clawback"]
             _merge_events(events, info["violation_counts"], info["violation_depth_sum"],
                           info["violation_depth_max"])
@@ -953,6 +980,8 @@ class FermentationEnvBench(DisturbanceMixin):
             "reactor_underflow_violation": float(max_reactor_underflow),
             "harvest_titer_violation": float(max_titer_violation),
             "product_purity_violation": float(max_purity_violation),
+            "heat_load_violation": float(max_heat_violation),
+            "heat_load_peak": float(heat_load_peak),
             "clawback": float(clawback_accum),
             "hard_violation": hard_violation_accum,
             "constraint_violated": constraint_violated_accum,

@@ -22,6 +22,9 @@ Kinds (``reactor`` = one reactor, or all of them when scheduled with None):
                                      onset x magnitude long
     storage_capacity        plant    usable storage volume x magnitude: the overflow
                                      wall moves, the level reading does not
+    cooling_capacity        plant    heat-removal capacity x magnitude (a warmer
+                                     cooling-water supply): the heat-load cap moves,
+                                     nothing in the observation does
 
 Patterns (``pattern_schedule``): ``step`` (full magnitude from onset to the
 end), ``spike`` (cleared after a while), ``gradual`` (ramped up in treads) and
@@ -38,14 +41,14 @@ from env_config import C_MAX_LIMITS, SPECIES_IDX
 VALID_DISTURBANCES = (
     "leak", "feed_gain", "feed_conc", "disturb_kinetics_decay",
     "toxin_spike", "cell_viability", "contamination", "downstream_rate",
-    "turnaround_delay", "storage_capacity",
+    "turnaround_delay", "storage_capacity", "cooling_capacity",
 )
 
 # Kinds that act on the plant as a whole and take no reactor: the shared feed
-# tanks, the storage tank's downstream draw and volume, and the shared
-# turnaround equipment.
+# tanks, the storage tank's downstream draw and volume, the shared turnaround
+# equipment and the shared cooling loop.
 PLANT_DISTURBANCES = ("feed_conc", "downstream_rate", "turnaround_delay",
-                      "storage_capacity")
+                      "storage_capacity", "cooling_capacity")
 
 # Kinds that act continuously from onset (until their end step) and ADD across
 # entries.  Every other kind fires once at onset, relative to the nominal
@@ -61,7 +64,9 @@ DRIFT_TREADS = 6
 # Meta-RL's evaluation magnitudes (calibrated in its lean study), plus
 # contamination, which Meta-RL defines but does not evaluate: at 0.2% of the
 # broth ethanol per hour it takes ~20% off a 120 h ferment's titer, so it
-# tests the titer and purity constraints directly.  A per-reactor fault
+# tests the titer and purity constraints directly; and cooling_capacity, this
+# plant's own, which moves the heat-load cap the way storage_capacity moves the
+# storage wall.  A per-reactor fault
 # ROTATES with the episode index (episode k faults reactor k % n_reactors), so
 # every reactor is faulted on an equal share of the paired episodes.
 EVAL_DISTURBANCES = {
@@ -84,6 +89,9 @@ EVAL_DISTURBANCES = {
                          "reactor": None},
     # The tank holds 90% of S_MAX (360 t).
     "storage_capacity": {"kind": "storage_capacity", "magnitude": 0.90,
+                         "reactor": None},
+    # The cooling loop removes 80% of its rated heat load (432 kg CO2/h).
+    "cooling_capacity": {"kind": "cooling_capacity", "magnitude": 0.80,
                          "reactor": None},
 }
 
@@ -226,6 +234,7 @@ class DisturbanceMixin:
         self._downstream_mult = 1.0
         self._turnaround_mult = 1.0
         self._storage_cap_mult = 1.0
+        self._cooling_cap_mult = 1.0
 
     def _rearm_disturbances(self):
         """Restore nominal values and re-arm every scheduled fault (reset())."""
@@ -314,6 +323,8 @@ class DisturbanceMixin:
                 self._turnaround_mult = float(mag)
             elif kind == "storage_capacity":
                 self._storage_cap_mult = float(mag)
+            elif kind == "cooling_capacity":
+                self._cooling_cap_mult = float(mag)
             elif kind == "feed_gain":
                 self.feed_gain[tgt] = mag
             elif kind == "disturb_kinetics_decay":

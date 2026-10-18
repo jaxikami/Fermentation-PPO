@@ -32,7 +32,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-RUN_BASELINE = False
+RUN_BASELINE = True
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 MODEL_PATH = os.path.join(
@@ -99,8 +99,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     viol_eps_100 = [0] * env.n_reactors
     # episodes that breached  95% in reactor i
     viol_eps_95 = [0] * env.n_reactors
-    # episodes that triggered each constraint type (IDs 1–5, 7, 8) at least once
-    all_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 7: 0, 8: 0}
+    # episodes that triggered each constraint type (IDs 1–5, 7, 8, 9) at least once
+    all_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 7: 0, 8: 0, 9: 0}
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -112,8 +112,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         done = False
         ep_reward = 0.0
         ep_hard_violations = 0
-        # Per-violation-type timestep counts for this episode (IDs 1–5, 7, 8)
-        ep_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 7: 0, 8: 0}
+        # Per-violation-type timestep counts for this episode (IDs 1–5, 7, 8, 9)
+        ep_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 7: 0, 8: 0, 9: 0}
 
         # Per-episode trajectory buffers.
         reactor_histories = [{name: [] for name in env.species_names}
@@ -194,6 +194,9 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
                             (flow_ratio * 2.0) - 1.0, -1.0, 1.0)
 
             state, reward, done, info = env.step(noisy_action)
+            # L3 adaptation (Safe PPO only): the plant's alarms and realized balance.
+            if hasattr(agent, 'observe'):
+                agent.observe(state, info)
             step_eth = info.get("eth_harvested", 0.0)
             record_step(info.get("actual_a_reshaped"), step_eth_kg=step_eth)
             ep_reward += np.sum(reward)
@@ -502,6 +505,8 @@ def train():
 
             # 3) Environment step with mapped physical action.
             state, reward, done, info = env.step(action)
+            if not RUN_BASELINE:
+                agent.observe(state, info)
 
             # 2) Store rollout experience (after step so reward is known).
             # The baseline learns from a reshaped transition (value-range

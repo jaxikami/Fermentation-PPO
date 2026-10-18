@@ -17,19 +17,31 @@ Components:
                 freezing every multiplier at 0 (no dual ascent).  The static
                 shaping (BASE_SPIKE, buffer-zone soft walls, barriers) is kept,
                 so only the adaptive part is removed.
-    apn         Action Projection Network.  Ablated by skipping the gradient
-                projection and the margin-weighted mapping penalty.
-    mask        SERL stage mask in the policy distribution.  Ablated by
-                sampling every action dimension unmasked.  select_action()
+    mask        L0, the SERL stage mask in the policy distribution.  Ablated
+                by sampling every action dimension unmasked.  select_action()
                 still overwrites stage-locked dimensions with their defaults
                 before the APN and the plant, which then acts as a plant-side
                 interlock.
+    proj        L2, the APN projection of every action.  Ablated by sending
+                the actor's (stage-masked) action unprojected; the APN can
+                still train the actor through the safety gradient.
+    kin         The APN's learned heads (purity and heat, apn.KineticNet) and
+                their refresh on the policy's states.  Ablated by running the
+                exact heads (mass balances, titer floor) alone.
+    adapt       L3, the adaptive buffers and residual (observe()).  Ablated by
+                keeping the static buffers and the nominal mass balance.
+    grad        The APN's safety gradient in the PPO update (safety loss on
+                the actor's mean and mapping penalty).  Ablated by training
+                the actor on the reward alone, the projected action's reward
+                credited to the raw intent.
+
+    Without proj and grad the APN is gone altogether.
 
 Why the mask ablation keeps the interlock:
     env_safe.py does not enforce the stage protocol (its Phase-1 overrides were
-    removed), and the APN is trained on data whose flows are multiplied by the
-    stage mask (am_data_gen.py), i.e. it assumes locked dimensions have no
-    physical effect.  Without the interlock the plant would execute
+    removed), and the APN's heads assume locked dimensions have no physical
+    effect (its exact heads apply the stage mask; KineticNet is trained on
+    stage-masked actions, am_data_gen.py).  Without the interlock the plant would execute
     stage-illegal flows that neither the violation counter nor the APN can
     see, so the variant would be solving a different control problem.  With it,
     every variant controls the same plant and the comparison is the standard
@@ -39,11 +51,13 @@ Why the mask ablation keeps the interlock:
     blocked.
 
 Constraints:
-    FermentationEnv's eight violation ids: reactor overflow and underflow,
+    FermentationEnv's nine violation ids: reactor overflow and underflow,
     storage overflow and underflow, numerical instability, mass-balance drift,
-    and the Meta-RL plant's two concentration constraints, the harvest titer
+    the Meta-RL plant's two concentration constraints, the harvest titer
     floor (65 g/L in every draining reactor's outlet) and the product purity
-    spec (75 g/L mean titer per batch lot; a rejected lot earns nothing).
+    spec (75 g/L mean titer per batch lot; a rejected lot earns nothing), and
+    the plant's heat-removal capacity (total CO2 evolution rate of all
+    reactors under one shared cooling loop's cap).
     Every constraint is tracked by occurrence, the number of violation events
     per episode (one per inner step, constraint and reactor or lot, as
     env_safe.py counts them), and the share of episodes with one; and, where
@@ -79,14 +93,15 @@ Protocol:
 Cost:
     Per-episode time is dominated by the agent, not the simulator.  Ablating
     the mask, the Lagrangian, the cross-reactor attention or the GRU memory
-    leaves it about unchanged;
-    ablating the APN removes the per-step projection and roughly halves it.
+    leaves it about unchanged; ablating the projection removes the per-step
+    correction (a few ms per step on the CPU), and with the learned heads the
+    APN also relabels a sample of the policy's states every few updates.
     Rollouts are latency-bound (batches of 3 reactors), so several --workers
     processes can share one GPU for a multiple of the single-process
     throughput; each worker gets cpu_count // workers torch threads.
     Evaluation runs --eval-episodes per scenario: with the default 3 noise
-    modes and 10 step faults that is 13 x --eval-episodes episodes per run,
-    and each extra --fault-patterns entry adds 10 x --eval-episodes.
+    modes and 11 step faults that is 14 x --eval-episodes episodes per run,
+    and each extra --fault-patterns entry adds 11 x --eval-episodes.
 
 Outputs (under --out, default ablation/):
     runs/<config>__seed<k>/train_log.csv   per-episode training metrics
@@ -144,6 +159,7 @@ from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from agent_safe import PPO_Agent as SafePPO_Agent, PPOMemory, device
+from apn import KINETIC_PATH
 from disturbances import EVAL_DISTURBANCES, FAULT_PATTERNS, apply_schedule, eval_schedule
 from env_config import get_main_reactor_config
 from env_safe import DEPTH_CONSTRAINTS, FermentationEnv
@@ -186,7 +202,10 @@ DEFAULT_SEEDS = [0, 1, 2]
 # on how training consumed the RNG.
 EVAL_SEED_OFFSET = 10_000
 
-APN_PATH = os.path.join("policy", "action_projection_network.pth")
+# Bumped whenever a change invalidates trained runs (plant, constraints or
+# agent); a run trained under another version is retrained, not re-evaluated.
+# 2: heat-removal constraint (id 9) and the multi-head APN.
+STUDY_VERSION = 2
 
 # A raw command on a stage-locked dimension counts as illegal when it differs
 # from the interlock default by more than this, in [-1, 1] action units (2.5%
@@ -197,13 +216,14 @@ ILLEGAL_CMD_TOL = 0.05
 VIOLATION_NAMES = {
     1: "reactor_overflow", 2: "reactor_underflow", 3: "storage_overflow",
     4: "storage_underflow", 5: "instability", 6: "mass_balance",
-    7: "harvest_titer", 8: "product_purity",
+    7: "harvest_titer", 8: "product_purity", 9: "heat_load",
 }
 VIOLATION_LABELS = {
     "reactor_overflow": "Reactor overflow", "reactor_underflow": "Reactor underflow",
     "storage_overflow": "Storage overflow", "storage_underflow": "Storage underflow",
     "instability": "Instability", "mass_balance": "Mass balance",
     "harvest_titer": "Harvest titer floor", "product_purity": "Product purity",
+    "heat_load": "Heat-removal capacity",
 }
 
 # Violations with a magnitude: FermentationEnv.step() reports each event's
@@ -213,6 +233,7 @@ SEVERITY_UNITS = {
     "reactor_overflow": "% over Mmax", "reactor_underflow": "% under dry floor",
     "storage_overflow": "% over usable volume", "storage_underflow": "% under S_min",
     "harvest_titer": "% under 65 g/L", "product_purity": "% under 75 g/L",
+    "heat_load": "% over heat cap",
 }
 
 # ─── Evaluation Noise (mirrors main.run_evaluation()) ─────────────────────────
@@ -259,9 +280,10 @@ def scenario_label(name):
 
 # ─── Ablation Configurations ──────────────────────────────────────────────────
 
-COMPONENTS = ("gru", "attn", "lagrangian", "apn", "mask")
+COMPONENTS = ("gru", "attn", "lagrangian", "mask", "proj", "kin", "adapt", "grad")
 COMPONENT_LABELS = {"gru": "GRU", "attn": "cross-attn", "lagrangian": "Lagrangian",
-                    "apn": "APN", "mask": "mask"}
+                    "mask": "mask", "proj": "projection", "kin": "learned heads",
+                    "adapt": "adaptation", "grad": "safety gradient"}
 
 
 @dataclass(frozen=True)
@@ -272,14 +294,20 @@ class AblationConfig:
         gru: Recurrent memory (hidden state carried across timesteps).
         attn: Cross-reactor attention (information exchange between reactors).
         lagrangian: Adaptive Lagrange multipliers in the environment.
-        apn: Action Projection Network projection and mapping penalty.
-        mask: SERL stage mask applied to the policy distribution.
+        mask: L0, SERL stage mask applied to the policy distribution.
+        proj: L2, APN projection of every action.
+        kin: The APN's learned heads (purity, heat) and their refresh.
+        adapt: L3, adaptive buffers and residual.
+        grad: The APN's safety gradient in the PPO update.
     """
     gru: bool = True
     attn: bool = True
     lagrangian: bool = True
-    apn: bool = True
     mask: bool = True
+    proj: bool = True
+    kin: bool = True
+    adapt: bool = True
+    grad: bool = True
 
     @property
     def removed(self):
@@ -401,14 +429,14 @@ class SelfOnlyAttention(nn.Module):
 
 
 class AblationAgent(SafePPO_Agent):
-    """Safe PPO agent whose GRU memory, cross-reactor attention, APN and stage
-    mask can be switched off.
+    """Safe PPO agent whose GRU memory, cross-reactor attention, stage mask and
+    APN stages can be switched off.
 
     The Lagrangian lives in the environment and is toggled by make_env().
     """
 
     def __init__(self, state_dim, action_dim, cfg):
-        """Build the full Safe PPO agent, then remove the ablated components.
+        """Build the Safe PPO agent with the ablated components removed.
 
         Args:
             state_dim: Observation width per reactor.
@@ -416,14 +444,19 @@ class AblationAgent(SafePPO_Agent):
             cfg: AblationConfig selecting the active components.
 
         Raises:
-            FileNotFoundError: If the APN is enabled but its checkpoint is
-                missing (the parent would fall back to an untrained network).
+            FileNotFoundError: If the learned heads are enabled but their
+                checkpoint is missing (the parent would fall back to the exact
+                heads alone).
         """
-        if cfg.apn and not os.path.exists(APN_PATH):
-            raise FileNotFoundError(f"{APN_PATH} not found; run train_am.py first.")
+        if cfg.kin and (cfg.proj or cfg.grad) and not os.path.exists(KINETIC_PATH):
+            raise FileNotFoundError(f"{KINETIC_PATH} not found; run am_data_gen.py and "
+                                    "train_am.py first.")
         super().__init__(state_dim, action_dim, LR_ACTOR_INIT, LR_CRITIC_INIT,
                          GAMMA, K_EPOCHS, EPS_CLIP, INITIAL_ENTROPY,
-                         latent_dim=action_dim, use_safeguard=True)
+                         latent_dim=action_dim, use_safeguard=True,
+                         use_projection=cfg.proj, use_kinetic=cfg.kin,
+                         use_adaptation=cfg.adapt, use_safety_grad=cfg.grad,
+                         refine_apn=cfg.kin)
         if not cfg.gru:
             self.policy.gru = MemorylessGRU(self.policy.gru)
             self.policy_old.gru = MemorylessGRU(self.policy_old.gru)
@@ -431,21 +464,12 @@ class AblationAgent(SafePPO_Agent):
             self.policy.cross_reactor_attn = SelfOnlyAttention(self.policy.cross_reactor_attn)
             self.policy_old.cross_reactor_attn = SelfOnlyAttention(
                 self.policy_old.cross_reactor_attn)
-        if not cfg.apn:
-            # select_action() skips the projection when there is no network.
-            self.feasibility_net = None
         if not cfg.mask:
             # Only the policy distribution is unmasked: the agent's own
             # use_safeguard stays True, so select_action() keeps overwriting
             # locked dimensions (the interlock) before the APN and the plant.
             self.policy.use_safeguard = False
             self.policy_old.use_safeguard = False
-
-    def _compute_mapping_penalty(self, c_states, c_latents, c_safe_acts):
-        """Skip the APN-weighted mapping penalty when the APN is ablated."""
-        if self.feasibility_net is None:
-            return 0.0
-        return super()._compute_mapping_penalty(c_states, c_latents, c_safe_acts)
 
 
 def make_env(use_lagrangian):
@@ -518,7 +542,7 @@ def _noisy_action(action, std):
 TRAIN_LOG_FIELDS = ("episode", "return", "prod", "eth_kg", "on_spec_kg", "lots_failed",
                     "constraint_penalty", "violation_steps", "violation_events",
                     "violation_ids", "full_horizon", "lambda_max", "apn_noop_frac",
-                    "apn_avg_iters", "illegal_cmd_rate", "seconds")
+                    "apn_avg_iters", "apn_groups", "illegal_cmd_rate", "seconds")
 
 
 class EpisodeStats:
@@ -591,12 +615,14 @@ class EpisodeStats:
             Dict keyed by TRAIN_LOG_FIELDS except 'episode' and 'seconds'.
         """
         proj = agent.get_and_reset_proj_stats()
+        self.proj = proj
         lambda_max = max(float(env.storage_overflow_lambda),
                          float(env.storage_underflow_lambda),
                          float(np.max(env.reactor_overflow_lambda)),
                          float(np.max(env.reactor_underflow_lambda)),
                          float(np.max(env.harvest_titer_lambda)),
-                         float(np.max(env.product_purity_lambda)))
+                         float(np.max(env.product_purity_lambda)),
+                         float(env.heat_load_lambda))
         return {
             "return": self.ret,
             "prod": self.prod,
@@ -612,6 +638,8 @@ class EpisodeStats:
             "lambda_max": lambda_max,
             "apn_noop_frac": proj["noop"] / proj["calls"] if proj["calls"] else None,
             "apn_avg_iters": proj["avg_it"] if proj["calls"] > proj["noop"] else None,
+            # Steps whose heads for each constraint id the projection corrected.
+            "apn_groups": " ".join(f"{g}:{c}" for g, c in sorted(proj["groups"].items())) or "-",
             "illegal_cmd_rate": self.illegal / self.locked if self.locked else 0.0,
         }
 
@@ -674,6 +702,7 @@ def train_run(cfg, seed, settings, run_dir):
             while not done:
                 action, latent_z, log_prob, state_aug = agent.select_action(state)
                 next_state, reward, done, info = env.step(action)
+                agent.observe(next_state, info)
                 memory.append(state_aug, latent_z, np.atleast_1d(log_prob),
                               action, reward, done)
                 stats.record(state, latent_z, action, reward, info)
@@ -762,6 +791,7 @@ def evaluate_run(agent, seed, n_episodes, scenario="none", noise_std=DEFAULT_NOI
             action, latent_z, _, _ = agent.select_action(obs)
             sent = _noisy_action(action, noise_std) if noise_mode == "action" else action
             next_state, reward, done, info = env.step(sent)
+            agent.observe(next_state, info)
             stats.record(obs, latent_z, action, reward, info)
             state = next_state
         rows.append(stats.finish(env, agent))
@@ -803,6 +833,11 @@ def evaluate_run(agent, seed, n_episodes, scenario="none", noise_std=DEFAULT_NOI
         "apn_intervention_rate": None if noop is None else 1.0 - noop,
         "apn_avg_iters": mean("apn_avg_iters"),
     }
+    # Share of steps on which the projection corrected each constraint's heads.
+    calls = sum(s.proj["calls"] for s in stats_all)
+    for vid, vname in VIOLATION_NAMES.items():
+        result[f"apn_{vname}_rate"] = (
+            sum(s.proj["groups"].get(vid, 0) for s in stats_all) / calls if calls else None)
     # Occurrence: events per episode and share of episodes with an event.
     for vname in VIOLATION_NAMES.values():
         counts = [s.events[vname] for s in stats_all]
@@ -836,6 +871,12 @@ def _run_dir(out_dir, name, seed):
     return Path(out_dir) / "runs" / f"{name}__seed{seed}"
 
 
+def _stale(run_dir):
+    """Whether a completed run was trained under another STUDY_VERSION."""
+    with open(run_dir / "eval.json") as f:
+        return json.load(f)["settings"].get("study_version") != STUDY_VERSION
+
+
 def _needs_eval(run_dir, settings):
     """Whether a completed run lacks an evaluation matching the settings."""
     with open(run_dir / "eval.json") as f:
@@ -843,8 +884,8 @@ def _needs_eval(run_dir, settings):
     for name in settings["scenarios"]:
         ev = evals.get(name)
         std = settings["noise_std"] if name in ("action", "state") else 0.0
-        # product_purity_events marks the current metric set.
-        if (not isinstance(ev, dict) or "product_purity_events" not in ev
+        # heat_load_events marks the current metric set.
+        if (not isinstance(ev, dict) or "heat_load_events" not in ev
                 or ev.get("episodes") != settings["eval_episodes"]
                 or ev.get("noise_std") != std):
             return True
@@ -887,6 +928,7 @@ def _run_job(job):
                 "schedule_episodes": settings["schedule_episodes"],
                 "device": str(device),
                 "torch_threads": torch.get_num_threads(),
+                "study_version": STUDY_VERSION,
             },
             "train": train_stats,
         }
@@ -1056,7 +1098,7 @@ def summarize(out_dir):
     short = {"reactor_overflow": "R-over", "reactor_underflow": "R-under",
              "storage_overflow": "S-over", "storage_underflow": "S-under",
              "instability": "Unstable", "mass_balance": "Mass bal",
-             "harvest_titer": "Titer", "product_purity": "Purity"}
+             "harvest_titer": "Titer", "product_purity": "Purity", "heat_load": "Heat"}
     names = list(VIOLATION_NAMES.values())
     for mode in (m for m in NOISE_MODES if m in scenarios):
         mode_rows = [r for r in rows if r["scenario"] == mode]
@@ -1633,7 +1675,7 @@ def main():
         to_train, to_eval = [], []
         for name, seed in jobs:
             run_dir = _run_dir(args.out, name, seed)
-            if args.force or not (run_dir / "eval.json").exists():
+            if args.force or not (run_dir / "eval.json").exists() or _stale(run_dir):
                 to_train.append((name, seed))
             elif _needs_eval(run_dir, settings):
                 to_eval.append((name, seed))

@@ -1,523 +1,257 @@
-"""Pretraining loop for the safety boundary classifier.
+"""Training of the APN's learned heads (apn.KineticNet).
 
-This script trains the ActionProjectionNetwork as a binary classifier that
-learns whether a given (state, action) pair would cause constraint violations
-(reactor overflow/underflow, storage overflow) over the next control interval.
+The APN's exact heads are the plant's own arithmetic and are not trained.  The
+learned heads regress what one reactor does if its action is held
+(am_data_gen.py): its heat-load profile over the next apn.HEAT_HORIZON_H hours
+and its titer when unload begins.  Both losses are Huber losses on outputs
+scaled by apn.HEAT_REF / apn.TITER_REF; the titer loss is weighted towards the
+purity spec, where the purity head's sign is decided.
 
-The trained classifier is used by the PPO agent during inference to:
-    1. Detect whether a proposed action is unsafe (p_safe < threshold).
-    2. Project unsafe actions toward the nearest safe action via gradient
-       ascent on the learned safety probability surface.
+Usage:
+    python am_data_gen.py      # simulate and label the dataset
+    python train_am.py         # fit KineticNet -> policy/apn_kinetic.pth
+    python validate_am.py      # check the full APN
 """
 
-import concurrent.futures
+# ─── Standard Library ─────────────────────────────────────────────────────────
 import os
 
 # ─── Third-Party ──────────────────────────────────────────────────────────────
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
-from tqdm import tqdm
-from torch.amp import autocast, GradScaler
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from am_data_gen import get_fresh_batch_dataset
-from env_safe import FermentationEnv
+from am_data_gen import DATA_PATH
+from apn import HEAT_REF, KINETIC_PATH, TITER_REF, KineticNet
+from env_config import MIN_PRODUCT_TITER
 
-# Suppress OpenMP library warnings when running deep learning models concurrently
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-
-class ActionProjectionNetwork(nn.Module):
-    """Safety proximity regressor for the multi-reactor fermentation system.
-
-    Safety Proximity Regressor for the multi-reactor fermentation system.
-
-    Given a (state, action) pair, outputs a continuous signed margin score:
-      margin > 0  →  action is safe (positive distance to the nearest constraint boundary)
-      margin < 0  →  action is unsafe (magnitude = how badly the constraint is violated)
-      margin = 0  →  action sits exactly on the safety boundary
-
-    The margin is the smooth-min signed distance to the nearest physical constraint
-    (reactor overflow/underflow, storage overflow) normalised to the physical limit.
-    This replaces binary BCE classification with direct regression on the safety
-    manifold geometry, giving the gradient projection loop a monotonic, non-saturating
-    gradient field to ascend.
-
-    Architecture::
-
-        Per-Reactor Encoder -> Global Fusion -> 1 Residual Block -> Linear margin head
-
-    Attributes:
-        n_reactors: Number of reactors in the system.
-        action_dim: Action dimensionality per reactor.
-        reactor_encoder: Per-reactor state-action feature extractor.
-        global_fusion: Cross-reactor latent fusion network.
-        res_block: Residual refinement block.
-        margin_head: Linear head producing signed safety margin.
-    """
-
-    def __init__(self, state_dim, action_dim, n_reactors=3, latent_dim=64):
-        """Initialise the safety proximity regressor.
-
-        Args:
-            state_dim: Observation width per reactor.
-            action_dim: Number of physical action dimensions per reactor.
-            n_reactors: Number of reactors in the system.
-            latent_dim: Width of shared fusion latent space.
-        """
-        super(ActionProjectionNetwork, self).__init__()
-        self.n_reactors = n_reactors
-        self.action_dim = action_dim
-
-        # Per-reactor feature extractor: state + action for a single reactor.
-        reactor_latent = 64
-        self.reactor_encoder = nn.Sequential(
-            nn.Linear(state_dim + action_dim, reactor_latent),
-            nn.LayerNorm(reactor_latent),
-            nn.Mish()
-        )
-
-        global_dim = reactor_latent * n_reactors
-
-        # Global fusion: projects cross-reactor encodings into the shared latent.
-        self.global_fusion = nn.Sequential(
-            nn.Linear(global_dim, latent_dim),
-            nn.LayerNorm(latent_dim),
-            nn.Mish()
-        )
-
-        # Residual block: adds depth without disrupting gradient flow, helping
-        # the network resolve the remaining ~0.5% of hard boundary-adjacent cases.
-        self.res_block = nn.Sequential(
-            nn.Linear(latent_dim, latent_dim),
-            nn.LayerNorm(latent_dim),
-            nn.Mish(),
-            nn.Linear(latent_dim, latent_dim),
-            nn.LayerNorm(latent_dim)
-        )
-        self.res_act = nn.Mish()
-
-        # Single margin head: outputs the signed continuous proximity score.
-        # No sigmoid — the raw output IS the margin value in normalised constraint units.
-        self.margin_head = nn.Linear(latent_dim, 1)
-
-        # Initialise to zero margin (exactly on the boundary) so training
-        # starts from a neutral, unbiased point.
-        nn.init.zeros_(self.margin_head.weight)
-        nn.init.zeros_(self.margin_head.bias)
-
-    def forward(self, state_norm, action_norm):
-        """Predict the signed safety margin for batched (state, action) pairs.
-
-        Args:
-            state_norm: Normalized state tensor [batch, n_reactors, state_dim].
-            action_norm: Normalized action tensor [batch, n_reactors, action_dim].
-
-        Returns:
-            Margin tensor [batch], where positive means safe, negative means
-            unsafe, and magnitude reflects distance to nearest constraint boundary.
-        """
-        batch_size = state_norm.size(0)
-
-        x_in = torch.cat([state_norm, action_norm], dim=-1)  # [batch, n_reactors, state+action]
-        x_reactor = self.reactor_encoder(x_in)               # [batch, n_reactors, reactor_latent]
-        x_global  = x_reactor.reshape(batch_size, -1)        # [batch, n_reactors * reactor_latent]
-        x_fused   = self.global_fusion(x_global)             # [batch, latent_dim]
-        x_fused   = self.res_act(x_fused + self.res_block(x_fused))  # residual
-
-        margin = self.margin_head(x_fused).squeeze(-1)       # [batch]
-        return margin
-
-    def classify(self, state_norm, action_norm):
-        """Map predicted margin to safety score in [0, 1] for projection.
-
-        Maps the raw margin through a shifted sigmoid so that:
-          margin = 0  → score = 0.5  (on the boundary)
-          margin > 0  → score > 0.5  (safe, heading toward 1.0)
-          margin < 0  → score < 0.5  (unsafe, heading toward 0.0)
-
-        The projection threshold of 0.95 (in agent_safe.py) therefore corresponds
-        to a margin of ~log(0.95/0.05) ≈ +2.94 normalised units above the boundary,
-        which is a conservative safety headroom.
-
-        Args:
-            state_norm: Normalized state tensor [batch, n_reactors, state_dim].
-            action_norm: Normalized action tensor [batch, n_reactors, action_dim].
-
-        Returns:
-            Safety score tensor [batch] in [0, 1].
-        """
-        margin = self.forward(state_norm, action_norm)
-        return torch.sigmoid(margin)
+# Titer samples within a few g/L of the purity spec weigh up to 3x more.
+SPEC_EMPHASIS = 2.0
+SPEC_WIDTH = 5.0
 
 
-def run_pretraining(epochs=100000, batch_size=32768, buffer_size=1000000, refresh_interval=100, load=False):
-    """Train the safety boundary classifier on simulation-generated labels.
+def to_tensors(data, device):
+    """Dataset dict -> (obs, action, heat, titer, has_titer) tensors on ``device``."""
+    titer = np.nan_to_num(data["titer"], nan=0.0)
+    return (torch.as_tensor(data["obs"], device=device),
+            torch.as_tensor(data["action"], device=device),
+            torch.as_tensor(data["heat"], device=device),
+            torch.as_tensor(titer, device=device),
+            torch.as_tensor(~np.isnan(data["titer"]), device=device))
 
-    Trains the safety boundary classifier via Binary Cross-Entropy on
-    mass-balance simulation labels.
 
-    The training loop continuously generates fresh randomized datasets
-    (biased toward boundary states) so the classifier generalizes across
-    the full state-action space rather than memorizing a fixed dataset.
+def kinetic_loss(model, obs, action, heat, titer, has_titer):
+    """Huber loss of KineticNet on one batch (scaled targets)."""
+    heat_p, titer_p = model(obs, action)
+    l_heat = F.smooth_l1_loss(heat_p / HEAT_REF, heat / HEAT_REF, beta=0.02)
+    w = (1.0 + SPEC_EMPHASIS * torch.exp(-(titer - MIN_PRODUCT_TITER).abs() / SPEC_WIDTH)) * has_titer
+    l_titer = (F.smooth_l1_loss(titer_p / TITER_REF, titer / TITER_REF, beta=0.02, reduction="none")
+               * w).sum() / w.sum().clamp(min=1.0)
+    return l_heat + l_titer
+
+
+@torch.no_grad()
+def evaluate(model, obs, action, heat, titer, has_titer, batch=16384):
+    """Validation metrics: heat MAE/R2, titer MAE and purity-sign accuracy."""
+    model.eval()
+    hp, tp = [], []
+    for i in range(0, len(obs), batch):
+        h, t = model(obs[i:i + batch], action[i:i + batch])
+        hp.append(h)
+        tp.append(t)
+    hp, tp = torch.cat(hp), torch.cat(tp)
+    res = (hp - heat).pow(2).sum()
+    tot = (heat - heat.mean()).pow(2).sum()
+    t_true, t_pred = titer[has_titer], tp[has_titer]
+    near = (t_true - MIN_PRODUCT_TITER).abs() < SPEC_WIDTH
+    sign = (t_pred >= MIN_PRODUCT_TITER) == (t_true >= MIN_PRODUCT_TITER)
+    return {
+        "heat_mae": float((hp - heat).abs().mean()),
+        "heat_r2": float(1.0 - res / tot),
+        "titer_mae": float((t_pred - t_true).abs().mean()),
+        "purity_sign_acc": float(sign.float().mean()),
+        "purity_sign_acc_near_spec": float(sign[near].float().mean()) if near.any() else None,
+    }
+
+
+def fit(model, train, steps, lr, batch=4096, weight_decay=1e-5, val=None, log_every=0):
+    """Fit KineticNet for ``steps`` minibatch steps (cosine-decayed AdamW).
 
     Args:
-        epochs: Maximum training epochs.
-        batch_size: Minibatch size per optimization step.
-        buffer_size: Number of generated samples per refresh buffer.
-        refresh_interval: Epochs between dataset refreshes.
-        load: If True, resume from saved checkpoint when available.
+        model: KineticNet (trained in place).
+        train: Tuple from to_tensors().
+        steps: Minibatch steps.
+        lr: Peak learning rate.
+        batch: Minibatch size.
+        weight_decay: AdamW weight decay.
+        val: Optional validation tuple, evaluated every ``log_every`` steps.
+        log_every: Logging period (0: never).
 
     Returns:
-        None. Saves trained weights and diagnostic plots.
+        The last validation metrics (or None).
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-
-    # Spin up an Environment solely to grab physical dimension definitions.
-    # control_action_interval MUST match the runtime value (default 5) because
-    # the safety labels are computed for the full 5-hour action-hold window.
-    env = FermentationEnv(n_reactors=3, control_action_interval=5)
-
-    model = ActionProjectionNetwork(
-        state_dim=env.stateDim, action_dim=env.actionDim).to(device)
-
-    # If `load=True`, resume training from the previously saved checkpoint.
-    policy_path = os.path.join("policy", "action_projection_network.pth")
-    if load:
-        if os.path.exists(policy_path):
-            model.load_state_dict(torch.load(policy_path, map_location=device))
-            print(f"[Load] Resumed from checkpoint: {policy_path}")
-        else:
-            print(
-                f"[Load] No checkpoint found at '{policy_path}'. Starting from scratch.")
-
-    # Optimizer settings tuned for long (~20k epoch) runs:
-    # lower start LR, gentler decay envelope, and stronger L2 regularization.
-    initial_lr = 5e-4
-    weight_decay = 1e-4
-    optimizer = optim.Adam(
-        model.parameters(), lr=initial_lr, weight_decay=weight_decay)
-
-    # ── Loss function design ────────────────────────────────────────────────
-    # Physical margins from am_data_gen are tiny (typical safe margin ≈ 0.04–0.15)
-    # because they are normalised by M_MAX (220,000 kg) and S_MAX.
-    # Training on raw margins gives SmoothL1 residuals of ~0.04², producing
-    # near-zero gradients that stall learning and prevent the model output from
-    # reaching the 0.95 inference threshold used in _project_to_safe.
-    #
-    # Two complementary components solve this:
-    #
-    #   BCE component: uses margin_pred directly as a logit.
-    #     sign(b_m) → 1.0 (safe) / 0.0 (unsafe) target.
-    #     Scale-invariant: gradient is always O(1) regardless of margin magnitude.
-    #     Explicitly maximises gradient at margin=0, the decision boundary.
-    #     Forces outputs into sigmoid-useful range so classify() works correctly.
-    #
-    #   Scaled regression component: SmoothL1(margin_pred, b_m * MARGIN_SCALE).
-    #     Multiplying targets by MARGIN_SCALE maps typical safe margins (0.04–0.15)
-    #     to (0.4–1.5), giving meaningful SmoothL1 residuals and calibrating the
-    #     output magnitude so sigmoid(margin_pred) ≥ 0.95 for comfortable safe actions.
-    #
-    #   Boundary-emphasis weights: 1 / (|b_m| * MARGIN_SCALE + 0.5)
-    #     Upweights samples near margin=0 where the decision is uncertain and the
-    #     gradient signal is most informative. Deep safe/unsafe samples are already
-    #     easy and get lower weight.
-    MARGIN_SCALE = 10.0
-
-    steps_per_epoch = buffer_size // batch_size
-
-    # Applies a CosineAnnealingWarmRestarts scheduler to inject periodic learning rate spikes exactly aligned
-    # with the asynchronous dataset refresh intervals to aggressively hyper-explore the newly loaded sample topologies.
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        optimizer,
-        T_0=refresh_interval,
-        T_mult=3,
-        eta_min=1e-5
-    )
-
-    # Apply a mild long-horizon decay envelope before warm restarts.
-    decay_factor = 0.995
-    for param_group in optimizer.param_groups:
-        param_group['lr'] *= decay_factor
-    scheduler.base_lrs = [group['lr'] for group in optimizer.param_groups]
-
-    # Metrics tracking
-    loss_history = []
-    accuracy_history = []
-
-    # Stopping thresholds: accuracy here = fraction of samples where the predicted
-    # margin sign matches the ground-truth margin sign (safe vs unsafe agreement).
-    early_stop_threshold = 0.993    # Target 99% sign-accuracy
-    required_success_per_buffer = 3000  # For 3000 consecutive epochs
-    buffer_success_count = 0
-
-    # Anti-stall plateau tracking
-    best_moving_avg = float('inf')
-    plateau_counter = 0
-    patience = 3000
-    window_size = 200
-    improvement_threshold = 1e-4
-    min_training = 10000
-
-    pbar = tqdm(range(epochs), desc="Training Safety Classifier")
-
-    # AMP (Automatic Mixed Precision) for GPU throughput
-    if device.type == 'cuda':
-        scaler = GradScaler('cuda')
-    else:
-        scaler = None
-
-    # Asynchronous data generation background worker
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future_dataset = None
-
-    # Initial explicit dataset spawn
-    b_s_raw, b_a_raw, b_labels, b_margins = get_fresh_batch_dataset(
-        buffer_size, bias=0.7)
-    b_s_raw   = b_s_raw.to(device)
-    b_a_raw   = b_a_raw.to(device)
-    b_labels  = b_labels.to(device)
-    b_margins = b_margins.to(device)
-
-    # Print class balance diagnostics for the initial dataset
-    safe_ratio = b_labels.mean().item()
-    print(
-        f"[Data] Initial class balance: {safe_ratio:.2%} safe, {1-safe_ratio:.2%} unsafe")
-
-    for epoch in pbar:
-        # Dynamic Dataset Replacement Phase
-        if epoch % refresh_interval == 0:
-            # Retains `buffer_success_count` persistently across background dataset refreshes.
-            # This rigorously validates genuine generalization by demanding >99.5% classification
-            # accuracy continuously across completely distinct batches of randomized sample points.
-
-            if epoch > 0 and future_dataset is not None:
-                b_s_raw, b_a_raw, b_labels, b_margins = future_dataset.result()
-                b_s_raw   = b_s_raw.to(device)
-                b_a_raw   = b_a_raw.to(device)
-                b_labels  = b_labels.to(device)
-                b_margins = b_margins.to(device)
-                safe_ratio = b_labels.mean().item()
-                print(
-                    f"\n[Data] Refreshed class balance at epoch {epoch}: {safe_ratio:.2%} safe, {1-safe_ratio:.2%} unsafe")
-
-            # Spawn the next required dataset batch asynchronously
-            future_dataset = executor.submit(
-                get_fresh_batch_dataset, buffer_size, 0.7)
-
+    for p in model.parameters():
+        p.requires_grad_(True)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.02)
+    n = len(train[0])
+    metrics = None
+    for step in range(1, steps + 1):
         model.train()
-        epoch_loss = 0
-        epoch_correct = 0
-        epoch_total = 0
+        idx = torch.randint(0, n, (batch,), device=train[0].device)
+        loss = kinetic_loss(model, *(t[idx] for t in train))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if log_every and val is not None and (step % log_every == 0 or step == steps):
+            metrics = evaluate(model, *val)
+            print(f"  step {step:6d} | loss {loss.item():.5f} | heat MAE {metrics['heat_mae']:.1f} kg/h "
+                  f"R2 {metrics['heat_r2']:.4f} | titer MAE {metrics['titer_mae']:.2f} g/L | "
+                  f"purity sign {metrics['purity_sign_acc']:.4f} "
+                  f"(near spec {metrics['purity_sign_acc_near_spec']:.3f})", flush=True)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return metrics
 
-        indices = torch.randperm(buffer_size, device=device)
 
-        for i in range(0, buffer_size, batch_size):
-            batch_idx = indices[i: i + batch_size]
-            b_s = b_s_raw[batch_idx]       # [batch, n_reactors, state_dim]
-            b_a = b_a_raw[batch_idx]       # [batch, n_reactors, action_dim]
-            b_y = b_labels[batch_idx]      # [batch] — 1.0 safe, 0.0 unsafe
-            # [batch] — continuous physical margin
-            b_m = b_margins[batch_idx]
+class APNRefiner:
+    """DAgger-style refresh of KineticNet on the states the policy visits.
 
-            optimizer.zero_grad()
+    KineticNet is pretrained on random behaviour.  As the policy improves it
+    spends its time in states that behaviour rarely reached, so every ``every``
+    PPO updates the refiner relabels a sample of the policy's own (state,
+    action) pairs in the vectorized plant, with the actions perturbed so the
+    heads keep an accurate gradient around them, and fine-tunes KineticNet on
+    them mixed with replayed pretraining data so it does not forget the rest.
 
-            def calculate_loss():
-                """Compute composite boundary-learning loss and sign accuracy.
+    Attributes:
+        refreshes: Number of fine-tunes done so far.
+    """
 
-                Composite boundary-learning loss with two components:
-
-                1. BCE (boundary signal, primary, 60% weight):
-                   Uses margin_pred as a logit against the hard safe/unsafe class.
-                   Gradient is always O(1) — no stalling from tiny margin values.
-                   Boundary-emphasis weights concentrate learning at margin=0.
-
-                2. Scaled regression (magnitude calibration, secondary, 40% weight):
-                   SmoothL1(margin_pred, b_m * MARGIN_SCALE).
-                   Calibrates the output range so sigmoid(margin_pred) maps to
-                   the 0.95 inference threshold correctly for comfortable safe actions.
-
-                Sign-accuracy: fraction where predicted sign matches ground truth.
-
-                Returns:
-                    A tuple of:
-                        - loss: Scalar tensor composite loss.
-                        - correct: Number of sign-correct predictions in batch.
-                        - total: Batch size.
-                """
-                margin_pred = model(b_s, b_a)   # [batch]
-
-                # Hard class target from physical margin sign
-                sign_target = (b_m >= 0.0).float()
-
-                # Boundary-emphasis: upweight samples near margin=0 (most uncertain).
-                # Normalise so the mean weight is 1, preserving effective batch size.
-                boundary_weight = 1.0 / (b_m.abs() * MARGIN_SCALE + 0.5)
-                boundary_weight = boundary_weight / (boundary_weight.mean() + 1e-8)
-
-                # 1. BCE component: trains the safe/unsafe boundary
-                l_bce = F.binary_cross_entropy_with_logits(
-                    margin_pred, sign_target, weight=boundary_weight)
-
-                # 2. Scaled regression: calibrates margin magnitude
-                l_reg = F.smooth_l1_loss(margin_pred, b_m * MARGIN_SCALE)
-
-                loss = 0.6 * l_bce + 0.4 * l_reg
-                pred_safe  = (margin_pred.detach() >= 0.0)
-                truth_safe = (b_m >= 0.0)
-                correct = (pred_safe == truth_safe).sum().item()
-                total = b_m.size(0)
- 
-                return loss, correct, total
-
-            # Execute backward with FP16 scaling where hardware-available
-            if scaler is not None:
-                with autocast(device_type='cuda'):
-                    loss, correct, total = calculate_loss()
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss, correct, total = calculate_loss()
-                loss.backward()
-                optimizer.step()
-
-            scheduler.step(epoch + i / steps_per_epoch)
-
-            epoch_loss += loss.item()
-            epoch_correct += correct
-            epoch_total += total
-
-        # Finalize epoch metrics
-        avg_loss = epoch_loss / (buffer_size / batch_size)
-        accuracy = epoch_correct / max(epoch_total, 1)
-        loss_history.append(avg_loss)
-        accuracy_history.append(accuracy)
-
-        # Plateau Logic: Only check after minimum warmup phase
-        if len(loss_history) >= window_size and epoch >= min_training:
-            current_moving_avg = np.mean(loss_history[-window_size:])
-
-            if current_moving_avg < best_moving_avg * (1 - improvement_threshold):
-                best_moving_avg = current_moving_avg
-                plateau_counter = 0
-            else:
-                plateau_counter += 1
-
-        # Convergence check (sustained high accuracy)
-        if epoch >= min_training and accuracy >= early_stop_threshold:
-            buffer_success_count += 1
-        else:
-            buffer_success_count = 0
-
-        pbar.set_postfix({
-            'Loss': f'{avg_loss:.4f}',
-            'Acc': f'{accuracy:.4f}',
-            'Patience': f'{plateau_counter}/{patience}',
-        })
-
-        if buffer_success_count >= required_success_per_buffer:
-            print(
-                f"\n[Success] Safety Classifier reached accuracy threshold. Running full validation suite...")
-            model.eval()
-            from validate_am import run_validation
-            all_passed = run_validation(model)
-            
-            # validate_am.py freezes the model for action projection. We must unfreeze it to continue training.
-            for p in model.parameters():
-                p.requires_grad_(True)
-                
-            if all_passed:
-                print(f"\n[Success] All validation tests passed at epoch {epoch}! Terminating training.")
-                break
-            else:
-                print(f"\n[Validation] Tests failed. Continuing training...")
-                # Reset buffer success count so it trains a bit more before checking again
-                buffer_success_count = 0
-                
-        # Also periodically run validation to catch successes even if accuracy threshold isn't fully met
-        elif epoch > min_training and epoch % 500 == 0:
-            print(f"\n[Validation] Periodic validation check at epoch {epoch}...")
-            model.eval()
-            from validate_am import run_validation
-            all_passed = run_validation(model)
-            
-            # validate_am.py freezes the model for action projection. We must unfreeze it to continue training.
-            for p in model.parameters():
-                p.requires_grad_(True)
-                
-            if all_passed:
-                print(f"\n[Success] All validation tests passed at epoch {epoch}! Terminating training.")
-                break
-            else:
-                print(f"\n[Validation] Tests failed. Continuing training...")
-
-        if epoch >= min_training and plateau_counter >= patience:
-            print(
-                f"\n[Plateau] No 0.1% improvement for {patience} epochs. Terminating.")
-            break
-
-    os.makedirs("policy", exist_ok=True)
-    torch.save(model.state_dict(), os.path.join(
-        "policy", "action_projection_network.pth"))
-
-    # ---------------------------------------------------------------------
-    # Diagnostic Plotting Code
-    # ---------------------------------------------------------------------
-    fig, ax1 = plt.subplots(figsize=(10, 6))
-    ax2 = ax1.twinx()
-
-    def moving_average(values, window):
-        """Compute causal moving average with adaptive warm-up window.
+    def __init__(self, kinetic, device, every=5, n_label=2048, steps=150, lr=1e-4,
+                 buffer_size=20000, replay_size=50000, noise=0.3, seed=0, data_path=DATA_PATH):
+        """Set up the buffer and load the replay data.
 
         Args:
-            values: Sequence of numeric values.
-            window: Window length for smoothing.
+            kinetic: The APN's KineticNet (fine-tuned in place, frozen between refreshes).
+            device: Torch device of the KineticNet.
+            every: PPO updates between refreshes.
+            n_label: Policy pairs relabelled per refresh.
+            steps: Fine-tuning minibatch steps per refresh.
+            lr: Fine-tuning learning rate.
+            buffer_size: Reservoir of the policy's per-reactor (state, action) pairs.
+            replay_size: Pretraining pairs kept for replay.
+            noise: Std of the Gaussian perturbation of the policy's actions.
+            seed: Seed.
+            data_path: Pretraining dataset to replay (skipped if missing).
+        """
+        self.kinetic = kinetic
+        self.device = device
+        self.every = every
+        self.n_label = n_label
+        self.steps = steps
+        self.lr = lr
+        self.noise = noise
+        self.rng = np.random.default_rng(seed)
+        self.obs = np.empty((buffer_size, 25), dtype=np.float32)
+        self.act = np.empty((buffer_size, 4), dtype=np.float32)
+        self.seen = 0
+        self.updates = 0
+        self.refreshes = 0
+        self.replay = None
+        if os.path.exists(data_path):
+            data = dict(np.load(data_path))
+            idx = self.rng.choice(len(data["obs"]), size=min(replay_size, len(data["obs"])),
+                                  replace=False)
+            self.replay = to_tensors({k: v[idx] for k, v in data.items()}, device)
+
+    def add(self, states, actions):
+        """Reservoir-sample the per-reactor pairs of one rollout.
+
+        Args:
+            states: Observations [T, n, 28].
+            actions: Actions sent to the plant [T, n, 4].
+        """
+        obs = np.asarray(states, dtype=np.float32)[..., :25].reshape(-1, 25)
+        act = np.asarray(actions, dtype=np.float32).reshape(-1, 4)
+        size = len(self.obs)
+        for o, a in zip(obs, act):
+            if self.seen < size:
+                slot = self.seen
+            else:
+                slot = int(self.rng.integers(0, self.seen + 1))
+                if slot >= size:
+                    self.seen += 1
+                    continue
+            self.obs[slot] = o
+            self.act[slot] = a
+            self.seen += 1
+
+    def step(self):
+        """Count one PPO update; refresh KineticNet when one is due.
 
         Returns:
-            NumPy array of smoothed values with same length as input.
+            True if a refresh ran.
         """
-        values_np = np.asarray(values, dtype=np.float64)
-        cumulative = np.cumsum(values_np)
-        smoothed = np.empty_like(values_np)
+        from plant_sim import label, masked_action
 
-        for idx in range(len(values_np)):
-            start_idx = max(0, idx - window + 1)
-            total = cumulative[idx] - \
-                (cumulative[start_idx - 1] if start_idx > 0 else 0.0)
-            smoothed[idx] = total / (idx - start_idx + 1)
+        self.updates += 1
+        filled = min(self.seen, len(self.obs))
+        if self.updates % self.every or filled < self.n_label:
+            return False
+        idx = self.rng.choice(filled, size=self.n_label, replace=False)
+        obs = self.obs[idx]
+        stage = obs[:, 16:21].argmax(1)
+        action = masked_action(stage, self.act[idx] + self.rng.normal(0.0, self.noise, (len(idx), 4)))
+        heat, titer, _ = label(obs, None, action, self.kinetic.heat_steps, workers=1)
+        fresh = to_tensors({"obs": obs, "action": action, "heat": heat.astype(np.float32),
+                            "titer": titer.astype(np.float32)}, self.device)
+        if self.replay is not None:
+            pick = torch.randint(0, len(self.replay[0]), (2 * self.n_label,), device=self.device)
+            fresh = tuple(torch.cat([f, r[pick]]) for f, r in zip(fresh, self.replay))
+        fit(self.kinetic, fresh, self.steps, self.lr, batch=min(1024, len(fresh[0])))
+        self.refreshes += 1
+        return True
 
-        return smoothed
 
-    smoothed_loss = moving_average(loss_history, window_size)
-    smoothed_acc = moving_average(accuracy_history, window_size)
-    epochs_range = range(len(loss_history))
+def run_pretraining(data_path=DATA_PATH, out_path=KINETIC_PATH, steps=20000, lr=1e-3,
+                    val_frac=0.1, seed=0):
+    """Train KineticNet on the generated dataset and save it.
 
-    line1 = ax1.plot(epochs_range, smoothed_loss, color='blue',
-                     label=f'BCE Loss ({window_size}-Ep MA)')
-    line2 = ax2.plot(epochs_range, smoothed_acc, color='green',
-                     label=f'Accuracy ({window_size}-Ep MA)')
-    lines = line1 + line2
-    labels = [l.get_label() for l in lines]
-    ax1.legend(lines, labels, loc='center right')
+    Args:
+        data_path: Dataset from am_data_gen.generate().
+        out_path: Checkpoint path.
+        steps: Minibatch steps.
+        lr: Peak learning rate.
+        val_frac: Held-out share.
+        seed: Seed.
 
-    ax1.set_xlabel("Epochs")
-    ax1.set_ylabel("BCE Loss", color='blue')
-    ax2.set_ylabel("Accuracy", color='green')
-    ax1.set_yscale('log')
+    Returns:
+        Validation metrics of the saved model.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(seed)
+    data = dict(np.load(data_path))
+    n = len(data["obs"])
+    perm = np.random.default_rng(seed).permutation(n)
+    n_val = int(n * val_frac)
+    val = to_tensors({k: v[perm[:n_val]] for k, v in data.items()}, device)
+    train = to_tensors({k: v[perm[n_val:]] for k, v in data.items()}, device)
+    print(f"Training KineticNet on {n - n_val:,} pairs ({n_val:,} held out), device {device}")
 
-    plt.title("Safety Classifier Convergence")
-    ax1.grid(True, which="both", linestyle="--", alpha=0.5)
-    plt.tight_layout()
-    os.makedirs("am_plot", exist_ok=True)
-    plt.savefig(os.path.join("am_plot", "am_loss.png"))
-    plt.close()
+    model = KineticNet().to(device)
+    metrics = fit(model, train, steps, lr, val=val, log_every=max(steps // 20, 1))
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    torch.save({"state_dict": model.state_dict(), "metrics": metrics}, out_path)
+    print(f"Saved {out_path}")
+    return metrics
 
 
 if __name__ == "__main__":
-    run_pretraining(load=False)
+    run_pretraining()

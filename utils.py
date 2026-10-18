@@ -442,11 +442,12 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         5: 'Instability',
         7: 'Harvest\nTiter',
         8: 'Product\nPurity',
+        9: 'Heat\nLoad',
     }
     VIOL_COLORS = {
         1: '#C0392B', 2: '#E67E22',
         3: '#8E44AD', 4: '#2980B9', 5: '#1A1A1A',
-        7: '#16A085', 8: '#B7950B',
+        7: '#16A085', 8: '#B7950B', 9: '#D35400',
     }
     counts = all_viol_type_counts if all_viol_type_counts is not None else {}
     bar_ids = sorted(VIOL_LABELS.keys())

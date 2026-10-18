@@ -99,8 +99,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
     viol_eps_100 = [0] * env.n_reactors
     # episodes that breached  95% in reactor i
     viol_eps_95 = [0] * env.n_reactors
-    # episodes that triggered each constraint type (IDs 1–5) at least once
-    all_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+    # episodes that triggered each constraint type (IDs 1–5, 7, 8) at least once
+    all_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 7: 0, 8: 0}
 
     flow_keys = []
     for i in range(env.n_reactors):
@@ -112,8 +112,8 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action'):
         done = False
         ep_reward = 0.0
         ep_hard_violations = 0
-        # Per-violation-type timestep counts for this episode (IDs 1–5)
-        ep_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+        # Per-violation-type timestep counts for this episode (IDs 1–5, 7, 8)
+        ep_viol_type_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 7: 0, 8: 0}
 
         # Per-episode trajectory buffers.
         reactor_histories = [{name: [] for name in env.species_names}

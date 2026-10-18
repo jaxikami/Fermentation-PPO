@@ -154,7 +154,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         n_eval_episodes: Total number of evaluated episodes.
         eth_harvested_history: Cumulative harvested ethanol history for best episode.
         all_viol_type_counts: Episodes (out of n_eval_episodes) where each constraint
-            type (IDs 1–5) was triggered at least once.
+            type (IDs 1–5, 7, 8) was triggered at least once.
         benchmark: If True, use benchmark output style and folder.
         storage_band_min: Min storage band across eval episodes.
         storage_band_max: Max storage band across eval episodes.
@@ -440,10 +440,13 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         3: 'Storage\nOverflow',
         4: 'Storage\nDrying',
         5: 'Instability',
+        7: 'Harvest\nTiter',
+        8: 'Product\nPurity',
     }
     VIOL_COLORS = {
         1: '#C0392B', 2: '#E67E22',
         3: '#8E44AD', 4: '#2980B9', 5: '#1A1A1A',
+        7: '#16A085', 8: '#B7950B',
     }
     counts = all_viol_type_counts if all_viol_type_counts is not None else {}
     bar_ids = sorted(VIOL_LABELS.keys())

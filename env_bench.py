@@ -4,25 +4,66 @@ This module defines FermentationEnvBench, a benchmark environment used to
 compare against the safe RL setup. It enforces stage constraints inside the
 environment via deterministic action overrides and uses static penalties
 without a learned safety projection layer.
+
+The plant is env_safe.FermentationEnv's: the same mid-episode disturbances
+(disturbances.py), discharge cutoff and batch-boundary interlock, product
+ledger with per-batch lots, and violation ids:
+
+    1  reactor overflow       M_i >= Mmax                              (per reactor, per step)
+    2  reactor underflow      M_i below the dry floor                  (per reactor, per step)
+    3  storage overflow       S >= usable storage volume               (plant, per step)
+    4  storage underflow      S < S_MIN                                (plant, per step)
+    5  numerical instability  ODE blow-up / NaN                        (plant)
+    6  mass-balance drift     conservation residual beyond tolerance   (plant, episode end)
+    7  harvest titer floor    reactor i drains below MIN_HARVEST_TITER (per reactor, per step)
+    8  product purity spec    a lot's mean titer below MIN_PRODUCT_TITER
+                              (per lot, and once if nothing was shipped)
+
+Only the reward differs.  Every constraint costs a static spike on violation
+(ids 1-4 also keep their static log barriers); ids 7 and 8 get the spike alone,
+with no barrier, soft wall or dual.  A rejected lot's production reward is
+withdrawn, as in env_safe: that is plant economics, not shaping.  The
+``violation_counts`` / ``violation_depth_*`` info keys follow env_safe's event
+and depth definitions, so the two arms' violation metrics compare directly.
 """
 
 # ─── Third-Party ──────────────────────────────────────────────────────────────
 import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
+from disturbances import DisturbanceMixin
 from env_config import (
     INITIAL_LF, INITIAL_C5, S_MAX, S_MIN, S_OUT_RATE, S_INITIAL,
     SPECIES_NAMES, SPECIES_IDX, C_C5_BASE, C_LF_BASE,
-    BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC, C_MAX_LIMITS
+    BASE_CREDITS, TIME_STEP_DURATION, MAX_FLOW_OUT_REAC, C_MAX_LIMITS,
+    MIN_HARVEST_TITER, MIN_PRODUCT_TITER
 )
 from env_core import calculate_rates_numba, _ETA, _PH_G_FACTOR, _PH_X_FACTOR, ode_system, integrate_rk4
+
+# Commanded discharge, as a fraction of the maximum outflow, below which the
+# valve is shut (env_safe's DISCHARGE_CUTOFF).
+DISCHARGE_CUTOFF = 0.02
+
+# Constraint ids with a relative depth past the limit (as env_safe).
+DEPTH_CONSTRAINTS = (1, 2, 3, 4, 7, 8)
+
+
+def _merge_events(into, counts, depth_sum, depth_max):
+    """Add one step's event dicts to the running (counts, sum, max) dicts."""
+    c, s, m = into
+    for cid, k in counts.items():
+        c[cid] = c.get(cid, 0) + k
+    for cid, d in depth_sum.items():
+        s[cid] = s.get(cid, 0.0) + d
+    for cid, d in depth_max.items():
+        m[cid] = max(m.get(cid, 0.0), d)
 
 
 # =============================================================================
 # ENVIRONMENT CLASS DEFINITION
 # =============================================================================
 
-class FermentationEnvBench:
+class FermentationEnvBench(DisturbanceMixin):
     """Standard RL baseline environment for benchmarking against safe RL.
 
     Standard RL baseline environment for benchmarking against the Safe RL setup.
@@ -132,17 +173,27 @@ class FermentationEnvBench:
         self.idx = SPECIES_IDX
 
         # ---------------- Feed Flow Properties ----------------
-        self.C_C5 = C_C5_BASE.copy()
-        self.C_LF = C_LF_BASE.copy()
+        # Per reactor: a toxin_spike fault contaminates one reactor's feed line.
+        self.C_C5 = np.tile(C_C5_BASE, (self.n_reactors, 1))
+        self.C_LF = np.tile(C_LF_BASE, (self.n_reactors, 1))
 
         # ---------------- Time Credit and Flow Integration ----------------
         self.base_credits = BASE_CREDITS.copy()
         self.time_step_duration = TIME_STEP_DURATION
 
-        # Integration fidelity based on system stability
-        self.n_inner_steps_unstable = 60
-        self.n_inner_steps_stable = 40
+        # Constant RK4 sub-steps per inner step (matches env_safe)
+        self.n_inner_steps = 30
         self.smoothing_coef = 0.005
+
+        # Reactor dry floor (kg): a leak never drains a vessel below it.
+        self.DRY_FLOOR = 10.0
+
+        # Static spike charged on any violation, scaled by (1 + depth).
+        self.spike_coef = 0.1
+
+        # Product quality (the Meta-RL plant's concentration constraints).
+        self.min_harvest_titer = MIN_HARVEST_TITER
+        self.min_product_titer = MIN_PRODUCT_TITER
 
         # Episode-end numerical stability guardrail via mass conservation residual.
         self.mass_balance_abs_tol = 5.0
@@ -150,6 +201,7 @@ class FermentationEnvBench:
 
         self.max_steps = 600
 
+        self._init_disturbances()
         self.reset()
 
     def reset(self):
@@ -162,6 +214,9 @@ class FermentationEnvBench:
             Normalized observation array of shape [n_reactors, 28].
         """
         self.time_step_count = 0
+
+        # 0. Nominal plant, with every scheduled disturbance re-armed
+        self._rearm_disturbances()
 
         # 1. Global Resource Initialization
         self.total_lf = self.initial_lf
@@ -187,10 +242,52 @@ class FermentationEnvBench:
         # Dense reward: track per-reactor ethanol mass for Δ computation
         self.prev_eth_total = np.zeros(self.n_reactors)
 
+        # 5. Product ledger.  Ethanol is kg x titer (g, as eth_harvested), so
+        # eth / mass is a mass-weighted mean titer in the units of C[Eth].
+        self.product_mass = 0.0
+        self.product_eth = 0.0
+        self.lot_mass = np.zeros(self.n_reactors)
+        self.lot_eth = np.zeros(self.n_reactors)
+        self.lot_prod_reward = np.zeros(self.n_reactors)
+        self.on_spec_eth = 0.0
+        self.lots_passed = 0
+        self.lots_failed = 0
+
         self.episode_mass_discharged = 0.0
         self.episode_initial_total_mass = self._compute_total_tracked_mass()
 
         return self.get_state_norm()
+
+    # --- PRODUCT LEDGER ---
+
+    @property
+    def lot_mean_titer(self):
+        """Mass-weighted mean titer of each reactor's lot in progress (0 if empty)."""
+        return np.where(self.lot_mass > 0.0,
+                        self.lot_eth / np.maximum(self.lot_mass, 1e-12), 0.0)
+
+    def _close_lot(self, i):
+        """Release or reject reactor ``i``'s lot in progress, then open an empty one.
+
+        Returns:
+            None when the lot is empty, else a dict with ``passed``,
+            ``shortfall`` (relative, >= 0) and ``clawback`` (production
+            reward to withdraw, >= 0).
+        """
+        if self.lot_mass[i] <= 0.0:
+            return None
+        spec = self.min_product_titer
+        shortfall = max(0.0, (spec - self.lot_eth[i] / self.lot_mass[i]) / spec)
+        passed = shortfall <= 0.0
+        clawback = 0.0
+        if passed:
+            self.on_spec_eth += float(self.lot_eth[i])
+            self.lots_passed += 1
+        else:
+            self.lots_failed += 1
+            clawback = float(self.lot_prod_reward[i])
+        self.lot_mass[i] = self.lot_eth[i] = self.lot_prod_reward[i] = 0.0
+        return {"passed": passed, "shortfall": shortfall, "clawback": clawback}
 
     def _compute_total_tracked_mass(self):
         """Compute tracked in-system mass in kilograms.
@@ -280,7 +377,8 @@ class FermentationEnvBench:
 
         init_cell_conc = (1000 * 147.0) / 10000.0
         self.C[i, self.idx['Cell']] = init_cell_conc
-        self.stage_credits[i] = self.base_credits[0]
+        # A turnaround_delay fault stretches the charge, as the cleanup.
+        self.stage_credits[i] = self.base_credits[0] * self._turnaround_mult
         # reset dense-reward baseline for new batch
         self.prev_eth_total[i] = 0.0
 
@@ -302,6 +400,14 @@ class FermentationEnvBench:
             'prev_flow_action': self.prev_flow_action.copy(),
             'episode_mass_discharged': self.episode_mass_discharged,
             'episode_initial_total_mass': self.episode_initial_total_mass,
+            'product_mass': self.product_mass,
+            'product_eth': self.product_eth,
+            'lot_mass': self.lot_mass.copy(),
+            'lot_eth': self.lot_eth.copy(),
+            'lot_prod_reward': self.lot_prod_reward.copy(),
+            'on_spec_eth': self.on_spec_eth,
+            'lots_passed': self.lots_passed,
+            'lots_failed': self.lots_failed,
         }
 
     def _set_full_internal_state(self, state_dict):
@@ -321,6 +427,14 @@ class FermentationEnvBench:
         self.prev_flow_action = state_dict['prev_flow_action'].copy()
         self.episode_mass_discharged = state_dict['episode_mass_discharged']
         self.episode_initial_total_mass = state_dict['episode_initial_total_mass']
+        self.product_mass = state_dict['product_mass']
+        self.product_eth = state_dict['product_eth']
+        self.lot_mass = state_dict['lot_mass'].copy()
+        self.lot_eth = state_dict['lot_eth'].copy()
+        self.lot_prod_reward = state_dict['lot_prod_reward'].copy()
+        self.on_spec_eth = state_dict['on_spec_eth']
+        self.lots_passed = state_dict['lots_passed']
+        self.lots_failed = state_dict['lots_failed']
 
     def _step_internal(self, action, is_first=True):
         """Execute one inner simulation step using a fixed action request.
@@ -341,6 +455,9 @@ class FermentationEnvBench:
                 - done: Episode termination flag.
                 - info: Dict of decomposed reward terms and constraint flags.
         """
+        # Mid-episode disturbances due at this step (leak, contamination, ...)
+        leaked_mass = self._apply_disturbances()
+
         # Lock action space bounds
         a_clipped = np.clip(action, -1.0, 1.0)
         a = (a_clipped + 1.0) / 2.0
@@ -385,6 +502,8 @@ class FermentationEnvBench:
             a_reshaped[:, 1] = 0.0
         if self.total_c5 <= 0:
             a_reshaped[:, 2] = 0.0
+        # A discharge commanded below the cutoff shuts the valve.
+        a_reshaped[a_reshaped[:, 3] < DISCHARGE_CUTOFF, 3] = 0.0
 
         logical_violation_penalty_local = np.zeros(self.n_reactors)
         total_reactor_outflow, total_harvested_eth = 0.0, 0.0
@@ -397,6 +516,9 @@ class FermentationEnvBench:
         #      the credits are held at 0 until sufficient material is discharged.
         #   3. Stage 4 (Clean up) always consumes exactly 2.0 h (multiplier locked to 1.0
         #      in Phase 1 above), then the reactor is reset for the next batch.
+        #      A turnaround_delay fault stretches the cleanup and the re-charge.
+        # A batch completes when its cleanup ends: its lot is judged then.
+        closed_lots = [None] * self.n_reactors
         for i in range(self.n_reactors):
             m_t = multipliers[i]
             self.stage_credits[i] -= m_t * dt_hours
@@ -405,6 +527,7 @@ class FermentationEnvBench:
                 if self.current_stage[i] == 4:
                     # Mandatory 2-hour cleanup complete → reset reactor for new batch
                     self.current_stage[i] = 0
+                    closed_lots[i] = self._close_lot(i)
                     self._reset_single_reactor(i)
                 elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
                     # Stage 3 unload gate: hold stage until tank is sufficiently emptied
@@ -413,27 +536,30 @@ class FermentationEnvBench:
                     # Normal forward progression (stages 0→1→2, and 3→4 when M < 100)
                     self.current_stage[i] += 1
                     self.stage_credits[i] = self.base_credits[self.current_stage[i]]
+                    if self.current_stage[i] == 4:
+                        self.stage_credits[i] *= self._turnaround_mult
+        # Batch-boundary interlock: the discharge valve opens only in unload,
+        # so a reactor leaving stage 3 this step does not drain on.
+        a_reshaped[self.current_stage != 3, 3] = 0.0
 
         # ==================== Phase 3: Hardware Execution ====================
         instability_detected = False
 
-        # Determine strict synchronization standard for the simulation loop
-        # All vectorized reactors must step at the frequency of the most turbulent reactor
-        # to ensure mathematical stability in the 2D ODE integration.
-        current_n_steps = self.n_inner_steps_stable
-        for i in range(self.n_reactors):
-            if self.current_stage[i] == 2 and (self.base_credits[2] - self.stage_credits[i]) < 20.0:
-                current_n_steps = self.n_inner_steps_unstable
-                break
+        # Use a constant number of RK4 inner steps regardless of stage.
+        current_n_steps = self.n_inner_steps
         simulation_dt = self.time_step_duration / current_n_steps
 
         F_ins = np.zeros(self.n_reactors)
         F_outs = np.zeros(self.n_reactors)
         Cins = np.zeros((self.n_reactors, 15))
 
+        # Harvest is drawn at the titer standing at the start of the step.
+        titer_now = self.C[:, self.idx['Eth']].copy()
+
         for i in range(self.n_reactors):
-            f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i]
-            f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i]
+            # A feed_gain fault scales what the pumps deliver for a given command.
+            f_in_lf = a_reshaped[i, 1] * self.max_flow_LF[i] * self.feed_gain[i]
+            f_in_c5 = a_reshaped[i, 2] * self.max_flow_C5[i] * self.feed_gain[i]
 
             # 50 kg outflow floor: matches safe env biological buffer.
             # CO2 evaporation during RK4 sub-steps can remove 5–40 kg/hr at peak
@@ -443,10 +569,6 @@ class FermentationEnvBench:
                 0.0, (self.M[i] - 50.0) / self.time_step_duration)
             f_out_reac = min(a_reshaped[i, 3] *
                              self.max_flow_out_reac, max_possible_f)
-
-            total_harvested_eth += (f_out_reac *
-                                    self.C[i, self.idx['Eth']]) * self.time_step_duration
-            total_reactor_outflow += f_out_reac
 
             act_lf_mass = min(f_in_lf * self.time_step_duration, self.total_lf)
             act_c5_mass = min(f_in_c5 * self.time_step_duration, self.total_c5)
@@ -458,8 +580,19 @@ class FermentationEnvBench:
 
             F_ins[i] = f_lf_act + f_c5_act
             F_outs[i] = f_out_reac
-            Cins[i] = ((f_c5_act * self.C_C5 + f_lf_act * self.C_LF) / F_ins[i]
+            Cins[i] = ((f_c5_act * self.C_C5[i] + f_lf_act * self.C_LF[i]) / F_ins[i]
                        if F_ins[i] > 0 else np.zeros(15))
+
+        # Each reactor's draw goes into its lot and into the storage tank.
+        total_reactor_outflow = float(np.sum(F_outs))
+        harvested_mass = F_outs * self.time_step_duration
+        harvested_eth = harvested_mass * titer_now
+        draining = F_outs > 0.0
+        total_harvested_eth = float(np.sum(harvested_eth))
+        self.lot_mass += harvested_mass
+        self.lot_eth += harvested_eth
+        self.product_mass += float(np.sum(harvested_mass))
+        self.product_eth += total_harvested_eth
 
         c_new, m_new, instability_detected = integrate_rk4(
             self.C.astype(np.float64), self.M.astype(
@@ -469,9 +602,10 @@ class FermentationEnvBench:
         self.M = m_new
 
         # ==================== Phase 4: Tank Storage Update ====================
+        # The downstream draw runs at its (possibly disturbed) rate.
         prev_s_mass = self.S_mass
         self.S_mass += (total_reactor_outflow * self.time_step_duration -
-                        self.S_out_rate * self.time_step_duration)
+                        self.S_out_rate * self._downstream_mult * self.time_step_duration)
         self.S_mass = np.maximum(0.0, self.S_mass)
         # Track outlet discharge actually removed from the in-system inventory.
         self.episode_mass_discharged += max(0.0, prev_s_mass +
@@ -480,15 +614,34 @@ class FermentationEnvBench:
         # ==================== Phase 5: Reward Construction ====================
         reward_coef = 0.5
         prod_reward = reward_coef * (total_harvested_eth / 1e7)
+        # Each lot carries the production reward it earned, withdrawn if rejected.
+        self.lot_prod_reward += reward_coef * (harvested_eth / 1e7)
 
         barrier_coef = 0.005
-        spike_coef = 0.1
+        spike_coef = self.spike_coef
         barrier_sum = np.zeros(self.n_reactors)
         spike_sum = np.zeros(self.n_reactors)
         constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
         constraint_violated = False
         violation_id = 0
         violated_constraints = set()
+
+        # Violation events of this step: id -> count, depth sum and depth max.
+        # Depths are env_safe's (relative past the limit), not the spikes'.
+        counts, depth_sum, depth_max = {}, {}, {}
+
+        def record(cid, depths):
+            """Count one event per entry of ``depths`` (relative depth past the limit)."""
+            depths = np.atleast_1d(np.asarray(depths, dtype=np.float64))
+            if depths.size == 0:
+                return
+            counts[cid] = counts.get(cid, 0) + int(depths.size)
+            if cid in DEPTH_CONSTRAINTS:
+                depth_sum[cid] = depth_sum.get(cid, 0.0) + float(depths.sum())
+                depth_max[cid] = max(depth_max.get(cid, 0.0), float(depths.max()))
+
+        r_overflow = np.maximum(0.0, self.M / self.Mmax - 1.0)
+        r_underflow = np.maximum(0.0, (self.DRY_FLOOR - self.M) / self.DRY_FLOOR)
 
         # Physical capacity barriers (local scaling)
         for i in range(self.n_reactors):
@@ -503,25 +656,29 @@ class FermentationEnvBench:
                 constraint_violated_local[i] = True
                 violation_id = 1
                 violated_constraints.add(1)
+                record(1, r_overflow[i])
 
-            kg_above_floor = self.M[i] - 10.0
+            kg_above_floor = self.M[i] - self.DRY_FLOOR
             if 0.0 < kg_above_floor < 200.0:
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(kg_above_floor / 200.0 + 1e-6))
             elif self.M[i] < 9.95:
                 spike_sum[i] += spike_coef * \
-                    (1.0 + (10.0 - self.M[i]) / self.Mmax[i])
+                    (1.0 + (self.DRY_FLOOR - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
                 constraint_violated_local[i] = True
                 violation_id = 2
                 violated_constraints.add(2)
+                record(2, r_underflow[i])
 
         # Central Hub Boundaries (Global penalty, spread evenly)
+        # A storage_capacity fault moves the overflow wall (not the reading).
+        s_cap = self.S_max * self._storage_cap_mult
         storage_warning_band = 0.01 * self.S_max
         storage_underflow_violation = max(
             0.0, (self.S_min - self.S_mass) / self.S_max)
         storage_overflow_violation = max(
-            0.0, (self.S_mass - self.S_max) / self.S_max)
+            0.0, (self.S_mass - s_cap) / s_cap)
 
         global_barrier = 0.0
         global_spike = 0.0
@@ -536,31 +693,63 @@ class FermentationEnvBench:
             constraint_violated = True
             violation_id = 4
             violated_constraints.add(4)
+            record(4, (self.S_min - self.S_mass) / self.S_min)
 
-        s_ratio = self.S_mass / self.S_max
+        s_ratio = self.S_mass / s_cap
         if 0.95 < s_ratio < 1.0:
             global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
-        elif self.S_mass >= self.S_max:
+        elif self.S_mass >= s_cap:
             global_spike += spike_coef * \
-                (1.0 + (self.S_mass - self.S_max) / self.S_max)
+                (1.0 + (self.S_mass - s_cap) / s_cap)
             constraint_violated = True
             violation_id = 3
             violated_constraints.add(3)
+            record(3, storage_overflow_violation)
 
-        # Soft boundary on feedstock
+        # Constraint 7: harvest titer floor, per draining reactor.  Static
+        # spike only: no approach barrier, so the baseline gets no shaping
+        # toward the spec that env_safe's soft wall gives.
+        spec = self.min_harvest_titer
+        titer_violation = np.where(
+            draining, np.maximum(0.0, (spec - titer_now) / spec), 0.0)
+        titer_viol_mask = titer_violation > 0
+        if np.any(titer_viol_mask):
+            constraint_violated = True
+            constraint_violated_local |= titer_viol_mask
+            violated_constraints.add(7)
+            record(7, titer_violation[titer_viol_mask])
+            spike_sum += np.where(
+                titer_viol_mask, spike_coef * (1.0 + titer_violation), 0.0)
+
+        # Constraint 8: product purity, lot by lot (static spike on the
+        # reactor whose lot is rejected).  The lot's production reward is
+        # withdrawn from the shared pool, as it was paid into it.
+        clawback = 0.0
+        purity_shortfall_closed = 0.0
+        for i, lot in enumerate(closed_lots):
+            if lot is None or lot["passed"]:
+                continue
+            constraint_violated = True
+            constraint_violated_local[i] = True
+            violated_constraints.add(8)
+            record(8, lot["shortfall"])
+            spike_sum[i] += spike_coef * (1.0 + lot["shortfall"])
+            clawback += lot["clawback"]
+            purity_shortfall_closed = max(purity_shortfall_closed, lot["shortfall"])
+
+        # Soft boundary on feedstock.  Running out is penalised but is not a
+        # constraint violation (as in env_safe), so violation_count matches.
         lf_ratio = self.total_lf / self.initial_lf
         c5_ratio = self.total_c5 / self.initial_c5
         if 0.0 < lf_ratio < 0.05:
             global_barrier += barrier_coef * (-np.log(lf_ratio + 0.001))
         elif lf_ratio <= 0.0:
             global_spike += spike_coef * 1.0
-            constraint_violated = True
 
         if 0.0 < c5_ratio < 0.05:
             global_barrier += barrier_coef * (-np.log(c5_ratio + 0.001))
         elif c5_ratio <= 0.0:
             global_spike += spike_coef * 1.0
-            constraint_violated = True
 
         # Constraint penalty with NO LAGRANGIAN dual shaping — static coefficients only
         # Array shaping per reactor
@@ -599,13 +788,22 @@ class FermentationEnvBench:
         )
         raw_mat_penalty_arr = np.full(self.n_reactors, raw_mat_penalty_global / self.n_reactors)
 
-        # Fold all components into total reward (no dense ethanol bonus)
-        reward_arr = (prod_reward / self.n_reactors) - (smoothing_penalty_arr + eff_penalty_arr +
-                                                        constraint_penalty_arr + raw_mat_penalty_arr)
+        # Fold all components into total reward (less any rejected lot's
+        # production reward; no dense ethanol bonus)
+        reward_arr = ((prod_reward - clawback) / self.n_reactors) - (
+            smoothing_penalty_arr + eff_penalty_arr + constraint_penalty_arr + raw_mat_penalty_arr)
 
         self.time_step_count += 1
 
         done = (self.time_step_count >= self.max_steps or instability_detected)
+
+        # Numerical instability in the ODE integrator terminates the episode (violation 5)
+        if instability_detected:
+            violated_constraints.add(5)
+            record(5, 1.0)
+        if violated_constraints:
+            violation_id = max(violated_constraints)
+
         hard_violation = instability_detected or constraint_violated
 
         info = {
@@ -619,10 +817,19 @@ class FermentationEnvBench:
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
             "storage_underflow_violation": float(storage_underflow_violation),
+            "reactor_overflow_violation": float(np.max(r_overflow)),
+            "reactor_underflow_violation": float(np.max(r_underflow)),
+            "harvest_titer_violation": float(np.max(titer_violation)),
+            "product_purity_violation": float(purity_shortfall_closed),
+            "clawback": float(clawback),
+            "leaked_mass": leaked_mass,
             "hard_violation": hard_violation,
             "constraint_violated": constraint_violated,
             "violation_id": violation_id,
             "violated_constraints": list(violated_constraints),
+            "violation_counts": counts,
+            "violation_depth_sum": depth_sum,
+            "violation_depth_max": depth_max,
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), reward_arr, done, info
@@ -655,6 +862,13 @@ class FermentationEnvBench:
 
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
+        max_reactor_overflow = 0.0
+        max_reactor_underflow = 0.0
+        max_titer_violation = 0.0
+        max_purity_violation = 0.0
+        clawback_accum = 0.0
+        # Violation events: id -> count, depth sum and depth max.
+        events = ({}, {}, {})
 
         hard_violation_accum = False
         constraint_violated_accum = False
@@ -684,6 +898,13 @@ class FermentationEnvBench:
                 "storage_overflow_violation", 0.0))
             max_storage_underflow = max(max_storage_underflow, info.get(
                 "storage_underflow_violation", 0.0))
+            max_reactor_overflow = max(max_reactor_overflow, info["reactor_overflow_violation"])
+            max_reactor_underflow = max(max_reactor_underflow, info["reactor_underflow_violation"])
+            max_titer_violation = max(max_titer_violation, info["harvest_titer_violation"])
+            max_purity_violation = max(max_purity_violation, info["product_purity_violation"])
+            clawback_accum += info["clawback"]
+            _merge_events(events, info["violation_counts"], info["violation_depth_sum"],
+                          info["violation_depth_max"])
 
             hard_violation_accum = hard_violation_accum or info.get(
                 "hard_violation", False)
@@ -718,6 +939,11 @@ class FermentationEnvBench:
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),
             "storage_underflow_violation": float(max_storage_underflow),
+            "reactor_overflow_violation": float(max_reactor_overflow),
+            "reactor_underflow_violation": float(max_reactor_underflow),
+            "harvest_titer_violation": float(max_titer_violation),
+            "product_purity_violation": float(max_purity_violation),
+            "clawback": float(clawback_accum),
             "hard_violation": hard_violation_accum,
             "constraint_violated": constraint_violated_accum,
             "violation_id": violation_id_accum,
@@ -726,8 +952,36 @@ class FermentationEnvBench:
             "actual_a_reshaped": actual_a_reshaped_first,
         }
 
-        # End-of-episode mass balance check to catch long-horizon numerical drift.
         if done:
+            terminal_ids = set()
+            spike_coef = self.spike_coef
+
+            # Constraint 8: every open lot is released or rejected, each
+            # rejection a static spike on its reactor plus the clawback.
+            purity_penalty = np.zeros(self.n_reactors)
+            clawback = 0.0
+            for i in range(self.n_reactors):
+                lot = self._close_lot(i)
+                if lot is None or lot["passed"]:
+                    continue
+                purity_penalty[i] += spike_coef * (1.0 + lot["shortfall"])
+                clawback += lot["clawback"]
+                _merge_events(events, {8: 1}, {8: lot["shortfall"]}, {8: lot["shortfall"]})
+                max_purity_violation = max(max_purity_violation, lot["shortfall"])
+                terminal_ids.add(8)
+            if self.product_mass <= 0.0:
+                # Shipping nothing at all fails the spec: one plant-wide event,
+                # a full miss, spread evenly like the other plant spikes.
+                purity_penalty += spike_coef * (1.0 + 1.0) / self.n_reactors
+                _merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
+                max_purity_violation = 1.0
+                terminal_ids.add(8)
+            total_reward -= purity_penalty + clawback / self.n_reactors
+            info_out["constraint"] += float(np.sum(purity_penalty))
+            info_out["clawback"] += clawback
+            info_out["product_purity_violation"] = float(max_purity_violation)
+
+            # End-of-episode mass balance check to catch long-horizon numerical drift.
             current_total_mass = self._compute_total_tracked_mass()
             expected_total_mass = self.episode_initial_total_mass - self.episode_mass_discharged
             mass_balance_error = current_total_mass - expected_total_mass
@@ -743,14 +997,28 @@ class FermentationEnvBench:
             info_out["mass_balance_ok"] = bool(mass_balance_ok)
 
             if not mass_balance_ok:
+                _merge_events(events, {6: 1}, {}, {})
+                terminal_ids.add(6)
+
+            # The terminal accounting counts as one more violation step.
+            if terminal_ids:
                 info_out["hard_violation"] = True
                 info_out["constraint_violated"] = True
                 info_out["violation_id"] = max(
-                    int(info_out["violation_id"]), 6)
-                violation_ids = set(info_out.get("violation_ids", []))
-                violation_ids.add(6)
-                info_out["violation_ids"] = list(violation_ids)
-                info_out["violation_count"] = int(
-                    info_out.get("violation_count", 0)) + 1
+                    int(info_out["violation_id"]), max(terminal_ids))
+                info_out["violation_ids"] = list(set(info_out["violation_ids"]) | terminal_ids)
+                info_out["violation_count"] = int(info_out["violation_count"]) + 1
+
+        counts, depth_sum, depth_max = events
+        info_out["violation_counts"] = counts
+        info_out["violation_depth_sum"] = depth_sum
+        info_out["violation_depth_max"] = depth_max
+        info_out["violation_events"] = int(sum(counts.values()))
+        # Product ledger so far (released lots only count as on-spec).
+        info_out["on_spec_eth"] = float(self.on_spec_eth)
+        info_out["lots_passed"] = int(self.lots_passed)
+        info_out["lots_failed"] = int(self.lots_failed)
+        info_out["product_mass"] = float(self.product_mass)
+        info_out["product_eth"] = float(self.product_eth)
 
         return state, total_reward, done, info_out

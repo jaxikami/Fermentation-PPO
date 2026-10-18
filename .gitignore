@@ -5,3 +5,6 @@ __pycache__/
 *.png
 
 .vscode/
+
+# Ablation run outputs
+ablation/runs/

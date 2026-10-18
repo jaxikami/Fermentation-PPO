@@ -775,6 +775,8 @@ class FermentationEnv:
             "c5_remaining": self.total_c5,
             "storage_overflow_violation": float(storage_overflow_violation),
             "storage_underflow_violation": float(storage_underflow_violation),
+            "reactor_overflow_violation": float(np.max(r_overflow)),
+            "reactor_underflow_violation": float(np.max(r_underflow)),
             "total_lagrange_penalty": float(total_lagrange_penalty),
             "hard_violation": hard_violation,
             "constraint_violated": constraint_violated,
@@ -810,6 +812,8 @@ class FermentationEnv:
 
         max_storage_overflow = 0.0
         max_storage_underflow = 0.0
+        max_reactor_overflow = 0.0
+        max_reactor_underflow = 0.0
 
         lagrange_penalty_accum = 0.0
         raw_mat_penalty_accum = 0.0
@@ -844,6 +848,10 @@ class FermentationEnv:
                 "storage_overflow_violation", 0.0))
             max_storage_underflow = max(max_storage_underflow, info.get(
                 "storage_underflow_violation", 0.0))
+            max_reactor_overflow = max(max_reactor_overflow, info.get(
+                "reactor_overflow_violation", 0.0))
+            max_reactor_underflow = max(max_reactor_underflow, info.get(
+                "reactor_underflow_violation", 0.0))
 
             # Accumulate penalties — will be normalised below
             lagrange_penalty_accum += info.get("total_lagrange_penalty", 0.0)
@@ -882,6 +890,8 @@ class FermentationEnv:
             "c5_remaining": c5_remaining_last,
             "storage_overflow_violation": float(max_storage_overflow),
             "storage_underflow_violation": float(max_storage_underflow),
+            "reactor_overflow_violation": float(max_reactor_overflow),
+            "reactor_underflow_violation": float(max_reactor_underflow),
             "hard_violation": hard_violation_accum,
             "constraint_violated": constraint_violated_accum,
             "violation_id": violation_id_accum,

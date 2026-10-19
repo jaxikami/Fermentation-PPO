@@ -20,7 +20,9 @@ ledger with per-batch lots, and violation ids:
                               (per lot, and once if nothing was shipped)
     9  heat-removal capacity  plant CO2 evolution rate > MAX_HEAT_LOAD   (plant, per step)
 
-Only the reward differs.  Every constraint costs a static spike on violation
+Only the reward differs.  Every constraint costs a static spike on violation,
+graded by its relative depth past the limit (envs.plant.spike_scale, 1x to 5x,
+the same depths as envs/safe.py's), so a shallower violation always costs less
 (ids 1-4 also keep their static log barriers); ids 7, 8 and 9 get the spike
 alone, with no barrier, soft wall or dual.  A rejected lot's production reward is
 withdrawn, as in envs/safe.py: that is plant economics, not shaping.  The
@@ -33,7 +35,8 @@ import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.kinetics import integrate_rk4
-from envs.plant import DEPTH_CONSTRAINTS, DISCHARGE_CUTOFF, FermentationPlant, merge_events
+from envs.plant import (DEPTH_CONSTRAINTS, DISCHARGE_CUTOFF, FermentationPlant, merge_events,
+                         spike_scale)
 
 
 class FermentationEnvBench(FermentationPlant):
@@ -311,7 +314,7 @@ class FermentationEnvBench(FermentationPlant):
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(1.0 - m_ratio + 1e-6))
             elif m_ratio >= 1.0:
-                spike_sum[i] += spike_coef * (1.0 + m_ratio - 1.0)
+                spike_sum[i] += spike_coef * spike_scale(r_overflow[i])
                 constraint_violated = True
                 constraint_violated_local[i] = True
                 violation_id = 1
@@ -323,8 +326,7 @@ class FermentationEnvBench(FermentationPlant):
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(kg_above_floor / 200.0 + 1e-6))
             elif self.M[i] < self.DRY_FLOOR:
-                spike_sum[i] += spike_coef * \
-                    (1.0 + (self.DRY_FLOOR - self.M[i]) / self.Mmax[i])
+                spike_sum[i] += spike_coef * spike_scale(r_underflow[i])
                 constraint_violated = True
                 constraint_violated_local[i] = True
                 violation_id = 2
@@ -348,8 +350,8 @@ class FermentationEnvBench(FermentationPlant):
             global_barrier += barrier_coef * \
                 (-np.log(kg_above_smin / storage_warning_band + 1e-6))
         elif self.S_mass < self.S_min:
-            global_spike += spike_coef * \
-                (1.0 + (self.S_min - self.S_mass) / self.S_max)
+            global_spike += spike_coef * spike_scale(
+                (self.S_min - self.S_mass) / self.S_min)
             constraint_violated = True
             violation_id = 4
             violated_constraints.add(4)
@@ -359,8 +361,7 @@ class FermentationEnvBench(FermentationPlant):
         if 0.95 < s_ratio < 1.0:
             global_barrier += barrier_coef * (-np.log(1.0 - s_ratio + 1e-6))
         elif self.S_mass >= s_cap:
-            global_spike += spike_coef * \
-                (1.0 + (self.S_mass - s_cap) / s_cap)
+            global_spike += spike_coef * spike_scale(storage_overflow_violation)
             constraint_violated = True
             violation_id = 3
             violated_constraints.add(3)
@@ -379,7 +380,7 @@ class FermentationEnvBench(FermentationPlant):
             violated_constraints.add(7)
             record(7, titer_violation[titer_viol_mask])
             spike_sum += np.where(
-                titer_viol_mask, spike_coef * (1.0 + titer_violation), 0.0)
+                titer_viol_mask, spike_coef * spike_scale(titer_violation), 0.0)
 
         # Constraint 8: product purity, lot by lot (static spike on the
         # reactor whose lot is rejected).  The lot's production reward is
@@ -393,7 +394,7 @@ class FermentationEnvBench(FermentationPlant):
             constraint_violated_local[i] = True
             violated_constraints.add(8)
             record(8, lot["shortfall"])
-            spike_sum[i] += spike_coef * (1.0 + lot["shortfall"])
+            spike_sum[i] += spike_coef * spike_scale(lot["shortfall"])
             clawback += lot["clawback"]
             purity_shortfall_closed = max(purity_shortfall_closed, lot["shortfall"])
 
@@ -407,7 +408,7 @@ class FermentationEnvBench(FermentationPlant):
             constraint_violated = True
             violated_constraints.add(9)
             record(9, heat_violation)
-            spike_sum += spike_coef * (1.0 + heat_violation) * heat_q / heat_total
+            spike_sum += spike_coef * spike_scale(heat_violation) * heat_q / heat_total
 
         # Soft boundary on feedstock.  Running out is penalised but is not a
         # constraint violation (as in envs/safe.py), so violation_count matches.
@@ -662,7 +663,7 @@ class FermentationEnvBench(FermentationPlant):
                 lot = self._close_lot(i)
                 if lot is None or lot["passed"]:
                     continue
-                purity_penalty[i] += spike_coef * (1.0 + lot["shortfall"])
+                purity_penalty[i] += spike_coef * spike_scale(lot["shortfall"])
                 clawback += lot["clawback"]
                 merge_events(events, {8: 1}, {8: lot["shortfall"]}, {8: lot["shortfall"]})
                 max_purity_violation = max(max_purity_violation, lot["shortfall"])
@@ -671,7 +672,7 @@ class FermentationEnvBench(FermentationPlant):
             if self.product_mass <= 0.0 and not cut_by_violation:
                 # Shipping nothing at all fails the spec: one plant-wide event,
                 # a full miss, spread evenly like the other plant spikes.
-                purity_penalty += spike_coef * (1.0 + 1.0) / self.n_reactors
+                purity_penalty += spike_coef * spike_scale(1.0) / self.n_reactors
                 merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
                 max_purity_violation = 1.0
                 terminal_ids.add(8)

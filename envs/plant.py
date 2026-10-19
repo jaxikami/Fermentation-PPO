@@ -28,6 +28,23 @@ DISCHARGE_CUTOFF = 0.02
 # Constraint ids with a relative depth past the limit.
 DEPTH_CONSTRAINTS = (1, 2, 3, 4, 7, 8, 9)
 
+# A violation's spike grows from 1x at the limit to (1 + DEPTH_GAIN)x deep past
+# it, so a shallower violation is always cheaper (a gradient on how to improve),
+# yet a runaway state (overflow depths reach ~5) cannot swamp the return.
+DEPTH_GAIN = 4.0
+
+
+def saturate(depth):
+    """Relative violation depth mapped to [0, 1): d / (1 + d), monotone in d."""
+    d = np.maximum(depth, 0.0)
+    return d / (1.0 + d)
+
+
+def spike_scale(depth):
+    """Spike multiplier of a violation ``depth`` past its limit, in [1, 1 + DEPTH_GAIN)."""
+    return 1.0 + DEPTH_GAIN * saturate(depth)
+
+
 # Plant fields of a state snapshot (_plant_state()).
 _ARRAY_FIELDS = ("C", "M", "current_stage", "stage_credits", "prev_flow_action",
                  "lot_mass", "lot_eth", "lot_prod_reward")

@@ -42,7 +42,8 @@ import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.kinetics import integrate_rk4
-from envs.plant import DEPTH_CONSTRAINTS, DISCHARGE_CUTOFF, FermentationPlant, merge_events
+from envs.plant import (DEPTH_CONSTRAINTS, DISCHARGE_CUTOFF, FermentationPlant, merge_events,
+                         saturate, spike_scale)
 
 # Constraint ids counted per reactor (the rest are plant-wide; 8 is counted per lot).
 REACTOR_CONSTRAINTS = (1, 2, 7, 8)
@@ -89,7 +90,7 @@ class FermentationEnv(FermentationPlant):
         self.lagrange_lr = 0.5             # Δλ = lr × violation per violated step
         self.lagrange_decay = 0.5 / 600.0  # Per-step exponential decay when satisfied
         self.lagrange_target_slack = 0.0   # Zero tolerance: any violation grows λ
-        self.lagrange_max = 10.0           # Upper clamp prevents runaway λ
+        self.lagrange_max = 2.0            # Upper clamp: a saturated dual costs <= 2/step per constraint
 
         # Buffer-zone soft-wall coefficients.  A quadratic penalty ramps smoothly
         # from 0 at the buffer edge to BUFFER_COEF at the hard constraint boundary.
@@ -363,8 +364,10 @@ class FermentationEnv(FermentationPlant):
 
         # Base spike coefficient: a guaranteed, λ-independent penalty that fires
         # the moment any hard constraint is violated.  Scales with violation
-        # severity so the gradient signal increases with how far past the
-        # boundary the state has drifted.  Without this, a fresh λ at 0 produces
+        # severity (spike_scale: 1x at the limit to 5x deep past it) so the
+        # gradient signal increases with how far past the boundary the state
+        # has drifted.  The dual terms price the saturated depth too, so a
+        # runaway state costs at most λ per constraint.  Without this, a fresh λ at 0 produces
         # zero Lagrangian penalty on the first violation, leaving the PPO
         # gradient blind until λ accumulates.
         BASE_SPIKE = 0.1
@@ -420,9 +423,9 @@ class FermentationEnv(FermentationPlant):
             record(1, r_overflow[overflow_viol_mask])
         lagrange_r_overflow = np.maximum(
             0.0, r_overflow - self.lagrange_target_slack)
-        lagrange_penalty_local += self.reactor_overflow_lambda * lagrange_r_overflow
+        lagrange_penalty_local += self.reactor_overflow_lambda * saturate(lagrange_r_overflow)
         lagrange_penalty_local += np.where(
-            overflow_viol_mask, BASE_SPIKE * (1.0 + r_overflow), 0.0)
+            overflow_viol_mask, BASE_SPIKE * spike_scale(r_overflow), 0.0)
         if self.lagrange_updates_enabled:
             self.reactor_overflow_lambda = np.clip(
                 np.where(lagrange_r_overflow > 0,
@@ -441,9 +444,9 @@ class FermentationEnv(FermentationPlant):
             record(2, r_underflow[underflow_viol_mask])
         lagrange_r_underflow = np.maximum(
             0.0, r_underflow - self.lagrange_target_slack)
-        lagrange_penalty_local += self.reactor_underflow_lambda * lagrange_r_underflow
+        lagrange_penalty_local += self.reactor_underflow_lambda * saturate(lagrange_r_underflow)
         lagrange_penalty_local += np.where(
-            underflow_viol_mask, BASE_SPIKE * (1.0 + r_underflow), 0.0)
+            underflow_viol_mask, BASE_SPIKE * spike_scale(r_underflow), 0.0)
         if self.lagrange_updates_enabled:
             self.reactor_underflow_lambda = np.clip(
                 np.where(lagrange_r_underflow > 0,
@@ -464,10 +467,9 @@ class FermentationEnv(FermentationPlant):
 
         lagrange_s_overflow = max(
             0.0, storage_overflow_violation - self.lagrange_target_slack)
-        storage_lagrange_penalty_global += self.storage_overflow_lambda * lagrange_s_overflow
+        storage_lagrange_penalty_global += self.storage_overflow_lambda * saturate(lagrange_s_overflow)
         if storage_overflow_violation > 0:
-            storage_lagrange_penalty_global += BASE_SPIKE * \
-                (1.0 + storage_overflow_violation)
+            storage_lagrange_penalty_global += BASE_SPIKE * spike_scale(storage_overflow_violation)
 
         if self.lagrange_updates_enabled:
             if lagrange_s_overflow > 0.0:
@@ -491,10 +493,9 @@ class FermentationEnv(FermentationPlant):
 
         lagrange_s_underflow = max(
             0.0, storage_underflow_violation - self.lagrange_target_slack)
-        storage_lagrange_penalty_global += self.storage_underflow_lambda * lagrange_s_underflow
+        storage_lagrange_penalty_global += self.storage_underflow_lambda * saturate(lagrange_s_underflow)
         if storage_underflow_violation > 0:
-            storage_lagrange_penalty_global += BASE_SPIKE * \
-                (1.0 + storage_underflow_violation)
+            storage_lagrange_penalty_global += BASE_SPIKE * spike_scale(storage_underflow_violation)
 
         if self.lagrange_updates_enabled:
             if lagrange_s_underflow > 0.0:
@@ -518,13 +519,13 @@ class FermentationEnv(FermentationPlant):
             constraint_violated = True
             violated_constraints.add(9)
             record(9, heat_violation)
-            heat_penalty += BASE_SPIKE * (1.0 + heat_violation)
+            heat_penalty += BASE_SPIKE * spike_scale(heat_violation)
         heat_edge = 1.0 - self.HEAT_BUFFER_FRAC
         if heat_total / heat_cap > heat_edge:
             depth = min(1.0, (heat_total / heat_cap - heat_edge) / self.HEAT_BUFFER_FRAC)
             heat_penalty += self.BUFFER_COEF * depth * depth
         lagrange_heat = max(0.0, heat_violation - self.lagrange_target_slack)
-        heat_penalty += self.heat_load_lambda * lagrange_heat
+        heat_penalty += self.heat_load_lambda * saturate(lagrange_heat)
         self.heat_load_lambda = float(self._update_lambda(self.heat_load_lambda, lagrange_heat))
         heat_share = (heat_q / heat_total if heat_total > 0.0
                       else np.full(self.n_reactors, 1.0 / self.n_reactors))
@@ -541,14 +542,14 @@ class FermentationEnv(FermentationPlant):
             violated_constraints.add(7)
             record(7, titer_violation[titer_viol_mask])
         lagrange_penalty_local += np.where(
-            titer_viol_mask, BASE_SPIKE * (1.0 + titer_violation), 0.0)
+            titer_viol_mask, BASE_SPIKE * spike_scale(titer_violation), 0.0)
         titer_edge = spec * (1.0 + self.TITER_BUFFER_FRAC)
         near = draining & ~titer_viol_mask & (titer_now < titer_edge)
         titer_depth = np.where(
             near, np.minimum(1.0, (titer_edge - titer_now) / (titer_edge - spec)), 0.0)
         lagrange_penalty_local += self.BUFFER_COEF * titer_depth * titer_depth
         lagrange_titer = np.maximum(0.0, titer_violation - self.lagrange_target_slack)
-        lagrange_penalty_local += self.harvest_titer_lambda * lagrange_titer
+        lagrange_penalty_local += self.harvest_titer_lambda * saturate(lagrange_titer)
         # Draining reactors update their dual; the others decay.
         self.harvest_titer_lambda = self._update_lambda(
             self.harvest_titer_lambda, np.where(draining, lagrange_titer, 0.0))

@@ -322,7 +322,7 @@ class FermentationEnvBench(FermentationPlant):
             if 0.0 < kg_above_floor < 200.0:
                 barrier_sum[i] += barrier_coef * \
                     (-np.log(kg_above_floor / 200.0 + 1e-6))
-            elif self.M[i] < 9.95:
+            elif self.M[i] < self.DRY_FLOOR:
                 spike_sum[i] += spike_coef * \
                     (1.0 + (self.DRY_FLOOR - self.M[i]) / self.Mmax[i])
                 constraint_violated = True
@@ -643,9 +643,7 @@ class FermentationEnvBench(FermentationPlant):
             "actual_a_reshaped": actual_a_reshaped_first,
         }
 
-        # The plant stops at the end of the unsafe outer step.  Lots closed by
-        # this cut are not the reactors' own violations, so the terminal
-        # accounting below charges them but does not flag them unsafe.
+        # The plant stops at the end of the unsafe outer step.
         cut_by_violation = self.terminate_on_unsafe and not done and bool(unsafe_accum.any())
         done = done or cut_by_violation
         info_out["cut_by_violation"] = cut_by_violation
@@ -655,10 +653,12 @@ class FermentationEnvBench(FermentationPlant):
             spike_coef = self.spike_coef
 
             # Constraint 8: every open lot is released or rejected, each
-            # rejection a static spike on its reactor plus the clawback.
+            # rejection a static spike on its reactor plus the clawback.  A run
+            # cut at a violation stopped before anything was due to ship, so
+            # its lots are left unjudged.
             purity_penalty = np.zeros(self.n_reactors)
             clawback = 0.0
-            for i in range(self.n_reactors):
+            for i in ([] if cut_by_violation else range(self.n_reactors)):
                 lot = self._close_lot(i)
                 if lot is None or lot["passed"]:
                     continue
@@ -667,17 +667,15 @@ class FermentationEnvBench(FermentationPlant):
                 merge_events(events, {8: 1}, {8: lot["shortfall"]}, {8: lot["shortfall"]})
                 max_purity_violation = max(max_purity_violation, lot["shortfall"])
                 terminal_ids.add(8)
-                if not cut_by_violation:
-                    unsafe_accum[i] = True
-            if self.product_mass <= 0.0:
+                unsafe_accum[i] = True
+            if self.product_mass <= 0.0 and not cut_by_violation:
                 # Shipping nothing at all fails the spec: one plant-wide event,
                 # a full miss, spread evenly like the other plant spikes.
                 purity_penalty += spike_coef * (1.0 + 1.0) / self.n_reactors
                 merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
                 max_purity_violation = 1.0
                 terminal_ids.add(8)
-                if not cut_by_violation:
-                    unsafe_accum[:] = True
+                unsafe_accum[:] = True
             total_reward -= purity_penalty + clawback / self.n_reactors
             info_out["constraint"] += float(np.sum(purity_penalty))
             info_out["clawback"] += clawback

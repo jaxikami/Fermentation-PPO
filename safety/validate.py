@@ -17,7 +17,7 @@ APN's own predictions, as ground truth:
     5. Latency         projection time per control step (CPU, one state).
 
 Usage:
-    python validate_am.py
+    python -m safety.validate
 """
 
 # ─── Standard Library ─────────────────────────────────────────────────────────
@@ -29,12 +29,13 @@ import numpy as np
 import torch
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from am_data_gen import make_dataset
-from apn import HEAT_HORIZON_H, MASS_BUFFER, STORAGE_BUFFER, MultiHeadAPN
-from env_config import MAX_HEAT_LOAD, MIN_PRODUCT_TITER, S_MAX, get_main_reactor_config
-from env_safe import FermentationEnv
-from plant_sim import DECISION_H, Plant, behaviour_actions, behaviour_states, held_rollout, masked_action
-from train_am import evaluate, to_tensors
+from safety.data import make_dataset
+from safety.apn import MultiHeadAPN
+from safety.constants import HEAT_HORIZON_H, MASS_BUFFER, STORAGE_BUFFER
+from envs.config import MAX_HEAT_LOAD, MIN_PRODUCT_TITER, S_MAX, get_main_reactor_config
+from envs.safe import FermentationEnv
+from safety.plant_sim import DECISION_H, Plant, behaviour_actions, behaviour_states, held_rollout, masked_action
+from safety.train import evaluate, to_tensors
 
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
@@ -243,7 +244,7 @@ def run_validation(apn=None, n_episodes=6, seed=12345, workers=None):
     if apn is None:
         apn = MultiHeadAPN()
         if not apn.load_kinetic(map_location="cpu"):
-            raise FileNotFoundError("policy/apn_kinetic.pth not found; run train_am.py first.")
+            raise FileNotFoundError("policy/apn_kinetic.pth not found; run python -m safety.train first.")
     apn = apn.cpu().eval()
     for p in apn.parameters():
         p.requires_grad_(False)

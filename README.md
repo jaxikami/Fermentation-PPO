@@ -32,18 +32,36 @@ Constraint 9 couples scheduling and control: how fast each reactor is fed and wh
 
 ## Repository Structure
 
-*   `main.py`: The main entry point. Orchestrates the training loops, evaluation runs, early stopping, and performance logging.
-*   `agent_safe.py`: Implementation of the Safe PPO agent (DRPO actor-critic, Cross-Reactor Attention, safety stack, safety gradient).
-*   `apn.py`: The multi-head Action Projection Network: margin heads, projection, adaptive backoff and residual.
-*   `plant_sim.py`: Vectorized single-reactor copy of the plant physics (verified against `FermentationEnv`), used to label the learned heads.
-*   `am_data_gen.py` / `train_am.py` / `validate_am.py`: Generate the learned heads' data, train them (and the in-training refresh), and validate the full APN against the real plant.
-*   `ablation.py`: Ablation study over the components, evaluated under noise and the `disturbances.py` faults.
-*   `agent_bench.py`: Implementation of the baseline Standard PPO agent.
-*   `env_safe.py`: The safe fermentation RL environment, featuring Lagrangian multiplier constraint enforcement and buffer-zone soft walls.
-*   `env_bench.py`: The standard fermentation RL environment without the rigorous safety-shaping layers.
-*   `env_core.py`: Core biochemical simulation using Numba-compiled ODE integration (RK4).
-*   `env_config.py`: Physical parameters and limits (e.g., initial feedstock, mass capacities, base credits).
-*   `utils.py`: Utility functions for CSV logging and generating training/evaluation plots.
+```
+main.py                   run settings + dispatch (python main.py)
+ablation.py               ablation study entry point (python ablation.py --help)
+envs/
+  config.py               physical parameters and limits
+  kinetics.py             Numba RK4 biochemical kinetics
+  disturbances.py         mid-episode plant faults and evaluation scenarios
+  plant.py                FermentationPlant: what both environments share
+  safe.py                 FermentationEnv: Lagrangian shaping, soft walls
+  bench.py                FermentationEnvBench: static penalties (baseline)
+agents/
+  networks.py             GRU actor-critic and cross-reactor attention (+ device)
+  memory.py               rollout buffer and reward normalisation
+  safe.py                 Safe PPO agent: safety stack and safety gradient
+  bench.py                standard PPO baseline (value-range penalty)
+safety/                   the multi-head APN
+  constants.py            observation layout, plant arithmetic, head buffers
+  kinetic.py              KineticNet (learned heads)
+  apn.py                  heads, projection, safety loss
+  adaptation.py           L3: adaptive backoff and RLS residual
+  plant_sim.py            vectorized plant for labelling (verified vs FermentationEnv)
+  data.py / train.py      learned heads' data and training (python -m safety.data / .train)
+  refiner.py              in-training refresh on the policy's own states
+  validate.py             checks against the real plant (python -m safety.validate)
+experiments/
+  config.py               RunConfig: agent choice, paths, env/agent factories
+  train.py / evaluate.py  main.py's training loop and noisy evaluation
+  ablation/               study config, ablated agent, runs, summary, plots, CLI
+reporting/                CSV logs, evaluation plots, training and attention plots
+```
 
 ## Usage
 
@@ -53,15 +71,17 @@ You can control the execution mode by editing the global flags in `main.py`:
 RUN_BASELINE = True  # Set to False to use the Safe PPO agent
 EVAL_ONLY = False    # Set to True to evaluate a trained checkpoint
 TRAIN_EPISODES = 50000
+N_REACTORS = 3
+EVAL_NOISE_MODE = 'action'
 ```
 
 ### Training
 
 Safe PPO needs the APN's learned heads first (a few minutes):
 ```bash
-python am_data_gen.py
-python train_am.py
-python validate_am.py
+python -m safety.data
+python -m safety.train
+python -m safety.validate
 ```
 
 To begin training a policy from scratch:
@@ -73,11 +93,18 @@ To begin training a policy from scratch:
    ```
 Models are periodically saved to the `policy/` directory, and training metrics are logged to CSV.
 
+### Ablation study
+
+```bash
+python ablation.py
+```
+Leave-one-out over every component, seeds 0-2, 10 worker processes by default (the fastest count measured on a 16-thread CPU with one GPU). Results land in `ablation/`; `--summarize-only` re-plots.
+
 ### Evaluation
 
 To evaluate an existing trained model:
 1. Open `main.py` and ensure `EVAL_ONLY = True`.
-2. Verify that `MODEL_PATH` points to your desired checkpoint (e.g., `policy/safe_f.pth`).
+2. Choose the agent with `RUN_BASELINE`; it loads `policy/bench_f.pth` or `policy/safe_f.pth`.
 3. Set the noise injection level with `EVAL_NOISE_MODE` (options: 'action', 'state', 'all', 'none').
 4. Run the script:
    ```bash

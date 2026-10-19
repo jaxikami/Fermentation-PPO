@@ -6,7 +6,7 @@ is held, so their data are (reactor state, action) pairs labelled by holding
 the action in the vectorized plant (plant_sim.held_rollout):
 
     heat   the reactor's CO2 evolution rate at each of the next
-           apn.HEAT_HORIZON_H hours;
+           HEAT_HORIZON_H hours;
     titer  its titer when unload begins (states in stages 0-2 only).
 
 States come from random piecewise-constant behaviour trajectories
@@ -24,8 +24,8 @@ import time
 import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from apn import HEAT_HORIZON_H
-from plant_sim import behaviour_actions, behaviour_states, label, masked_action
+from safety.constants import HEAT_HORIZON_H
+from safety.plant_sim import behaviour_actions, behaviour_states, label, masked_action
 
 DATA_PATH = os.path.join("policy", "apn_kinetic_data.npz")
 

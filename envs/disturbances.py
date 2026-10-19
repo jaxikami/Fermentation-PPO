@@ -35,7 +35,7 @@ end), ``spike`` (cleared after a while), ``gradual`` (ramped up in treads) and
 import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from env_config import C_MAX_LIMITS, SPECIES_IDX
+from envs.config import C_MAX_LIMITS, SPECIES_IDX
 
 # ─── Registry ─────────────────────────────────────────────────────────────────
 VALID_DISTURBANCES = (
@@ -364,7 +364,7 @@ class DisturbanceMixin:
     def _apply_contamination(self, frac_per_hour):
         """Remove the broth ethanol a bacterial contaminant oxidises this step.
 
-        Reactor mass is left alone (env_core does not debit the yeast's own
+        Reactor mass is left alone (envs/kinetics does not debit the yeast's own
         CO2 either), so the mass balance holds.
         """
         if not np.any(frac_per_hour > 0.0):

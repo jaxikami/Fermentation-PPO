@@ -21,13 +21,13 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from env_config import (
+from envs.config import (
     BASE_CREDITS, C_C5_BASE, C_LF_BASE, C_MAX_LIMITS, HEAT_LOAD_SCALE,
     MAX_FLOW_OUT_REAC, SPECIES_IDX, TIME_STEP_DURATION, get_main_reactor_config
 )
-from env_core import _ETA, _PH_G_FACTOR, _PH_X_FACTOR, calculate_rates_numba, integrate_rk4
+from envs.kinetics import _ETA, _PH_G_FACTOR, _PH_X_FACTOR, calculate_rates_numba, integrate_rk4
 
-DISCHARGE_CUTOFF = 0.02        # env_safe.DISCHARGE_CUTOFF
+DISCHARGE_CUTOFF = 0.02        # envs.plant.DISCHARGE_CUTOFF
 N_SUBSTEPS = 30                # FermentationEnv.n_inner_steps
 DECISION_H = 5                 # FermentationEnv.control_action_interval
 FEED_CAP = 0.95                # the overflow head's wall
@@ -97,7 +97,7 @@ class Plant:
         ]).astype(np.float32)
 
     def heat_load(self):
-        """CO2 evolution rate per reactor (kg/h), as env_safe.heat_load()."""
+        """CO2 evolution rate per reactor (kg/h), as FermentationPlant.heat_load()."""
         return calculate_rates_numba(self.C, self.params)[:, I_CO2] * self.M * HEAT_LOAD_SCALE
 
     # ── Dynamics ──────────────────────────────────────────────────────────────
@@ -371,7 +371,7 @@ def check_against_env(hours=600, seed=0):
         Max absolute differences over the episode: dict with 'C', 'M',
         'stage', 'credits' and 'heat'.
     """
-    from env_safe import FermentationEnv
+    from envs.safe import FermentationEnv
     cfg = get_main_reactor_config()
     env = FermentationEnv(3, cfg['Mmax'], cfg['max_flow_LF'], cfg['max_flow_C5'])
     env.initial_lf = env.initial_c5 = 1e12   # unlimited feedstock, as Plant assumes

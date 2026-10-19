@@ -46,7 +46,7 @@ agents/
   networks.py             GRU actor-critic and cross-reactor attention (+ device)
   memory.py               rollout buffer and reward normalisation
   safe.py                 Safe PPO agent: safety stack and safety gradient
-  bench.py                standard PPO baseline (value-range penalty)
+  bench.py                standard PPO baseline (static penalties)
 safety/                   the multi-head APN
   constants.py            observation layout, plant arithmetic, head buffers
   kinetic.py              KineticNet (learned heads)

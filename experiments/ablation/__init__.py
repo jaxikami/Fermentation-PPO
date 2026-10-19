@@ -106,7 +106,7 @@ Cost:
 Outputs (under --out, default ablation/):
     runs/<config>__seed<k>/train_log.csv   per-episode training metrics
     runs/<config>__seed<k>/eval.json       evaluation metrics and run metadata
-    runs/<config>__seed<k>/policy.pth      final policy weights
+    runs/<config>__seed<k>/policy.pth      final policy weights and refined KineticNet
     summary.csv                            mean and std across seeds per
                                            (config, scenario)
     ablation_curves.png                    learning curves against the full model

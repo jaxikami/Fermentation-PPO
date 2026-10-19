@@ -11,6 +11,7 @@ import torch
 import tqdm
 
 # ─── Local ────────────────────────────────────────────────────────────────────
+from agents.checkpoint import load_checkpoint, save_checkpoint
 from agents.memory import PPOMemory
 from agents.networks import device
 from experiments.evaluate import run_evaluation
@@ -19,13 +20,6 @@ from reporting.training_plots import plot_training_results
 
 warnings.filterwarnings("ignore", category=UserWarning,
                         message=r".*Detected call of `lr_scheduler\.step\(\)` before `optimizer\.step\(\)`.*")
-
-
-def _load_policy(agent, path):
-    """Load a saved policy checkpoint into both of the agent's policy copies."""
-    state_dict = torch.load(path, map_location=device, weights_only=True)
-    agent.policy.load_state_dict(state_dict)
-    agent.policy_old.load_state_dict(state_dict)
 
 
 def train(cfg):
@@ -204,7 +198,7 @@ def train(cfg):
                 best_avg_reward = avg_reward
                 no_improve_count = 0
                 os.makedirs(os.path.dirname(cfg.inter_path), exist_ok=True)
-                torch.save(agent.policy.state_dict(), cfg.inter_path)
+                save_checkpoint(agent, cfg.inter_path)
                 best_saved = True
             else:
                 no_improve_count += 1
@@ -242,9 +236,9 @@ def train(cfg):
 
     # Evaluate the best checkpoint, not the weights early stopping gave up on.
     if best_saved:
-        _load_policy(agent, cfg.inter_path)
+        load_checkpoint(agent, cfg.inter_path)
     os.makedirs(os.path.dirname(cfg.model_path), exist_ok=True)
-    torch.save(agent.policy.state_dict(), cfg.model_path)
+    save_checkpoint(agent, cfg.model_path)
     plot_training_results(all_rewards, full_comp_history,
                           benchmark=cfg.baseline)
     run_evaluation(env, agent, noise_mode=cfg.eval_noise_mode, benchmark=cfg.baseline)

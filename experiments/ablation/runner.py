@@ -16,6 +16,7 @@ import torch
 import tqdm
 
 # ─── Local ────────────────────────────────────────────────────────────────────
+from agents.checkpoint import save_checkpoint
 from agents.memory import PPOMemory
 from agents.networks import device
 from envs.disturbances import apply_schedule, eval_schedule
@@ -142,7 +143,7 @@ def train_run(cfg, seed, settings, run_dir):
                       flush=True)
 
     elapsed = time.perf_counter() - t_start
-    torch.save(agent.policy.state_dict(), run_dir / "policy.pth")
+    save_checkpoint(agent, run_dir / "policy.pth")
     return agent, {
         "hours": elapsed / 3600.0,
         "s_per_episode": elapsed / n_episodes,

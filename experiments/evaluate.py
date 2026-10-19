@@ -9,6 +9,7 @@ import torch
 import tqdm
 
 # ─── Local ────────────────────────────────────────────────────────────────────
+from agents.checkpoint import load_checkpoint
 from agents.networks import device
 from reporting.evaluation_plots import plot_evaluation_results
 from reporting.training_plots import plot_cross_reactor_attention
@@ -373,14 +374,9 @@ def evaluate_only(cfg):
             "Train it first or point main.py at a valid checkpoint."
         )
 
-    try:
-        state_dict = torch.load(
-            cfg.model_path, map_location=device, weights_only=True)
-    except TypeError:
-        state_dict = torch.load(cfg.model_path, map_location=device)
-
-    agent.policy.load_state_dict(state_dict)
-    agent.policy_old.load_state_dict(agent.policy.state_dict())
+    if not load_checkpoint(agent, cfg.model_path) and not cfg.baseline:
+        print("[Checkpoint] No refined KineticNet saved with this policy; "
+              "the APN uses the KineticNet from disk.")
     agent.policy.eval()
     agent.policy_old.eval()
 

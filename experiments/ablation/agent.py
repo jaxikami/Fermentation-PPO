@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 # ─── Local ────────────────────────────────────────────────────────────────────
+from agents.checkpoint import load_checkpoint
 from agents.networks import device
 from agents.safe import PPO_Agent as SafePPO_Agent
 from envs.config import get_main_reactor_config
@@ -165,18 +166,17 @@ def make_env(use_lagrangian):
 
 
 def load_agent(cfg, run_dir):
-    """Rebuild a trained variant from its saved policy.pth.
+    """Rebuild a trained variant from its saved policy.pth (and refined KineticNet).
 
     Args:
         cfg: AblationConfig of the variant.
         run_dir: Run directory holding policy.pth.
 
     Returns:
-        AblationAgent with the trained policy in both policy and policy_old.
+        AblationAgent with the trained policy in both policy and policy_old,
+        and the KineticNet refined in training if the run saved it.
     """
     env = make_env(cfg.lagrangian)
     agent = AblationAgent(env.stateDim, env.actionDim, cfg)
-    weights = torch.load(run_dir / "policy.pth", map_location=device)
-    agent.policy.load_state_dict(weights)
-    agent.policy_old.load_state_dict(weights)
+    load_checkpoint(agent, run_dir / "policy.pth")
     return agent

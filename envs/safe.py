@@ -98,7 +98,9 @@ class FermentationEnv(FermentationPlant):
         # ensuring PPO gradient always has a nonzero constraint-aware signal.
         # (The underflow violation is normalized by DRY_FLOOR, so its signal
         # spans [0, 1] instead of being crushed by division by Mmax.)
-        self.BUFFER_COEF = 0.02
+        # Kept well below BASE_SPIKE (0.1): at 0.02 the walls plus purity
+        # shaping cost about as much as production in violation-free episodes.
+        self.BUFFER_COEF = 0.005
         self.OVERFLOW_BUFFER_FRAC = 0.10        # Activates at 90% Mmax
         self.UNDERFLOW_BUFFER_KG = 100.0        # Activates at M < 100 kg
         self.STORAGE_OVERFLOW_BUFFER_FRAC = 0.10  # Activates at 90% S_max
@@ -114,7 +116,9 @@ class FermentationEnv(FermentationPlant):
         # 0.3); the same ratio here against BASE_SPIKE = 0.1 gives 1.0.
         self.TITER_BUFFER_FRAC = 0.15
         self.PURITY_BUFFER_FRAC = 0.15
-        self.PURITY_SHAPING_COEF = 0.02
+        # Dense, on every lot below 1.15x spec (including lots still ramping
+        # up), so it is kept small to not penalise ordinary production.
+        self.PURITY_SHAPING_COEF = 0.002
         self.PURITY_PENALTY_COEF = 1.0
 
         # ── Plant heat removal (shared cooling loop) ──────────────────────

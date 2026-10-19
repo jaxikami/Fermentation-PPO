@@ -41,10 +41,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
        - Shaded min/max band from all evaluation episodes.
        - Dotted 100% hard limit and 95% safety-buffer limit lines.
        - Violation episode counts annotated in the legend.
-    3. A Total-System aggregated overview plot that tracks:
-       - Cumulative extracted ethanol yield vs centralized global storage capacity.
-       - Systemic overall feed requests and combined outflow extraction rates.
-       - Number of catastrophic physics boundary violations breached during the rollout.
+    3. A Total-System overview plot, panels stacked top to bottom:
+       - Cumulative harvested ethanol and average outlet concentration.
+       - Episodes in which each constraint was violated, over all eval episodes.
 
     Args:
         time_hours: X-axis simulation time in hours.
@@ -243,10 +242,10 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
             out_dir, f'volume{i+1}_{_suffix}.png'), dpi=150)
         plt.close(fig_vol)
 
-    # Total summary figure: 1 x 3.
+    # Total summary figure: 2 x 1.
     # System-level overview panels:
-    #   1) ethanol output, 2) aggregated flows, 3) violation-type counts.
-    fig_total, axes_total = plt.subplots(1, 3, figsize=(18, 5.5))
+    #   1) ethanol output (top), 2) violation-type counts (bottom).
+    fig_total, axes_total = plt.subplots(2, 1, figsize=(10, 9))
     fig_total.suptitle('Evaluation Total Summary - Best Episode',
                        fontsize=13, fontweight='bold')
 
@@ -289,54 +288,10 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
                   fontsize='x-small', loc='upper left')
     ax_eth.grid(True, linestyle='--', alpha=0.4)
 
-    # (1) Total flows — three separate y-axes: LF left, C5 right, Outflow far-right
-    # Aggregates all reactors to show total plant-level feed and discharge
-    # demand profile through the episode.
-    ax_flow_total = axes_total[1]
-    ax_flow_total_c5 = ax_flow_total.twinx()   # first right spine: C5
-    # second right spine: Outflow (offset outward)
-    ax_flow_total_out = ax_flow_total.twinx()
-    ax_flow_total_out.spines['right'].set_position(('outward', 60))
-    ax_flow_total_out.spines['right'].set_visible(True)
-
-    total_lf = np.zeros(len(t_plot))
-    total_c5 = np.zeros(len(t_plot))
-    total_out = np.zeros(len(t_plot))
-    for i in range(n_reactors):
-        total_lf += np.array(flows[f'LF_{i+1}'])[::stride]
-        total_c5 += np.array(flows[f'C5_{i+1}'])[::stride]
-        total_out += np.array(flows[f'Out_{i+1}'])[::stride]
-
-    lf_tot,  = ax_flow_total.step(
-        t_plot, total_lf,  where='post', label='Total LF In',
-        linewidth=1.8, color='tab:blue')
-    c5_tot,  = ax_flow_total_c5.step(
-        t_plot, total_c5,  where='post', label='Total C5 In',
-        linewidth=1.8, linestyle='--', color='tab:orange')
-    out_tot, = ax_flow_total_out.step(
-        t_plot, total_out, where='post', label='Total Outflow',
-        linewidth=1.6, linestyle='-.', color='tab:red')
-
-    ax_flow_total.set_title('Total Control Flows')
-    ax_flow_total.set_xlabel('Time (hours)')
-    ax_flow_total.set_ylabel('Total LF (kg/s)', color='tab:blue')
-    ax_flow_total.tick_params(axis='y', labelcolor='tab:blue')
-    ax_flow_total_c5.set_ylabel('Total C5 (kg/s)', color='tab:orange')
-    ax_flow_total_c5.tick_params(axis='y', labelcolor='tab:orange')
-    ax_flow_total_out.set_ylabel('Total Outflow (kg/s)', color='tab:red')
-    ax_flow_total_out.tick_params(axis='y', labelcolor='tab:red')
-    ax_flow_total.set_ylim(bottom=0)
-    ax_flow_total_c5.set_ylim(bottom=0)
-    ax_flow_total_out.set_ylim(bottom=0)
-    combined_tot = [lf_tot, c5_tot, out_tot]
-    ax_flow_total.legend(combined_tot, [l.get_label() for l in combined_tot],
-                         fontsize='x-small')
-    ax_flow_total.grid(True, linestyle='--', alpha=0.4)
-
-    # (2) Constraint violation type counts across all eval episodes
+    # (1) Constraint violation type counts across all eval episodes
     # Histogram of which safety constraints were triggered (episode-level),
     # useful for quickly identifying dominant failure modes.
-    ax_viol = axes_total[2]
+    ax_viol = axes_total[1]
     VIOL_LABELS = {
         1: 'Reactor\nOverflow',
         2: 'Reactor\nDrying',
@@ -380,6 +335,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     ax_viol.set_title(f'Constraint Violations ({n_eval_episodes} episodes)')
     ax_viol.set_ylabel('Episodes Triggered')
     ax_viol.yaxis.get_major_locator().set_params(integer=True)
+    ax_viol.set_ylim(0, max(1, max(bar_values, default=0)) * 1.12)  # room for value labels
     ax_viol.grid(axis='y', linestyle='--', alpha=0.4)
     if cheat and not benchmark and max(bar_values, default=0) <= SAFE_VIOL_YMAX_CAP:
         ax_viol.set_ylim(0, SAFE_VIOL_YMAX_CAP)

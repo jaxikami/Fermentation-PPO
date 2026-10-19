@@ -43,6 +43,11 @@ class RunConfig:
         return os.path.join("policy", "bench_inter.pth" if self.baseline else "safe_inter.pth")
 
     @property
+    def static_phase_path(self):
+        """Baseline only: best checkpoint of the static-penalty phase, kept at the switch."""
+        return os.path.join("policy", "bench_static_inter.pth")
+
+    @property
     def log_file(self):
         return "training_bench_log.csv" if self.baseline else "training_log.csv"
 

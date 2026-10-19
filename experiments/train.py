@@ -3,6 +3,7 @@
 # ─── Standard Library ─────────────────────────────────────────────────────────
 from collections import deque
 import os
+import shutil
 import warnings
 
 # ─── Third-Party ──────────────────────────────────────────────────────────────
@@ -20,6 +21,31 @@ from reporting.training_plots import plot_training_results
 warnings.filterwarnings("ignore", category=UserWarning,
                         message=r".*Detected call of `lr_scheduler\.step\(\)` before `optimizer\.step\(\)`.*")
 
+
+def full_horizon_return(env, agent, n_episodes):
+    """Mean environment return of n_episodes run over the plant's full horizon.
+
+    The baseline's value-range phase trains on episodes cut at the first
+    unsafe step, so its early stopping judges the policy on full episodes
+    (no termination on violation, no learning), on the same static-penalty
+    reward as the first phase.
+    """
+    terminate = env.terminate_on_unsafe
+    env.terminate_on_unsafe = False
+    returns = []
+    for _ in range(n_episodes):
+        state = env.reset()
+        done = False
+        ep_return = 0.0
+        while not done:
+            action, _, _, _ = agent.select_action(state)
+            state, reward, done, _ = env.step(action)
+            ep_return += float(np.sum(reward))
+        returns.append(ep_return)
+    env.terminate_on_unsafe = terminate
+    return float(np.mean(returns))
+
+
 def train(cfg):
     """Run the primary PPO training loop and post-training evaluation.
 
@@ -28,6 +54,12 @@ def train(cfg):
     tuned RL hyperparameters and Learning Rate schedules, runs continuous trajectory 
     collection rollouts, and executes batch gradient descent optimization. 
     Performance is tracked and recorded to CSV, automatically saving the best actor models.
+
+    The baseline trains in two phases.  It first learns from the environment's
+    static penalties; when that reward plateaus (the early-stopping rule), it
+    switches to the value-range penalty with episodes that end at the first
+    unsafe step, re-fits the critic alone for CRITIC_WARMUP_UPDATES updates,
+    and then early-stops on full-horizon evaluation returns.
 
     Args:
         cfg: RunConfig of the run.
@@ -56,6 +88,13 @@ def train(cfg):
     min_improvement = 1e-4
     best_avg_reward = -float('inf')
     no_improve_count = 0
+
+    # ---------------- Baseline value-range phase ----------------
+    CRITIC_WARMUP_UPDATES = 5   # critic-only updates right after the switch
+    FULL_EVAL_EVERY = 100       # episodes between full-horizon evaluations
+    FULL_EVAL_EPISODES = 5
+    critic_warmup_left = 0
+    sched_credit = 0.0
 
     # ---------------- Agent and memory ----------------
     agent = cfg.make_agent(env, lr_actor_init, lr_critic_init, gamma, K_epochs,
@@ -142,14 +181,23 @@ def train(cfg):
             global_step += 1
 
             if global_step % update_timestep == 0:
-                agent.learn(memory)
+                if critic_warmup_left > 0:
+                    agent.learn(memory, critic_only=True)
+                    critic_warmup_left -= 1
+                else:
+                    agent.learn(memory)
                 memory.clear()
 
         # Perfect run flag: survived full episode horizon.
         is_perfect_run = 1.0 if env.time_step_count >= env.max_steps else 0.0
 
-        # Advance LR schedule after optimizer has already stepped this episode.
-        scheduler.step()
+        # Advance LR schedule after optimizer has already stepped this episode,
+        # by full-episode equivalents once episodes can end at a violation.
+        sched_credit += (env.time_step_count / env.max_steps
+                         if getattr(env, "terminate_on_unsafe", False) else 1.0)
+        while sched_credit >= 1.0:
+            scheduler.step()
+            sched_credit -= 1.0
         # Safe-action diversity metric.
         if episode_safe_actions:
             ep_action_std = float(np.std(np.stack(episode_safe_actions)))
@@ -190,12 +238,22 @@ def train(cfg):
             'P_noop%': f'{100*proj_stats["noop"]/max(proj_stats["calls"],1):.0f}' if proj_stats else '-',
             'P_avgIt': f'{proj_stats["avg_it"]:.1f}' if proj_stats else '-',
             # Learned unsafe-transition penalty V_MIN - V_MAX (baseline only).
-            'R_unsafe': (f'{agent.value_range.penalty:.3f}' if cfg.baseline else '-'),
+            'R_unsafe': (f'{agent.value_range.penalty:.3f}'
+                         if cfg.baseline and agent.use_value_range else '-'),
         })
 
-        # Early stopping after warmup.
-        if episode > EARLY_STOP_WARMUP and len(rewards_window) == window_size:
-            avg_reward = np.mean(rewards_window)
+        # Early stopping after warmup: on the training reward, or in the
+        # baseline's value-range phase on full-horizon evaluations.
+        value_range_phase = cfg.baseline and agent.use_value_range
+        if value_range_phase:
+            check = critic_warmup_left == 0 and episode % FULL_EVAL_EVERY == 0
+            patience = EARLY_STOP_PATIENCE // FULL_EVAL_EVERY
+        else:
+            check = episode > EARLY_STOP_WARMUP and len(rewards_window) == window_size
+            patience = EARLY_STOP_PATIENCE
+        if check:
+            avg_reward = (full_horizon_return(env, agent, FULL_EVAL_EPISODES)
+                          if value_range_phase else np.mean(rewards_window))
 
             if avg_reward > best_avg_reward * (1 + min_improvement):
                 best_avg_reward = avg_reward
@@ -230,12 +288,28 @@ def train(cfg):
                     )
                     log_to_csv(log_files[i], log_data)
 
-            if no_improve_count >= EARLY_STOP_PATIENCE:
+            if no_improve_count >= patience and cfg.baseline and not agent.use_value_range:
+                # The static-penalty reward has plateaued: switch to the
+                # value-range penalty, keeping that phase's best policy aside.
+                print(f"\n[Value-range phase] Static-penalty reward plateaued at "
+                      f"episode {episode} (best avg reward {best_avg_reward:.3f}); "
+                      f"switching to the value-range penalty with termination on violation.")
+                if os.path.exists(cfg.inter_path):
+                    shutil.copy(cfg.inter_path, cfg.static_phase_path)
+                agent.start_value_range()
+                env.terminate_on_unsafe = True
+                memory.clear()
+                critic_warmup_left = CRITIC_WARMUP_UPDATES
+                best_avg_reward = -float('inf')
+                no_improve_count = 0
+            elif no_improve_count >= patience:
                 print(f"\n[Early Stopping] No improvement for "
                       f"{EARLY_STOP_PATIENCE} episodes. "
                       f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
+    if cfg.baseline:
+        env.terminate_on_unsafe = False  # evaluate over the full horizon
     os.makedirs(os.path.dirname(cfg.model_path), exist_ok=True)
     torch.save(agent.policy.state_dict(), cfg.model_path)
     plot_training_results(all_rewards, full_comp_history,

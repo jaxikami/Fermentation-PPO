@@ -14,6 +14,7 @@ Key components:
     ValueRangePenalty: Learned unsafe-transition penalty (Nangue Tasse et
         al., "An Unreasonably Simple Approach to Safe RL", RLJ 2026).
     PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT), trained
+        on the environment's static penalties, then (start_value_range())
         with the value-range penalty on unsafe transitions.
 """
 
@@ -235,7 +236,10 @@ class PPO_Agent:
         optimizer: Optimizer over actor/critic parameter groups.
         policy_old: Rollout policy snapshot.
         valueLoss: Value-loss criterion.
-        value_range: ValueRangePenalty applied to every stored transition.
+        value_range: ValueRangePenalty applied to every stored transition
+            once use_value_range is on.
+        use_value_range: Off: learn from the environment's reward (static
+            penalties).  On: learn from the value-range penalty.
     """
 
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma,
@@ -254,6 +258,7 @@ class PPO_Agent:
             latent_dim: Width of latent Gaussian policy space.
         """
         self.value_range = ValueRangePenalty()
+        self.use_value_range = False
         self._last_values = None
         self.gamma = gamma
         self.eps_clip = eps_clip
@@ -315,18 +320,23 @@ class PPO_Agent:
                 log_prob.cpu().numpy(),
                 state_t.cpu().numpy())
 
+    def start_value_range(self):
+        """Switch from the static penalties to the value-range penalty, bounds at 0."""
+        self.value_range = ValueRangePenalty()
+        self.use_value_range = True
+
     def shape_transition(self, reward, done, info):
         """Turn one environment transition into the reward and terminal flags to learn from.
 
-        Applies the value-range penalty (Algorithm 1 of Nangue Tasse et
+        Before start_value_range() the transition is returned unchanged.
+        After it, applies the value-range penalty (Algorithm 1 of Nangue Tasse et
         al., 2026): the bounds are updated
         with this step's rewards and the V(s_t) computed in select_action(),
         and each reactor whose transition was unsafe (info["unsafe_reactors"])
         gets R_unsafe = V_MIN - V_MAX in place of its reward.  The paper
-        assumes a violation ends the episode; the plant here runs on, so an
-        unsafe transition is instead terminal for that reactor's return (no
-        bootstrapping past it).  The policy is feedforward, so the steps
-        after it are an ordinary new start from the state the plant is in.
+        assumes a violation ends the episode, as the environment does with
+        terminate_on_unsafe on; an unsafe transition is terminal for that
+        reactor's return either way (no bootstrapping past it).
 
         Args:
             reward: Environment rewards of shape [n_reactors].
@@ -337,11 +347,13 @@ class PPO_Agent:
             A tuple of (rewards of shape [n_reactors], boolean terminal flags
             of shape [n_reactors]).
         """
+        if not self.use_value_range:
+            return reward, done
         unsafe = np.asarray(info["unsafe_reactors"], dtype=bool)
         shaped = self.value_range.shape(reward, self._last_values, unsafe)
         return shaped, np.logical_or(done, unsafe)
 
-    def learn(self, memory, batch_size=None, lam=0.95):
+    def learn(self, memory, batch_size=None, lam=0.95, critic_only=False):
         """Run a flat PPO update with feedforward value estimation.
 
         Flat PPO update — no TBPTT, no recurrent state.
@@ -354,6 +366,9 @@ class PPO_Agent:
             memory: Rollout buffer containing trajectories.
             batch_size: Unused, kept for API compatibility.
             lam: GAE lambda for bias-variance trade-off.
+            critic_only: Fit only the critic head to the returns (the shared
+                encoder and the actor stay fixed), to re-fit the value scale
+                after the reward changes.
         """
         # ── Materialise rollout memory as GPU tensors ────────────────────────
         if memory._preallocated:
@@ -411,6 +426,17 @@ class PPO_Agent:
         for _ in range(self.K_epochs):
             np.random.shuffle(indices)
             idx = torch.tensor(indices, device=device)
+
+            if critic_only:
+                with torch.no_grad():
+                    feat = self.policy.encoder(states_flat[idx])
+                state_values = self.policy.critic(feat).squeeze(-1)
+                loss = 0.5 * self.valueLoss(state_values, rets_flat[idx])
+                self.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.policy.critic.parameters(), 0.5)
+                self.optimizer.step()
+                continue
 
             logprobs, state_values, dist_entropy = self.policy.evaluate(
                 states_flat[idx], latents_flat[idx])

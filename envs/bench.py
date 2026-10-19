@@ -71,6 +71,9 @@ class FermentationEnvBench(FermentationPlant):
         self._init_plant(n_reactors, Mmax, max_flow_LF, max_flow_C5, control_action_interval)
         # Static spike charged on any violation, scaled by (1 + depth).
         self.spike_coef = 0.1
+        # End the episode on the first unsafe outer step (the termination the
+        # value-range penalty assumes); the baseline's training switches it on.
+        self.terminate_on_unsafe = False
         self._init_disturbances()
         self.reset()
 
@@ -526,7 +529,8 @@ class FermentationEnvBench(FermentationPlant):
             A tuple of:
                 - state: Next normalized state, shape [n_reactors, 28].
                 - total_reward: Per-reactor accumulated reward over repeats.
-                - done: Episode termination flag.
+                - done: Episode termination flag (also set by an unsafe step
+                  when terminate_on_unsafe is on).
                 - info_out: Aggregated diagnostics for the outer step.
         """
         total_prod = 0.0
@@ -639,6 +643,13 @@ class FermentationEnvBench(FermentationPlant):
             "actual_a_reshaped": actual_a_reshaped_first,
         }
 
+        # The plant stops at the end of the unsafe outer step.  Lots closed by
+        # this cut are not the reactors' own violations, so the terminal
+        # accounting below charges them but does not flag them unsafe.
+        cut_by_violation = self.terminate_on_unsafe and not done and bool(unsafe_accum.any())
+        done = done or cut_by_violation
+        info_out["cut_by_violation"] = cut_by_violation
+
         if done:
             terminal_ids = set()
             spike_coef = self.spike_coef
@@ -656,7 +667,8 @@ class FermentationEnvBench(FermentationPlant):
                 merge_events(events, {8: 1}, {8: lot["shortfall"]}, {8: lot["shortfall"]})
                 max_purity_violation = max(max_purity_violation, lot["shortfall"])
                 terminal_ids.add(8)
-                unsafe_accum[i] = True
+                if not cut_by_violation:
+                    unsafe_accum[i] = True
             if self.product_mass <= 0.0:
                 # Shipping nothing at all fails the spec: one plant-wide event,
                 # a full miss, spread evenly like the other plant spikes.
@@ -664,7 +676,8 @@ class FermentationEnvBench(FermentationPlant):
                 merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
                 max_purity_violation = 1.0
                 terminal_ids.add(8)
-                unsafe_accum[:] = True
+                if not cut_by_violation:
+                    unsafe_accum[:] = True
             total_reward -= purity_penalty + clawback / self.n_reactors
             info_out["constraint"] += float(np.sum(purity_penalty))
             info_out["clawback"] += clawback

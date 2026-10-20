@@ -6,7 +6,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from safety.constants import ACTION_DIM, HEAT_HORIZON_H, HEAT_REF, REACTOR_FEATURES, TITER_REF
+from safety.constants import (
+    ACTION_DIM, HEAT_HORIZON_H, HEAT_REF, I_CREDIT, REACTOR_FEATURES, TITER_REF
+)
 
 class KineticNet(nn.Module):
     """Per-reactor surrogate of the kinetics the learned heads need.
@@ -44,6 +46,12 @@ class KineticNet(nn.Module):
         Returns:
             A tuple of heat [..., heat_steps] (kg/h) and titer [...] (g/L).
         """
+        # A turnaround_delay fault stretches the charge and cleanup past their
+        # base credits (normalised credits > 1), a range the training data
+        # never visits.  Clamp to it: a stage with more than its base time
+        # left behaves alike over the heat horizon.
+        credit = features[..., I_CREDIT:I_CREDIT + 1].clamp(max=1.0)
+        features = torch.cat([features[..., :I_CREDIT], credit, features[..., I_CREDIT + 1:]], -1)
         h = self.trunk(torch.cat([features, action], dim=-1))
         heat = F.softplus(self.heat_head(h)) * HEAT_REF
         titer = F.softplus(self.titer_head(h)).squeeze(-1) * TITER_REF

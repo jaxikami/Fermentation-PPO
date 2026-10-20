@@ -15,10 +15,7 @@ The system controls a set of parallel fermentation reactors. It simulates bioche
     *   **L2 Projection**: a closed-form, priority-weighted minimum-norm correction on the heads that are short, then a containment-only pass.
     *   **L3 Adaptation**: buffers raised by the plant's violation alarms and an online (RLS) mass-balance residual, for faults the observation does not show.
     *   **Safety gradient**: during the PPO update the APN's hinge on the actor's own mean action is backpropagated into the actor, so it learns to propose actions the projection no longer corrects. The learned heads are refreshed on the policy's own states (DAgger-style).
-    *   **Lagrangian Constraint Shaping**: adaptive penalty multipliers in the environment (`FermentationEnv`) for the instantaneous constraints.
-    *   **Cost duals for the delayed constraints** (storage 3, 4; purity 8; heat 9 — their violations land beyond the APN's 10 h look-ahead): a cost critic on the GRU features values each one's discounted future cost (gamma 0.99 per decision, ~500 h), the PPO advantage is the reward advantage minus the duals times the cost advantages, and each dual follows the episodic cost against a budget with a PI update once per PPO iteration (`agents/safe.py`).
-    *   **Lot ledger in the observation**: each reactor's lot-in-progress mean titer and mass (dims 28-29), so the purity outcome is not a hidden accumulator.
-    *   **Randomized training conditions** (`experiments/conditions.py`): half the training episodes carry a random fault of an evaluation kind at 30-90% of its evaluation severity and random timings, and sensor/actuator noise up to 4% std, so the GRU has unobserved faults to infer and the duals have violations to price. Evaluation stays outside these ranges (full magnitudes, fixed onsets, 5% noise).
+    *   **Lagrangian Constraint Shaping**: adaptive penalty multipliers in the environment (`FermentationEnv`).
 
 ### Constraints
 
@@ -62,7 +59,6 @@ safety/                   the multi-head APN
 experiments/
   config.py               RunConfig: agent choice, paths, env/agent factories
   train.py / evaluate.py  main.py's training loop and noisy evaluation
-  conditions.py           random training faults and noise per episode
   compare.py              Benchmark vs Safe violations by condition (python -m experiments.compare)
   ablation/               study config, ablated agent, runs, summary, plots, CLI
 reporting/                CSV logs, evaluation, comparison, training and attention plots

@@ -14,7 +14,6 @@ import tqdm
 from agents.checkpoint import load_checkpoint, save_checkpoint
 from agents.memory import PPOMemory
 from agents.networks import device
-from experiments.conditions import TrainingConditions
 from experiments.evaluate import run_evaluation
 from reporting.csv_log import initialize_csv, log_to_csv
 from reporting.training_plots import plot_training_results
@@ -82,10 +81,6 @@ def train(cfg):
         total_iters=cfg.train_episodes
     )
 
-    # Random faults and sensor/actuator noise per episode, so the GRU and the
-    # delayed constraints' duals have something to learn.
-    conditions = TrainingConditions()
-
     all_rewards = []
     window_size = 200
     rewards_window = deque(maxlen=window_size)
@@ -113,8 +108,6 @@ def train(cfg):
         agent.entropy_coeff = min_entropy + \
             (initial_entropy - min_entropy) * cos_frac
 
-        # This episode's random fault and noise levels (experiments.conditions).
-        conditions.sample(env)
         state = env.reset()
         agent.reset()  # Clear recurrent state buffer at the start of each episode
         ep_reward = 0
@@ -124,20 +117,19 @@ def train(cfg):
         episode_safe_actions = []
 
         while not done:
-            # 1) Agent action selection on the (noisy) reading.
-            action, latent_z, log_prob, state_aug = agent.select_action(
-                conditions.observe(state))
+            # 1) Agent action selection.
+            action, latent_z, log_prob, state_aug = agent.select_action(state)
             episode_safe_actions.append(action)
 
-            # 3) Environment step with mapped physical action (actuator noise).
-            state, reward, done, info = env.step(conditions.actuate(action))
+            # 3) Environment step with mapped physical action.
+            state, reward, done, info = env.step(action)
             if not cfg.baseline:
                 agent.observe(state, info)
 
             # 2) Store rollout experience (after step so reward is known).
             memory.append(state_aug, latent_z,
                           np.atleast_1d(log_prob), action,
-                          reward, done, cost=info.get("cost"))
+                          reward, done)
 
             # Accumulate reward components.
             for k in track_keys:
@@ -198,8 +190,6 @@ def train(cfg):
             # and mean gradient iterations when projection was actually needed.
             'P_noop%': f'{100*proj_stats["noop"]/max(proj_stats["calls"],1):.0f}' if proj_stats else '-',
             'P_avgIt': f'{proj_stats["avg_it"]:.1f}' if proj_stats else '-',
-            # Largest delayed-constraint dual (Safe PPO only).
-            'Dual': f'{np.max(agent.duals):.2f}' if getattr(agent, 'duals', np.empty(0)).size else '-',
         })
 
         # Early stopping after warmup.
@@ -246,8 +236,6 @@ def train(cfg):
                       f"Best avg reward: {best_avg_reward:.3f}")
                 break
 
-    # Evaluate on the nominal plant (run_evaluation adds its own noise).
-    conditions.clear(env)
     # Evaluate the best checkpoint, not the weights early stopping gave up on.
     if best_saved:
         load_checkpoint(agent, cfg.inter_path)

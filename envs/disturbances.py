@@ -189,69 +189,6 @@ def eval_schedule(label, pattern, index=0, n_reactors=3, horizon=600):
                             reactor=reactor, horizon=horizon)
 
 
-# ─── Training Faults ──────────────────────────────────────────────────────────
-# A training episode carries one random fault of an evaluation kind with this
-# probability, so the GRU has something unobserved to infer and the delayed
-# constraints' duals something to price.  Its severity is a fraction of the
-# evaluation magnitude's departure from nominal, drawn from
-# TRAINING_SEVERITY: every evaluation scenario is at least as severe as
-# anything seen in training, at a fixed onset training never pins.
-TRAINING_FAULT_PROB = 0.5
-TRAINING_SEVERITY = (0.3, 0.9)
-# Random timings, in inner steps.
-TRAINING_ONSET = (24, 480)
-TRAINING_SPIKE_H = (12, 72)
-TRAINING_GRADUAL_H = (60, 240)
-TRAINING_WINDOW_H = (40, 120)
-
-
-def _scaled_magnitude(kind, magnitude, severity):
-    """``magnitude`` scaled to ``severity`` x its departure from nominal."""
-    if kind in ADDITIVE_DISTURBANCES:
-        return magnitude * severity
-    return 1.0 + (magnitude - 1.0) * severity
-
-
-def training_schedule(rng, n_reactors=3, horizon=600, fault_prob=TRAINING_FAULT_PROB):
-    """A random training episode's fault entries (empty for a nominal episode).
-
-    Picks an EVAL_DISTURBANCES kind, a pattern, a reactor for a per-reactor
-    kind, a severity in TRAINING_SEVERITY and random timings.
-
-    Args:
-        rng: np.random.Generator.
-        n_reactors: Number of reactors to pick from.
-        horizon: Episode length in inner steps.
-        fault_prob: Probability that the episode is faulted at all.
-
-    Returns:
-        A tuple of (list of fault entries for apply_schedule(), label such as
-        "cooling_capacity_spike", or None for a nominal episode).
-    """
-    if rng.random() >= fault_prob:
-        return [], None
-    label = str(rng.choice(list(EVAL_DISTURBANCES)))
-    spec = EVAL_DISTURBANCES[label]
-    pattern = str(rng.choice(FAULT_PATTERNS))
-    kind = spec["kind"]
-    reactor = (None if kind in PLANT_DISTURBANCES or spec["reactor"] is None
-               else int(rng.integers(n_reactors)))
-    magnitude = _scaled_magnitude(kind, spec["magnitude"], rng.uniform(*TRAINING_SEVERITY))
-    onset = int(rng.integers(*TRAINING_ONSET))
-    # Two or three on-windows with random lengths and gaps, from onset.
-    windows, t = [], onset
-    for _ in range(int(rng.integers(2, 4))):
-        t1 = t + int(rng.integers(*TRAINING_WINDOW_H))
-        windows.append((t, t1))
-        t = t1 + int(rng.integers(*TRAINING_WINDOW_H))
-    schedule = pattern_schedule(kind, magnitude, pattern, onset=onset, reactor=reactor,
-                                horizon=horizon,
-                                spike_h=int(rng.integers(*TRAINING_SPIKE_H)),
-                                gradual_h=int(rng.integers(*TRAINING_GRADUAL_H)),
-                                windows=windows)
-    return schedule, f"{label}_{pattern}"
-
-
 def apply_schedule(env, schedule):
     """Clear ``env``'s faults, then schedule every entry of ``schedule``."""
     env.clear_disturbances()

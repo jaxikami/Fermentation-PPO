@@ -21,7 +21,6 @@ from agents.memory import PPOMemory
 from agents.networks import device
 from envs.disturbances import apply_schedule, eval_schedule
 from experiments.ablation.agent import AblationAgent, load_agent, make_env
-from experiments.conditions import TrainingConditions
 from experiments.ablation.config import (
     ALL_CONFIGS, COMPONENTS, DEFAULT_NOISE_STD, EVAL_SEED_OFFSET, FEED_DIMS, INITIAL_ENTROPY,
     LR_ACTOR_INIT, LR_ACTOR_MIN, MIN_ENTROPY, NOISE_MODES, SEVERITY_TYPES, STATE_NOISE_DIMS,
@@ -82,9 +81,6 @@ def train_run(cfg, seed, settings, run_dir):
         total_iters=settings["schedule_episodes"]
     )
 
-    # experiments.train's random training faults and noise, seeded by the run.
-    conditions = TrainingConditions()
-
     n_episodes = settings["episodes"]
     tag = f"{cfg.name} seed {seed}"
     pbar = tqdm.trange(1, n_episodes + 1, desc=tag, disable=not settings["progress"])
@@ -108,18 +104,16 @@ def train_run(cfg, seed, settings, run_dir):
             agent.entropy_coeff = MIN_ENTROPY + (INITIAL_ENTROPY - MIN_ENTROPY) * lr_frac
 
             stats = EpisodeStats()
-            conditions.sample(env)
             state = env.reset()
             agent.reset()
             done = False
             while not done:
-                obs = conditions.observe(state)
-                action, latent_z, log_prob, state_aug = agent.select_action(obs)
-                next_state, reward, done, info = env.step(conditions.actuate(action))
+                action, latent_z, log_prob, state_aug = agent.select_action(state)
+                next_state, reward, done, info = env.step(action)
                 agent.observe(next_state, info)
                 memory.append(state_aug, latent_z, np.atleast_1d(log_prob),
-                              action, reward, done, cost=info.get("cost"))
-                stats.record(obs, latent_z, action, reward, info)
+                              action, reward, done)
+                stats.record(state, latent_z, action, reward, info)
                 state = next_state
 
                 global_step += 1

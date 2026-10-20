@@ -83,7 +83,7 @@ class FermentationEnvBench(FermentationPlant):
         No Lagrangian multiplier state is tracked, so episode resets are always clean.
 
         Returns:
-            Normalized observation array of shape [n_reactors, 30].
+            Normalized observation array of shape [n_reactors, 28].
         """
         self._reset_plant()
         return self.get_state_norm()
@@ -110,7 +110,7 @@ class FermentationEnvBench(FermentationPlant):
 
         Returns:
             A tuple of:
-                - state: Next normalized state, shape [n_reactors, 30].
+                - state: Next normalized state, shape [n_reactors, 28].
                 - reward_arr: Per-reactor reward array.
                 - done: Episode termination flag.
                 - info: Dict of decomposed reward terms and constraint flags.
@@ -517,7 +517,7 @@ class FermentationEnvBench(FermentationPlant):
 
         Returns:
             A tuple of:
-                - state: Next normalized state, shape [n_reactors, 30].
+                - state: Next normalized state, shape [n_reactors, 28].
                 - total_reward: Per-reactor accumulated reward over repeats.
                 - done: Episode termination flag.
                 - info_out: Aggregated diagnostics for the outer step.

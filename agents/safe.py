@@ -9,11 +9,6 @@ Pipeline overview::
     Actor (GRU + cross-reactor attention, agents/networks.py)  ->  tanh squash
          ->  L0 SERL stage mask  ->  L1/L2 multi-head APN projection (safety/)
          <-  L3 adaptation (observe())  ->  final SERL mask override  ->  environment
-
-The delayed constraints (envs.safe.COST_CONSTRAINTS) are priced in the PPO
-update: a cost critic on the GRU features values their discounted future cost
-over a long horizon, and one multiplier per constraint follows its episodic
-cost against a budget.
 """
 
 # ─── Standard Library ─────────────────────────────────────────────────────────
@@ -28,7 +23,7 @@ from torch.amp import autocast, GradScaler
 # ─── Local ────────────────────────────────────────────────────────────────────
 from agents.memory import RunningMeanStd
 from agents.networks import GRU_HIDDEN_DIM, GRU_NUM_LAYERS, SEQ_LEN, ActorCritic, device
-from envs.safe import COST_CONSTRAINTS, FermentationEnv
+from envs.safe import FermentationEnv
 from safety.adaptation import AdaptiveBackoff, AdaptiveResidual
 from safety.apn import KINETIC_PATH, MultiHeadAPN
 from safety.constants import I_M, I_S
@@ -51,31 +46,6 @@ REFINE_EVERY = 5
 # Standard deviations of the state estimate's own uncertainty added to the
 # overflow heads' buffers (reactor mass, storage level).
 ESTIMATE_KAPPA = 2.0
-
-# ─── Cost Duals (delayed constraints) ─────────────────────────────────────────
-
-# Discount and GAE lambda of the costs, per 5 h decision.  0.99 reaches ~100
-# decisions (500 h, most of the 600 h episode): a lot rejected when its batch
-# closes, ~50 decisions after the feeding that set its titer, still weighs
-# (0.99 * 0.98)^50 ~ 0.22 in that decision's advantage, against
-# (0.95 * 0.95)^50 ~ 0.006 for the reward's own discount.
-COST_GAMMA = 0.99
-COST_GAE_LAMBDA = 0.98
-
-# Budget of each delayed constraint, in its episodic cost (env info["cost"]:
-# events per episode, each weighted 1x at the limit up to 5x deep past it).
-COST_BUDGET = 0.1
-
-# PI control of each multiplier on (episodic cost - budget), once per PPO
-# update (Stooke et al. 2020, "Responsive Safety in RL by PID Lagrangian
-# Methods").  The integral is floored at 0 and capped where it alone reaches
-# DUAL_MAX, so a multiplier recovers once its constraint is met.
-DUAL_KP = 0.1
-DUAL_KI = 0.01
-DUAL_MAX = 5.0
-
-# Weight of the cost critic's (Huber) loss in the PPO loss.
-COST_VALUE_COEF = 0.5
 
 # Squashed defaults of stage-locked dims: time multiplier 1.0x, flows off.
 DEFAULT_SQUASHED = torch.tanh(torch.tensor([-0.34657359, -10.0, -10.0, -10.0]))
@@ -116,15 +86,8 @@ class PPO_Agent:
     mean towards the projected action it led to.  Without it PPO credits the
     projected action's reward to the raw intent and the actor never learns that
     the intent was corrected.  KineticNet is refreshed on the policy's own
-    states every REFINE_EVERY updates (safety/refiner.py).
-
-    The **delayed constraints** (storage, lot purity, heat: their violations
-    land beyond the APN's look-ahead) are priced here, not in the reward: a
-    cost critic estimates each one's discounted future cost (COST_GAMMA), the
-    advantage is (A_r - sum_k lambda_k A_c,k) / (1 + sum_k lambda_k), and each
-    lambda_k follows the episodic cost against COST_BUDGET with a PI update
-    once per learn().  The environment's own multipliers shape the reward for
-    the other constraints.
+    states every REFINE_EVERY updates (safety/refiner.py).  The environment's
+    Lagrange multipliers shape the reward on top.
 
     Training uses Deep Recurrent Policy Optimisation (DRPO): GAE with recurrent
     value estimates and Truncated Backpropagation Through Time (TBPTT) over
@@ -142,10 +105,6 @@ class PPO_Agent:
         backoff: L3 AdaptiveBackoff.
         residual: L3 AdaptiveResidual (sized on the first observation).
         refiner: APNRefiner, or None.
-        cost_ids: Constraint ids the agent prices (COST_CONSTRAINTS, or empty).
-        duals: Multiplier of each cost_ids constraint, [len(cost_ids)].
-        episode_cost: Mean episodic cost of each cost_ids constraint over the
-            episodes completed in the last update's rollout.
         reward_rms: Running reward normalisation statistics.
         h: Live recurrent hidden state across select_action() calls.
     """
@@ -154,11 +113,11 @@ class PPO_Agent:
                  K_epochs, eps_clip, entropy_coeff, latent_dim=12,
                  use_safeguard=True, use_projection=True, use_kinetic=True,
                  use_adaptation=True, use_safety_grad=True, refine_apn=True,
-                 use_estimator=True, use_cost_duals=True):
+                 use_estimator=True):
         """Initialise the safe PPO agent.
 
         Args:
-            state_dim: Raw environment observation width (30 per reactor).
+            state_dim: Raw environment observation width (28 per reactor).
             action_dim: Number of physical action dimensions per reactor (4).
             lr_actor: Initial learning rate for the GRU encoder and actor head.
             lr_critic: Initial learning rate for the critic head (kept >= lr_actor * 3
@@ -181,9 +140,6 @@ class PPO_Agent:
             refine_apn: Refresh KineticNet on the policy's own states.
             use_estimator: The safety layer acts on the filtered state estimate
                 (else on the raw observation).
-            use_cost_duals: Price the delayed constraints with the cost
-                critic and their multipliers (the environment must then list
-                them in its agent_priced).
         """
         self.gamma = gamma
         self.eps_clip = eps_clip
@@ -200,18 +156,9 @@ class PPO_Agent:
         # The actor-critic operates directly on the raw env state.
         self.aug_state_dim = state_dim
 
-        # Delayed constraints priced by the cost critic and their duals.
-        self.cost_ids = tuple(COST_CONSTRAINTS) if use_cost_duals else ()
-        n_costs = len(self.cost_ids)
-        self.duals = np.zeros(n_costs)
-        self._dual_integral = np.zeros(n_costs)
-        self.episode_cost = np.zeros(n_costs)
-        self._ep_cost = np.zeros(n_costs)   # the rollout's unfinished episode
-
         # 1. Initialize Primary Policy (Predicts Z)
         self.policy = ActorCritic(self.aug_state_dim, action_dim, latent_dim,
-                                  use_safeguard, env_state_dim=self.raw_state_dim,
-                                  n_costs=n_costs).to(device)
+                                  use_safeguard, env_state_dim=self.raw_state_dim).to(device)
 
         self.optimizer = torch.optim.Adam([
             # Group 0: shared encoder (attention + embeddings + GRU) at actor LR.
@@ -224,17 +171,14 @@ class PPO_Agent:
             {'params': self.policy.actor_latent_mean.parameters(), 'lr': lr_actor},
             # Group 2: exploration
             {'params': [self.policy.log_std], 'lr': lr_actor},
-            # Group 3: critic and cost-critic heads (index matches main.py
-            # param_groups[3] LR floor).
-            {'params': (list(self.policy.critic.parameters()) +
-                        (list(self.policy.cost_critic.parameters())
-                         if self.policy.cost_critic is not None else [])),
-             'lr': lr_critic, 'weight_decay': 1e-5}
+            # Group 3: critic head (index matches main.py param_groups[3] LR floor).
+            {'params': self.policy.critic.parameters(), 'lr': lr_critic,
+             'weight_decay': 1e-5}
         ])
 
         self.policy_old = ActorCritic(
             self.aug_state_dim, action_dim, latent_dim, use_safeguard,
-            env_state_dim=self.raw_state_dim, n_costs=n_costs).to(device)
+            env_state_dim=self.raw_state_dim).to(device)
         self.policy_old.load_state_dict(self.policy.state_dict())
 
         # 2. The APN: frozen, used for projection and the safety gradient.
@@ -519,37 +463,8 @@ class PPO_Agent:
         done_t = torch.tensor(np.array(memory.is_terminals), dtype=torch.float32).to(device)
         return old_states, old_latents, old_logprobs, old_safe_acts, done_t, memory.rewards, memory.is_terminals
 
-    @staticmethod
-    def _gae(rewards, values, is_terminals, gamma, lam):
-        """GAE over a rollout, bootstrapping 0 past its end.
-
-        Args:
-            rewards: Array [T, B, ...].
-            values: Value estimates of the same shape.
-            is_terminals: List of T terminal booleans.
-            gamma: Discount factor.
-            lam: GAE lambda.
-
-        Returns:
-            Advantages of the same shape as rewards.
-        """
-        T = rewards.shape[0]
-        values_padded = np.concatenate([values, np.zeros_like(values[:1])])
-        advantages = np.zeros_like(rewards)
-        gae = np.zeros_like(rewards[0])
-        for t in reversed(range(T)):
-            mask_val = 1.0 - is_terminals[t]
-            delta = rewards[t] + gamma * values_padded[t + 1] * mask_val - values_padded[t]
-            gae = delta + gamma * lam * mask_val * gae
-            advantages[t] = gae
-        return advantages
-
-    def _compute_advantages(self, old_states, done_t, rewards, is_terminals, lam, costs=None):
+    def _compute_advantages(self, old_states, done_t, rewards, is_terminals, lam):
         """Compute Generalised Advantage Estimation (GAE) with recurrent value estimates.
-
-        With a cost critic and the rollout's costs, the reward advantage is
-        combined with each delayed constraint's cost advantage (COST_GAMMA,
-        COST_GAE_LAMBDA) under the current duals before normalisation.
 
         Args:
             old_states: State tensor of shape [T, B, state_dim].
@@ -557,81 +472,48 @@ class PPO_Agent:
             rewards: List of reward arrays.
             is_terminals: List of terminal booleans.
             lam: GAE lambda for bias-variance trade-off.
-            costs: List of T cost arrays [B, n_costs] (memory.costs), or None.
 
         Returns:
             A tuple of:
                 - b_advs: Normalised advantage tensor of shape [T, B].
                 - b_returns: Return targets of shape [T, B].
                 - values_t: Raw value estimates of shape [B, T].
-                - b_cost_returns: Cost return targets [T, B, n_costs], or None.
         """
+        T = old_states.shape[0]
+        B = old_states.shape[1]
+
         with torch.no_grad():
             seq = old_states.permute(1, 0, 2)  # [B, T, D]
-            h_v = torch.zeros(GRU_NUM_LAYERS, old_states.shape[1], GRU_HIDDEN_DIM, device=device)
+            h_v = torch.zeros(GRU_NUM_LAYERS, B, GRU_HIDDEN_DIM, device=device)
             feat_v, _ = self.policy._encode_sequence(seq, h_v, done_seq=done_t)
             values_t = self.policy.critic(feat_v).squeeze(-1)  # [B, T]
             values = values_t.permute(1, 0).cpu().numpy()      # [T, B]
 
+            values_padded = np.vstack([values, np.zeros((1, B))])
             rewards_arr = np.array(rewards, dtype=np.float32)
+
             self.reward_rms.update(rewards_arr)
             rewards_arr = self.reward_rms.normalize(rewards_arr)
 
-            advantages = self._gae(rewards_arr, values, is_terminals, self.gamma, lam)
+            advantages = np.zeros_like(rewards_arr)
+            gae = np.zeros(B, dtype=np.float32)
+
+            for t in reversed(range(T)):
+                mask_val = 1.0 - is_terminals[t]
+                delta = (rewards_arr[t] + self.gamma * values_padded[t + 1] * mask_val
+                         - values_padded[t])
+                gae = delta + self.gamma * lam * mask_val * gae
+                advantages[t] = gae
+
             returns = advantages + values
-
-            b_cost_returns = None
-            if self.policy.cost_critic is not None and costs:
-                cost_values = (self.policy.cost_critic(feat_v).float()
-                               .permute(1, 0, 2).cpu().numpy())        # [T, B, K]
-                cost_arr = np.array(costs, dtype=np.float32)            # [T, B, K]
-                cost_advs = self._gae(cost_arr, cost_values, is_terminals,
-                                      COST_GAMMA, COST_GAE_LAMBDA)
-                b_cost_returns = torch.tensor(cost_advs + cost_values,
-                                              dtype=torch.float32).to(device)
-                # Lagrangian advantage, rescaled so its size stays bounded as
-                # the duals grow.
-                advantages = ((advantages - (cost_advs * self.duals).sum(-1))
-                              / (1.0 + self.duals.sum()))
-
             b_advs = torch.tensor(advantages, dtype=torch.float32).to(device)
             b_returns = torch.tensor(returns, dtype=torch.float32).to(device)
             b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
 
-        return b_advs, b_returns, values_t, b_cost_returns
-
-    def _update_duals(self, costs, is_terminals):
-        """PI update of each delayed constraint's multiplier on its episodic cost.
-
-        Sums the rollout's costs over each episode it completed (an episode
-        the previous rollout left unfinished continues here) and moves every
-        multiplier on the mean against COST_BUDGET.  A no-op without cost
-        duals or when the rollout completed no episode.
-
-        Args:
-            costs: List of T cost arrays [n_reactors, n_costs] (memory.costs).
-            is_terminals: List of T terminal booleans.
-        """
-        if not self.cost_ids or not costs:
-            return
-        episodes = []
-        acc = self._ep_cost
-        for c, done in zip(costs, is_terminals):
-            acc = acc + np.asarray(c, dtype=np.float64).sum(axis=0)
-            if done:
-                episodes.append(acc)
-                acc = np.zeros_like(acc)
-        self._ep_cost = acc
-        if not episodes:
-            return
-        self.episode_cost = np.mean(episodes, axis=0)
-        err = self.episode_cost - COST_BUDGET
-        self._dual_integral = np.clip(self._dual_integral + err, 0.0, DUAL_MAX / DUAL_KI)
-        self.duals = np.clip(DUAL_KP * err + DUAL_KI * self._dual_integral, 0.0, DUAL_MAX)
+        return b_advs, b_returns, values_t
 
     def _build_tbptt_chunks(self, old_states, old_latents, done_t, b_advs,
-                            b_returns, old_logprobs, old_safe_acts, values_t,
-                            b_cost_returns=None):
+                            b_returns, old_logprobs, old_safe_acts, values_t):
         """Build TBPTT sequence chunks of size SEQ_LEN.
 
         Args:
@@ -643,12 +525,10 @@ class PPO_Agent:
             old_logprobs: Log-prob tensor of shape [T, B] or [T].
             old_safe_acts: Safe action tensor of shape [T, B, action_dim].
             values_t: Value tensor of shape [B, T].
-            b_cost_returns: Cost return tensor [T, B, n_costs], or None.
 
         Returns:
             List of chunk tuples, each containing (c_states, c_latents, c_dones,
-            c_advs, c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals,
-            c_cost_rets), c_cost_rets None without cost returns.
+            c_advs, c_rets, c_old_lp, h_init, c_safe_acts, c_old_vals).
         """
         T = old_states.shape[0]
         B = old_states.shape[1]
@@ -683,10 +563,8 @@ class PPO_Agent:
                 h_init = torch.zeros(GRU_NUM_LAYERS, B, GRU_HIDDEN_DIM, device=device)
 
             c_old_vals = values_t[:, s:e]
-            c_cost_rets = (b_cost_returns[s:e].permute(1, 0, 2)
-                           if b_cost_returns is not None else None)
             chunks.append((c_states, c_latents, c_dones, c_advs, c_rets,
-                           c_old_lp, h_init, c_safe_acts, c_old_vals, c_cost_rets))
+                           c_old_lp, h_init, c_safe_acts, c_old_vals))
 
         return chunks
 
@@ -753,8 +631,7 @@ class PPO_Agent:
             return self.apn.safety_loss(c_states.float().permute(1, 0, 2),
                                         safe_mean.permute(1, 0, 2))
 
-    def _compute_loss(self, chunk, dist_entropy, logprobs, state_values, mean,
-                      cost_values=None):
+    def _compute_loss(self, chunk, dist_entropy, logprobs, state_values, mean):
         """Compute the composite PPO loss for a single TBPTT chunk.
 
         Args:
@@ -763,14 +640,12 @@ class PPO_Agent:
             logprobs: Log-probability tensor of shape [B, L].
             state_values: Value estimates of shape [B, L, 1].
             mean: Actor mean of shape [B, L, latent_dim].
-            cost_values: Cost critic estimates [B, L, n_costs], or None.
 
         Returns:
-            Scalar composite loss combining surrogate, value, cost value,
-            entropy, mapping penalty and safety-gradient terms.
+            Scalar composite loss combining surrogate, value, entropy, mapping
+            penalty and safety-gradient terms.
         """
-        (c_states, c_latents, _, c_advs, c_rets, c_old_lp, _, c_safe_acts, c_old_vals,
-         c_cost_rets) = chunk
+        c_states, c_latents, _, c_advs, c_rets, c_old_lp, _, c_safe_acts, c_old_vals = chunk
 
         safe_mean = self._safe_mean(c_states, mean)
         mapping_penalty = self._compute_mapping_penalty(c_states, safe_mean, c_safe_acts)
@@ -786,16 +661,9 @@ class PPO_Agent:
         value_loss = torch.max(
             (sv - c_rets).pow(2), (v_clipped - c_rets).pow(2)).mean()
 
-        # Huber: the cost returns of a run that is still violating can be
-        # large, and the loss trains the GRU the actor reads.
-        cost_value_loss = 0.0
-        if cost_values is not None and c_cost_rets is not None:
-            cost_value_loss = nn.functional.smooth_l1_loss(cost_values.float(), c_cost_rets)
-
         loss = (
             -torch.min(surr1, surr2).mean()
             + 0.5 * value_loss
-            + COST_VALUE_COEF * cost_value_loss
             - self.entropy_coeff * dist_entropy.mean()
             + MAPPING_COEF * mapping_penalty
             + SAFETY_GRAD_COEF * safety_loss
@@ -808,13 +676,11 @@ class PPO_Agent:
         """Recurrent PPO update (Deep Recurrent Policy Optimisation).
 
         Executes the full update pipeline in modular stages:
-            1. Tensor materialisation from rollout memory, and the duals'
-               PI update on the rollout's episodic costs.
-            2. Advantage estimation (GAE) with recurrent value network, the
-               delayed constraints' cost advantages folded in.
+            1. Tensor materialisation from rollout memory.
+            2. Advantage estimation (GAE) with recurrent value network.
             3. Sequence chunking for TBPTT.
-            4. SGD epoch loop with clipped surrogate + value + cost value +
-               entropy + mapping penalty + safety gradient.
+            4. SGD epoch loop with clipped surrogate + value + entropy +
+               mapping penalty + safety gradient.
             5. Policy synchronisation, state cleanup and (when due) a
                KineticNet refresh on the rollout's states.
 
@@ -826,16 +692,15 @@ class PPO_Agent:
         # Step 1: Prepare Tensors
         (old_states, old_latents, old_logprobs, old_safe_acts,
          done_t, rewards, is_terminals) = self._prepare_tensors(memory)
-        self._update_duals(memory.costs, is_terminals)
 
         # Step 2: GAE Computation
-        b_advs, b_returns, values_t, b_cost_returns = self._compute_advantages(
-            old_states, done_t, rewards, is_terminals, lam, memory.costs)
+        b_advs, b_returns, values_t = self._compute_advantages(
+            old_states, done_t, rewards, is_terminals, lam)
 
         # Step 3: TBPTT Chunking
         chunks = self._build_tbptt_chunks(
             old_states, old_latents, done_t, b_advs, b_returns,
-            old_logprobs, old_safe_acts, values_t, b_cost_returns)
+            old_logprobs, old_safe_acts, values_t)
 
         # Step 4: SGD Epochs
         chunk_indices = np.arange(len(chunks))
@@ -843,13 +708,13 @@ class PPO_Agent:
             np.random.shuffle(chunk_indices)
             for ci in chunk_indices:
                 chunk = chunks[ci]
-                c_states, c_latents, c_dones, _, _, _, h_init, _, _, _ = chunk
+                c_states, c_latents, c_dones, _, _, _, h_init, _, _ = chunk
 
                 with autocast(device_type='cuda', enabled=self._amp_enabled):
-                    logprobs, state_values, dist_entropy, mean, cost_values = (
-                        self.policy.evaluate(c_states, c_latents, h_init.detach(), c_dones))
+                    logprobs, state_values, dist_entropy, mean = self.policy.evaluate(
+                        c_states, c_latents, h_init.detach(), c_dones)
                     loss = self._compute_loss(
-                        chunk, dist_entropy, logprobs, state_values, mean, cost_values)
+                        chunk, dist_entropy, logprobs, state_values, mean)
 
                 # Gradient step
                 self.optimizer.zero_grad()

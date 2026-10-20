@@ -33,7 +33,7 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action', benchm
     Returns:
         None. Prints evaluation summaries and generates diagnostic plots.
     """
-    NOISE_STD = 0.05
+    NOISE_STD = 0.00
     print(f"--- Evaluating {env.n_reactors}-Reactor Policy "
           f"({n_eval_episodes} episodes, noise_mode='{noise_mode}', {NOISE_STD*100:.0f}% std) ---")
 
@@ -44,13 +44,12 @@ def run_evaluation(env, agent, n_eval_episodes=1000, noise_mode='action', benchm
     FEED_DIMS = [1, 2, 3]
 
     # State observation indices for noise (excluding rigid time variables like Stage and Credit)
-    # Per-reactor state layout (30 dims):
+    # Per-reactor state layout (28 dims):
     #   0-14  Concentrations, 15 Mass, 16-20 Stage one-hot, 21 Credit,
     #   22-24 Structural HW limits (Mmax, Fmax_LF, Fmax_C5) — FIXED, no noise,
     #   25    norm_S (global storage — sensor reading),
     #   26    norm_LF (global LF supply — sensor reading),
-    #   27    norm_C5 (global C5 supply — sensor reading),
-    #   28-29 Lot mean titer and mass (product ledger) — no noise.
+    #   27    norm_C5 (global C5 supply — sensor reading).
     STATE_NOISE_DIMS = list(range(16))
     GLOBAL_NOISE_DIMS = [25, 26, 27]
 

@@ -76,9 +76,9 @@ class PPOMemory:
     eliminates per-step Python list growth and the expensive np.array(list)
     reconstruction at learn() time.
 
-    rewards, costs and is_terminals are kept as plain lists because their
-    shapes vary (per-reactor reward vectors, per-reactor cost rows, scalar
-    bools) and they are processed differently in GAE computation.
+    rewards and is_terminals are kept as plain lists because their shapes
+    vary (per-reactor reward vectors vs scalar bools) and they are processed
+    differently in GAE computation.
 
     Call clear() after learn() consumes the buffer.
 
@@ -88,8 +88,6 @@ class PPOMemory:
         safe_actions: List or pre-allocated buffer of projected safe actions sent to env.
         logprobs: List or pre-allocated buffer of log-probabilities.
         rewards: List of per-step reward arrays.
-        costs: List of per-step delayed-constraint cost arrays
-            [n_reactors, n_costs] (empty when the environment reports none).
         is_terminals: List of terminal flags per step.
     """
 
@@ -100,7 +98,6 @@ class PPOMemory:
         self.safe_actions = []  # Projected safe action actually sent to env
         self.logprobs = []
         self.rewards = []
-        self.costs = []
         self.is_terminals = []
         self._preallocated = False
         self._ptr = 0
@@ -126,7 +123,7 @@ class PPOMemory:
         self._preallocated = True
         self._ptr = 0
 
-    def append(self, state, action, logprob, safe_action, reward, is_terminal, cost=None):
+    def append(self, state, action, logprob, safe_action, reward, is_terminal):
         """Append one step; uses array indexing when preallocated.
 
         Args:
@@ -136,8 +133,6 @@ class PPOMemory:
             safe_action: APN-projected safe action sent to the environment.
             reward: Reward array for this step.
             is_terminal: Whether this step terminates the episode.
-            cost: Delayed-constraint costs of this step (info["cost"]), or
-                None when the environment reports none.
         """
         if self._preallocated:
             self._states_buf[self._ptr]    = state
@@ -151,8 +146,6 @@ class PPOMemory:
             self.logprobs.append(logprob)
             self.safe_actions.append(safe_action)
         self.rewards.append(reward)
-        if cost is not None:
-            self.costs.append(cost)
         self.is_terminals.append(is_terminal)
 
     def clear(self):
@@ -165,5 +158,4 @@ class PPOMemory:
             del self.safe_actions[:]
             del self.logprobs[:]
         del self.rewards[:]
-        del self.costs[:]
         del self.is_terminals[:]

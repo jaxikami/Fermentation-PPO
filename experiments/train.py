@@ -67,7 +67,9 @@ def train(cfg):
     # Pre-allocate contiguous numpy buffers sized to one update window.
     # This eliminates per-step Python list growth and the np.array(list)
     # reconstruction overhead at learn() time (see PPOMemory.reserve).
-    memory.reserve(update_timestep, env.n_reactors, env.stateDim, env.actionDim)
+    # The baseline stores its stacked, pooled input, which is wider than a raw state.
+    memory.reserve(update_timestep, env.n_reactors,
+                   getattr(agent, 'obs_dim', env.stateDim), env.actionDim)
 
     # ---------------- LR scheduler ----------------
     # Linear decay: LR falls monotonically from init → min over the full training

@@ -4,9 +4,14 @@ This module implements the non-safe baseline used for comparison against the
 safe recurrent PPO agent. It uses a feedforward Actor-Critic model with no
 recurrent memory, no action projection, and no safety masking.
 
+The baseline sees the same information as the safe agent, through fixed
+rather than learned mechanisms: the last HISTORY_LEN observations stacked
+(in place of the GRU) and the mean of the other reactors' stacked
+observations (in place of cross-reactor attention).
+
 Pipeline overview::
 
-    Actor (MLP policy) -> tanh squash -> environment
+    frame stack + reactor mean pool -> Actor (MLP policy) -> tanh squash -> environment
 
 Key components:
     PPOMemory: Rollout buffer for trajectory storage.
@@ -14,6 +19,9 @@ Key components:
     PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT), trained
         on the environment's static penalties.
 """
+
+# ─── Standard Library ─────────────────────────────────────────────────────────
+from collections import deque
 
 # ─── Third-Party ──────────────────────────────────────────────────────────────
 import numpy as np
@@ -27,6 +35,17 @@ if hasattr(torch.backends, 'miopen'):
     torch.backends.miopen.enabled = False
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Observations stacked per input: fixed-window memory in place of the GRU.
+HISTORY_LEN = 4
+# Encoder width.  584 brings the baseline to the safe agent's trainable
+# parameter count (~968k), so the comparison is not one of network capacity.
+HIDDEN_DIM = 584
+# Encoder depth: one input layer plus two, mirroring the safe agent's input
+# embedding followed by its two GRU layers.
+N_LAYERS = 3
+# Actor/critic head width, as in the safe agent.
+HEAD_HIDDEN = 128
 
 
 class PPOMemory:
@@ -69,30 +88,31 @@ class ActorCritic(nn.Module):
 
     No recurrent state, no skip connection — a plain MLP shared encoder with
     separate actor and critic heads.  Used as the baseline to compare against
-    the safe (recurrent) PPO agent.
+    the safe (recurrent) PPO agent, sized to the same parameter count.
 
     Architecture::
 
-      encoder           Linear(state_dim → 256) → LayerNorm → ELU
-      actor_latent_mean Linear(256 → latent_dim)
+      encoder           [Linear → LayerNorm → ELU] x N_LAYERS,
+                        state_dim → HIDDEN_DIM → ... → HIDDEN_DIM
+      actor_latent_mean MLP: HIDDEN_DIM → HEAD_HIDDEN → latent_dim
       log_std           nn.Parameter
-      critic            Linear(256 → 1)
+      critic            MLP: HIDDEN_DIM → HEAD_HIDDEN → 1
 
     Attributes:
         current_log_std_max: Upper clamp for log standard deviation.
         LOG_STD_MIN: Lower clamp for log standard deviation.
         latent_dim: Width of latent action space.
-        encoder: Shared feedforward feature extractor.
-        actor_latent_mean: Actor mean head.
+        encoder: Shared feedforward feature extractor (N_LAYERS deep).
+        actor_latent_mean: Actor mean head (two-layer MLP).
         log_std: Learnable global log standard deviation parameter.
-        critic: Critic value head.
+        critic: Critic value head (two-layer MLP).
     """
 
     def __init__(self, state_dim, action_dim, latent_dim):
         """Initialise benchmark feedforward actor-critic.
 
         Args:
-            state_dim: Observation dimensionality.
+            state_dim: Input width per reactor (the stacked, pooled observation).
             action_dim: Physical action dimensions per reactor.
             latent_dim: Width of the latent Gaussian policy.
         """
@@ -101,16 +121,21 @@ class ActorCritic(nn.Module):
         self.LOG_STD_MIN = -2.0
         self.latent_dim = latent_dim
 
-        self.encoder = nn.Sequential(
-            nn.Linear(state_dim, 256),
-            nn.LayerNorm(256),
-            nn.ELU()
-        )
+        layers = []
+        in_dim = state_dim
+        for _ in range(N_LAYERS):
+            layers += [nn.Linear(in_dim, HIDDEN_DIM), nn.LayerNorm(HIDDEN_DIM), nn.ELU()]
+            in_dim = HIDDEN_DIM
+        self.encoder = nn.Sequential(*layers)
 
-        self.actor_latent_mean = nn.Linear(256, latent_dim)
+        self.actor_latent_mean = nn.Sequential(
+            nn.Linear(HIDDEN_DIM, HEAD_HIDDEN), nn.LayerNorm(HEAD_HIDDEN), nn.ELU(),
+            nn.Linear(HEAD_HIDDEN, latent_dim))
         self.log_std = nn.Parameter(torch.zeros(latent_dim))
 
-        self.critic = nn.Linear(256, 1)
+        self.critic = nn.Sequential(
+            nn.Linear(HIDDEN_DIM, HEAD_HIDDEN), nn.LayerNorm(HEAD_HIDDEN), nn.ELU(),
+            nn.Linear(HEAD_HIDDEN, 1))
 
     def act(self, state):
         """Sample a latent intent for the current control step.
@@ -181,6 +206,9 @@ class PPO_Agent:
         entropy_coeff: Entropy bonus coefficient.
         action_dim: Physical action dimensionality.
         latent_dim: Latent policy dimensionality.
+        obs_dim: Network input width per reactor; also the width of the states
+            select_action() returns for the rollout buffer.
+        history: The last HISTORY_LEN raw observations of the current episode.
         policy: Current actor-critic network.
         optimizer: Optimizer over actor/critic parameter groups.
         policy_old: Rollout policy snapshot.
@@ -208,8 +236,11 @@ class PPO_Agent:
         self.entropy_coeff = entropy_coeff
         self.action_dim = action_dim
         self.latent_dim = latent_dim
+        # Own stacked history plus the other reactors' mean stacked history.
+        self.obs_dim = 2 * HISTORY_LEN * state_dim
+        self.history = deque(maxlen=HISTORY_LEN)
 
-        self.policy = ActorCritic(state_dim, action_dim, latent_dim).to(device)
+        self.policy = ActorCritic(self.obs_dim, action_dim, latent_dim).to(device)
 
         self.optimizer = torch.optim.Adam([
             # Index 0: shared encoder
@@ -224,14 +255,37 @@ class PPO_Agent:
         ])
 
         self.policy_old = ActorCritic(
-            state_dim, action_dim, latent_dim).to(device)
+            self.obs_dim, action_dim, latent_dim).to(device)
         self.policy_old.load_state_dict(self.policy.state_dict())
 
         self.valueLoss = nn.SmoothL1Loss()
 
     def reset(self):
-        """No-op — kept for API compatibility with main.py."""
-        pass
+        """Clear the observation history at the start of an episode."""
+        self.history.clear()
+
+    def _build_obs(self, state):
+        """Push one observation into the history and build the network input.
+
+        The first observation of an episode fills the whole window, so early
+        steps see a constant history rather than zeros.
+
+        Args:
+            state: NumPy array of shape [n_reactors, state_dim].
+
+        Returns:
+            np.ndarray [n_reactors, obs_dim]: each reactor's stacked history
+            (oldest first) followed by the mean stacked history of the other
+            reactors.
+        """
+        if not self.history:
+            self.history.extend([state] * HISTORY_LEN)
+        else:
+            self.history.append(state)
+        stacked = np.concatenate(self.history, axis=-1)
+        n = stacked.shape[0]
+        others = (stacked.sum(axis=0, keepdims=True) - stacked) / max(n - 1, 1)
+        return np.concatenate([stacked, others], axis=-1).astype(np.float32)
 
     def select_action(self, state):
         """Sample an action from policy_old and return rollout payload.
@@ -246,10 +300,12 @@ class PPO_Agent:
                 - action: np.ndarray [n_reactors, action_dim], tanh-squashed action.
                 - latent_z: np.ndarray [n_reactors, latent_dim], raw pre-tanh intent.
                 - log_prob: np.ndarray [n_reactors], log pi(z | s).
-                - state_np: np.ndarray [n_reactors, state_dim], observed state.
+                - state_np: np.ndarray [n_reactors, obs_dim], the network input
+                  (stacked and pooled), stored in the rollout buffer.
         """
+        obs = self._build_obs(state)
         with torch.no_grad():
-            state_t = torch.FloatTensor(state).to(device)
+            state_t = torch.from_numpy(obs).to(device)
             z, log_prob = self.policy_old.act(state_t)
             action = torch.tanh(z)
 

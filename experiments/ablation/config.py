@@ -41,7 +41,9 @@ EVAL_SEED_OFFSET = 10_000
 # agent); a run trained under another version is retrained, not re-evaluated.
 # 2: heat-removal constraint (id 9) and the multi-head APN.
 # 3: lower soft walls, depth-graded spikes and lagrange_max 2 (commits 245c0bf, bce2bfe).
-STUDY_VERSION = 3
+# 4: lot titer/mass in the observation (30 dims), random training faults and
+#    noise, the agent's cost critic and duals on the delayed constraints.
+STUDY_VERSION = 4
 
 # A raw command on a stage-locked dimension counts as illegal when it differs
 # from the interlock default by more than this, in [-1, 1] action units (2.5%

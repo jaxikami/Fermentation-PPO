@@ -13,10 +13,12 @@ Components:
                 masked), so the value/output projection, residual and LayerNorm
                 stay and only the information exchange between reactors is
                 removed; each reactor is then an independent batch element.
-    lagrangian  Adaptive Lagrange multipliers in FermentationEnv.  Ablated by
-                freezing every multiplier at 0 (no dual ascent).  The static
-                shaping (BASE_SPIKE, buffer-zone soft walls, barriers) is kept,
-                so only the adaptive part is removed.
+    lagrangian  Adaptive Lagrange multipliers: FermentationEnv's per-step
+                ones and the agent's cost critic and duals on the delayed
+                constraints (storage, purity, heat).  Ablated by freezing
+                every multiplier at 0 (no dual ascent) and dropping the cost
+                critic.  The static shaping (BASE_SPIKE, buffer-zone soft
+                walls, barriers) is kept, so only the adaptive part is removed.
     mask        L0, the SERL stage mask in the policy distribution.  Ablated
                 by sampling every action dimension unmasked.  select_action()
                 still overwrites stage-locked dimensions with their defaults

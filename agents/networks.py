@@ -177,6 +177,11 @@ class ActorCritic(nn.Module):
         actor_latent_mean   MLP: 384 -> 128 -> latent_dim
         log_std             nn.Parameter(latent_dim)
         critic              MLP: 384 -> 128 -> 1
+        cost_critic         MLP: 384 -> 128 -> n_costs  (only when n_costs > 0)
+
+    The cost critic predicts each delayed constraint's discounted future cost.
+    It reads the same GRU features as the actor, so its loss trains the
+    recurrent memory to carry what foretells a delayed violation.
 
     Cross-reactor information flows solely through the attention layer;
     the GRU maintains independent per-reactor hidden states, and sibling
@@ -193,10 +198,11 @@ class ActorCritic(nn.Module):
         use_safeguard: Whether to apply SERL stage mask in act/evaluate.
         env_state_dim: Raw environment state width (for mask extraction).
         gru_hidden: GRU hidden state width.
+        n_costs: Outputs of the cost critic (0: none).
     """
 
     def __init__(self, state_dim, action_dim, latent_dim,
-                 use_safeguard=True, env_state_dim=28, n_reactors=3):
+                 use_safeguard=True, env_state_dim=30, n_reactors=3, n_costs=0):
         """Initialise the recurrent actor-critic network.
 
         Args:
@@ -206,6 +212,8 @@ class ActorCritic(nn.Module):
             use_safeguard: If True, applies SERL stage mask to mean/std.
             env_state_dim: Raw environment state width for mask extraction.
             n_reactors: Number of reactors in the system.
+            n_costs: Delayed constraints the cost critic values (0: no cost
+                critic).
         """
         super().__init__()
         self.current_log_std_max = 0.0
@@ -214,6 +222,7 @@ class ActorCritic(nn.Module):
         self.use_safeguard = use_safeguard
         self.env_state_dim = env_state_dim
         self.gru_hidden = GRU_HIDDEN_DIM
+        self.n_costs = n_costs
 
         # ── Per-step input encoders ────────────────────────────────────────────
         self.embed_gru = nn.Sequential(
@@ -255,6 +264,9 @@ class ActorCritic(nn.Module):
         self.critic = nn.Sequential(
             nn.Linear(head_in, head_hidden), nn.LayerNorm(head_hidden), nn.ELU(),
             nn.Linear(head_hidden, 1))
+        self.cost_critic = (nn.Sequential(
+            nn.Linear(head_in, head_hidden), nn.LayerNorm(head_hidden), nn.ELU(),
+            nn.Linear(head_hidden, n_costs)) if n_costs > 0 else None)
 
     def _encode_sequence(self, state_seq, h_init, done_seq=None):
         """Encode an observation sequence through GRU, attention, and skip paths.
@@ -378,6 +390,8 @@ class ActorCritic(nn.Module):
                 - dist_entropy: Entropy of shape [B, T].
                 - mean: The (stage-masked) actor mean of shape [B, T, latent_dim],
                   differentiable, for the safety gradient.
+                - cost_values: Cost critic estimates of shape [B, T, n_costs],
+                  or None without a cost critic.
         """
         feat, _ = self._encode_sequence(state_seq, h_init, done_seq)
 
@@ -404,5 +418,6 @@ class ActorCritic(nn.Module):
         log_probs = (dist.log_prob(z_seq) * mask).sum(dim=-1)   # [B, T]
         dist_entropy = (dist.entropy() * mask).sum(dim=-1)   # [B, T]
         state_values = self.critic(feat)                            # [B, T, 1]
+        cost_values = self.cost_critic(feat) if self.cost_critic is not None else None
 
-        return log_probs, state_values, dist_entropy, masked_mean
+        return log_probs, state_values, dist_entropy, masked_mean, cost_values

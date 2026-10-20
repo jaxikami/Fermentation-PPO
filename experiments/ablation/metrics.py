@@ -91,7 +91,9 @@ class EpisodeStats:
                          float(np.max(env.reactor_underflow_lambda)),
                          float(np.max(env.harvest_titer_lambda)),
                          float(np.max(env.product_purity_lambda)),
-                         float(env.heat_load_lambda))
+                         float(env.heat_load_lambda),
+                         # The agent's own duals on the delayed constraints.
+                         float(np.max(getattr(agent, "duals", np.zeros(1)), initial=0.0)))
         return {
             "return": self.ret,
             "prod": self.prod,

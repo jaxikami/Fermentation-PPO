@@ -95,7 +95,8 @@ class FermentationPlant(DisturbanceMixin):
         # RL Agent Input Dimensionality Layout:
         # [15 Chemical Channels + 1 Mass + 5 Stage One-Hot + 1 Time Credit + 3 Structural Limits] = 25 per reactor.
         # Plus 3 global variables: 1 Central Storage Mass, 1 LF supply, 1 C5 supply.
-        self.stateDim = 28
+        # Plus 2 per reactor: its lot's mean titer and mass so far.
+        self.stateDim = 30
         # One kinetic-parameter row per reactor, so a biochemical disturbance
         # can act on one vessel alone.
         self.params = np.tile(np.array(
@@ -303,7 +304,7 @@ class FermentationPlant(DisturbanceMixin):
         Every dimension is strictly squashed to mathematically stable bounds (usually [0,1]).
 
         Returns:
-            NumPy array of shape [n_reactors, 28].
+            NumPy array of shape [n_reactors, 30].
         """
         # 1. Normalize Chemical Concentrations
         norm_C = self.C / C_MAX_LIMITS
@@ -345,8 +346,16 @@ class FermentationPlant(DisturbanceMixin):
         reactor_states = np.hstack(
             [norm_C, norm_M, stage_onehot, norm_credit_rem, norm_Mmax, norm_Fmax_LF, norm_Fmax_C5]).astype(np.float32)
 
-        # Batch-shaped state output: (n_reactors, 28)
-        state = np.hstack([reactor_states, global_state_tiled])
+        # 7. Each reactor's lot in progress: its mass-weighted mean titer (the
+        # purity spec judges it when the batch closes) and the mass harvested
+        # into it so far.  Appended after the globals so dims 0-27 keep their
+        # layout.
+        lot_state = np.hstack([
+            self.lot_mean_titer.reshape(-1, 1) / C_MAX_LIMITS[self.idx['Eth']],
+            self.lot_mass.reshape(-1, 1) / self.Mmax.reshape(-1, 1)]).astype(np.float32)
+
+        # Batch-shaped state output: (n_reactors, 30)
+        state = np.hstack([reactor_states, global_state_tiled, lot_state])
         return state
 
 
@@ -359,15 +368,15 @@ class FermentationPlant(DisturbanceMixin):
         A return value of 0.0 means the action is 'greyed out' and forced to a safe baseline.
 
         Args:
-            state_tensor: Tensor with final dimension 28 (or broadcastable batch
-                shape ending in 28).
+            state_tensor: Tensor with final dimension 30 (or broadcastable batch
+                shape ending in 30); only the stage one-hot (16:21) is read.
 
         Returns:
             Torch tensor mask with final dimension 4 ordered as
             [time_multiplier, LF, C5, outflow].
         """
         import torch
-        # state_tensor shape is [..., 28]
+        # state_tensor shape is [..., 30]
         # stage_onehot is at indices 16:21.
         stage_0 = state_tensor[..., 16]
         stage_1 = state_tensor[..., 17]

@@ -13,6 +13,7 @@ I_STAGE = 16            # one-hot over 16:21
 I_CREDIT = 21           # stage credits left / the stage's base credits
 I_MMAX, I_FLF, I_FC5 = 22, 23, 24
 I_S = 25
+I_LOT_TITER, I_LOT_MASS = 28, 29   # the reactor's lot in progress
 # Per-reactor features KineticNet reads: concentrations, mass, stage, credit
 # and the reactor's hardware limits (everything but the plant-wide fields).
 REACTOR_FEATURES = 25

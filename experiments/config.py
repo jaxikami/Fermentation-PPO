@@ -9,7 +9,7 @@ from agents.bench import PPO_Agent as BenchPPO_Agent
 from agents.safe import PPO_Agent as SafePPO_Agent
 from envs.bench import FermentationEnvBench
 from envs.config import get_main_reactor_config
-from envs.safe import FermentationEnv
+from envs.safe import COST_CONSTRAINTS, FermentationEnv
 
 
 @dataclass(frozen=True)
@@ -50,8 +50,12 @@ class RunConfig:
         """The main heterogeneous plant, in the variant this run's agent trains on."""
         hw = get_main_reactor_config()
         env_cls = FermentationEnvBench if self.baseline else FermentationEnv
-        return env_cls(n_reactors=self.n_reactors, Mmax=hw['Mmax'],
-                       max_flow_LF=hw['max_flow_LF'], max_flow_C5=hw['max_flow_C5'])
+        env = env_cls(n_reactors=self.n_reactors, Mmax=hw['Mmax'],
+                      max_flow_LF=hw['max_flow_LF'], max_flow_C5=hw['max_flow_C5'])
+        if not self.baseline:
+            # Safe PPO prices the delayed constraints with its own duals.
+            env.agent_priced = COST_CONSTRAINTS
+        return env
 
     def make_agent(self, env, lr_actor, lr_critic, gamma, K_epochs, eps_clip, entropy_coeff):
         """This run's agent with the given PPO hyperparameters."""

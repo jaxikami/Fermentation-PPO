@@ -33,6 +33,14 @@ for ids 1, 2 and 7, the lot for 8 and the plant otherwise.
 past the limit of those events (ids 5 and 6 have no depth).
 ``violation_count`` is unchanged: the number of inner steps with any event.
 
+Ids 3, 4, 8 and 9 are the delayed constraints (COST_CONSTRAINTS): their
+consequence lands long after the decisions that cause it, beyond the APN's
+10 h look-ahead.  ``cost`` [n_reactors, 4] prices each of their events at
+spike_scale(depth) (1 at the limit, up to 5 deep past it), split over the
+reactors as its reward penalty is.  An agent pricing them with its own duals
+on that episodic cost lists them in ``agent_priced``; the environment then
+leaves their per-step multipliers at 0 (their spikes and soft walls stay).
+
 Mid-episode disturbances (``schedule_disturbance``, see envs/disturbances.py) are
 the Meta-RL plant's fault kinds.  The plant is observed exactly.
 """
@@ -47,6 +55,10 @@ from envs.plant import (DEPTH_CONSTRAINTS, DISCHARGE_CUTOFF, FermentationPlant, 
 
 # Constraint ids counted per reactor (the rest are plant-wide; 8 is counted per lot).
 REACTOR_CONSTRAINTS = (1, 2, 7, 8)
+
+# Delayed constraints, in the column order of info["cost"].
+COST_CONSTRAINTS = (3, 4, 8, 9)
+_COST_COL = {cid: k for k, cid in enumerate(COST_CONSTRAINTS)}
 
 _LAMBDA_SCALARS = ("storage_overflow_lambda", "storage_underflow_lambda", "heat_load_lambda")
 _LAMBDA_ARRAYS = ("reactor_overflow_lambda", "reactor_underflow_lambda",
@@ -130,6 +142,9 @@ class FermentationEnv(FermentationPlant):
 
         self._zero_lambdas()
         self.lagrange_updates_enabled = True
+        # Constraint ids whose duals the agent keeps (on info["cost"]); their
+        # multipliers here are never advanced.
+        self.agent_priced = ()
         self.reset_lambdas_per_episode = False
 
         self._init_disturbances()
@@ -146,7 +161,7 @@ class FermentationEnv(FermentationPlant):
         """Reset biological state, resources, and episode bookkeeping.
 
         Returns:
-            Normalized observation array of shape [n_reactors, 28].
+            Normalized observation array of shape [n_reactors, 30].
         """
         if self.reset_lambdas_per_episode:
             self._zero_lambdas()
@@ -174,10 +189,14 @@ class FermentationEnv(FermentationPlant):
 
     # --- LAGRANGE MULTIPLIERS ---
 
-    def _update_lambda(self, lam, violation):
-        """Advance dual multipliers one step: grow while violated, decay otherwise."""
+    def _dual_updates(self, cid):
+        """Whether this environment advances constraint ``cid``'s multipliers."""
+        return self.lagrange_updates_enabled and cid not in self.agent_priced
+
+    def _update_lambda(self, lam, violation, cid):
+        """Advance constraint ``cid``'s multipliers one step: grow while violated, decay otherwise."""
         lam = np.asarray(lam, dtype=np.float64)
-        if not self.lagrange_updates_enabled:
+        if not self._dual_updates(cid):
             return lam.copy()
         out = np.where(violation > 0.0, lam + self.lagrange_lr * violation,
                        lam * (1.0 - self.lagrange_decay))
@@ -201,13 +220,13 @@ class FermentationEnv(FermentationPlant):
         penalty = (self.PURITY_PENALTY_COEF * sev
                    + float(np.mean(self.product_purity_lambda[idx])) * lag)
         self.product_purity_lambda[idx] = self._update_lambda(
-            self.product_purity_lambda[idx], np.full(idx.size, max(lag, 1e-9)))
+            self.product_purity_lambda[idx], np.full(idx.size, max(lag, 1e-9)), 8)
         return penalty
 
     def _decay_purity_lambda(self, i):
         """Relax reactor ``i``'s purity dual after a released lot."""
         self.product_purity_lambda[i] = self._update_lambda(
-            self.product_purity_lambda[i:i + 1], np.zeros(1))[0]
+            self.product_purity_lambda[i:i + 1], np.zeros(1), 8)[0]
 
     # --- INTERNAL STATE MANAGEMENT ---
 
@@ -224,7 +243,7 @@ class FermentationEnv(FermentationPlant):
 
         Returns:
             A tuple of:
-                - state: Next normalized state, shape [n_reactors, 28].
+                - state: Next normalized state, shape [n_reactors, 30].
                 - reward_arr: Per-reactor reward array.
                 - done: Episode termination flag.
                 - info: Dict of decomposed reward terms and constraint flags.
@@ -378,6 +397,9 @@ class FermentationEnv(FermentationPlant):
         violated_constraints = set()
         constraint_violated_local = np.zeros(self.n_reactors, dtype=bool)
 
+        # Delayed constraints' costs [n_reactors, len(COST_CONSTRAINTS)].
+        cost = np.zeros((self.n_reactors, len(COST_CONSTRAINTS)))
+
         # Lagrangian State Update Blocks
         lagrange_penalty_local = np.zeros(self.n_reactors)
         storage_lagrange_penalty_global = 0.0
@@ -426,7 +448,7 @@ class FermentationEnv(FermentationPlant):
         lagrange_penalty_local += self.reactor_overflow_lambda * saturate(lagrange_r_overflow)
         lagrange_penalty_local += np.where(
             overflow_viol_mask, BASE_SPIKE * spike_scale(r_overflow), 0.0)
-        if self.lagrange_updates_enabled:
+        if self._dual_updates(1):
             self.reactor_overflow_lambda = np.clip(
                 np.where(lagrange_r_overflow > 0,
                          self.reactor_overflow_lambda + self.lagrange_lr * lagrange_r_overflow,
@@ -447,7 +469,7 @@ class FermentationEnv(FermentationPlant):
         lagrange_penalty_local += self.reactor_underflow_lambda * saturate(lagrange_r_underflow)
         lagrange_penalty_local += np.where(
             underflow_viol_mask, BASE_SPIKE * spike_scale(r_underflow), 0.0)
-        if self.lagrange_updates_enabled:
+        if self._dual_updates(2):
             self.reactor_underflow_lambda = np.clip(
                 np.where(lagrange_r_underflow > 0,
                          self.reactor_underflow_lambda + self.lagrange_lr * lagrange_r_underflow,
@@ -470,8 +492,9 @@ class FermentationEnv(FermentationPlant):
         storage_lagrange_penalty_global += self.storage_overflow_lambda * saturate(lagrange_s_overflow)
         if storage_overflow_violation > 0:
             storage_lagrange_penalty_global += BASE_SPIKE * spike_scale(storage_overflow_violation)
+            cost[:, _COST_COL[3]] += spike_scale(storage_overflow_violation) / self.n_reactors
 
-        if self.lagrange_updates_enabled:
+        if self._dual_updates(3):
             if lagrange_s_overflow > 0.0:
                 new_u = self.storage_overflow_lambda + self.lagrange_lr * lagrange_s_overflow
             else:
@@ -496,8 +519,9 @@ class FermentationEnv(FermentationPlant):
         storage_lagrange_penalty_global += self.storage_underflow_lambda * saturate(lagrange_s_underflow)
         if storage_underflow_violation > 0:
             storage_lagrange_penalty_global += BASE_SPIKE * spike_scale(storage_underflow_violation)
+            cost[:, _COST_COL[4]] += spike_scale(storage_underflow_violation) / self.n_reactors
 
-        if self.lagrange_updates_enabled:
+        if self._dual_updates(4):
             if lagrange_s_underflow > 0.0:
                 new_u = self.storage_underflow_lambda + self.lagrange_lr * lagrange_s_underflow
             else:
@@ -526,10 +550,12 @@ class FermentationEnv(FermentationPlant):
             heat_penalty += self.BUFFER_COEF * depth * depth
         lagrange_heat = max(0.0, heat_violation - self.lagrange_target_slack)
         heat_penalty += self.heat_load_lambda * saturate(lagrange_heat)
-        self.heat_load_lambda = float(self._update_lambda(self.heat_load_lambda, lagrange_heat))
+        self.heat_load_lambda = float(self._update_lambda(self.heat_load_lambda, lagrange_heat, 9))
         heat_share = (heat_q / heat_total if heat_total > 0.0
                       else np.full(self.n_reactors, 1.0 / self.n_reactors))
         lagrange_penalty_local += heat_penalty * heat_share
+        if heat_violation > 0:
+            cost[:, _COST_COL[9]] += spike_scale(heat_violation) * heat_share
 
         # ── Constraint 7: harvest titer floor (per draining reactor) ──────
         spec = self.min_harvest_titer
@@ -552,7 +578,7 @@ class FermentationEnv(FermentationPlant):
         lagrange_penalty_local += self.harvest_titer_lambda * saturate(lagrange_titer)
         # Draining reactors update their dual; the others decay.
         self.harvest_titer_lambda = self._update_lambda(
-            self.harvest_titer_lambda, np.where(draining, lagrange_titer, 0.0))
+            self.harvest_titer_lambda, np.where(draining, lagrange_titer, 0.0), 7)
 
         # ── Constraint 8: product purity, lot by lot ──────────────────────
         # A rejected lot's production reward is withdrawn from the shared pool,
@@ -570,6 +596,7 @@ class FermentationEnv(FermentationPlant):
                 violated_constraints.add(8)
                 record(8, lot["shortfall"])
                 lagrange_penalty_local[i] += self._lot_purity_penalty(i, lot["shortfall"])
+                cost[i, _COST_COL[8]] += spike_scale(lot["shortfall"])
                 clawback += lot["clawback"]
                 purity_shortfall_closed = max(purity_shortfall_closed, lot["shortfall"])
         # Dense shaping on each lot's running purity.
@@ -718,6 +745,7 @@ class FermentationEnv(FermentationPlant):
             "violation_depth_sum": depth_sum,
             "violation_depth_max": depth_max,
             "actual_a_reshaped": a_reshaped.copy(),
+            "cost": cost,
         }
         return self.get_state_norm(), reward_arr, done, info
 
@@ -732,7 +760,7 @@ class FermentationEnv(FermentationPlant):
 
         Returns:
             A tuple of:
-                - state: Next normalized state, shape [n_reactors, 28].
+                - state: Next normalized state, shape [n_reactors, 30].
                 - total_reward: Per-reactor accumulated reward over repeats.
                 - done: Episode termination flag.
                 - info_out: Aggregated diagnostics for the outer step.
@@ -759,6 +787,7 @@ class FermentationEnv(FermentationPlant):
 
         lagrange_penalty_accum = 0.0
         raw_mat_penalty_accum = 0.0
+        cost_accum = np.zeros((self.n_reactors, len(COST_CONSTRAINTS)))
 
         hard_violation_accum = False
         constraint_violated_accum = False
@@ -805,6 +834,7 @@ class FermentationEnv(FermentationPlant):
             # Accumulate penalties — will be normalised below
             lagrange_penalty_accum += info.get("total_lagrange_penalty", 0.0)
             raw_mat_penalty_accum += info.get("raw_mat_penalty", 0.0)
+            cost_accum += info["cost"]
 
             hard_violation_accum = hard_violation_accum or info.get(
                 "hard_violation", False)
@@ -871,6 +901,7 @@ class FermentationEnv(FermentationPlant):
                     self._decay_purity_lambda(i)
                     continue
                 purity_penalty[i] += self._lot_purity_penalty(i, lot["shortfall"])
+                cost_accum[i, _COST_COL[8]] += spike_scale(lot["shortfall"])
                 clawback += lot["clawback"]
                 merge_events(events, {8: 1}, {8: lot["shortfall"]}, {8: lot["shortfall"]})
                 max_purity_violation = max(max_purity_violation, lot["shortfall"])
@@ -879,6 +910,7 @@ class FermentationEnv(FermentationPlant):
                 # Shipping nothing at all fails the spec, so doing nothing is not
                 # "safe": one event for the plant, priced as a full miss.
                 purity_penalty += self._lot_purity_penalty(None, 0.0, severity=1.0) / self.n_reactors
+                cost_accum[:, _COST_COL[8]] += spike_scale(1.0) / self.n_reactors
                 merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
                 max_purity_violation = 1.0
                 terminal_ids.add(8)
@@ -915,6 +947,7 @@ class FermentationEnv(FermentationPlant):
                 info_out["violation_ids"] = list(set(info_out["violation_ids"]) | terminal_ids)
                 info_out["violation_count"] = int(info_out["violation_count"]) + 1
 
+        info_out["cost"] = cost_accum
         counts, depth_sum, depth_max = events
         info_out["violation_counts"] = counts
         info_out["violation_depth_sum"] = depth_sum

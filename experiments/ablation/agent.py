@@ -12,7 +12,7 @@ from agents.checkpoint import load_checkpoint
 from agents.networks import device
 from agents.safe import PPO_Agent as SafePPO_Agent
 from envs.config import get_main_reactor_config
-from envs.safe import FermentationEnv
+from envs.safe import COST_CONSTRAINTS, FermentationEnv
 from experiments.ablation.config import (
     EPS_CLIP, GAMMA, INITIAL_ENTROPY, K_EPOCHS, LR_ACTOR_INIT, LR_CRITIC_INIT, N_REACTORS
 )
@@ -104,7 +104,8 @@ class AblationAgent(SafePPO_Agent):
     """Safe PPO agent whose GRU memory, cross-reactor attention, stage mask and
     APN stages can be switched off.
 
-    The Lagrangian lives in the environment and is toggled by make_env().
+    The Lagrangian is the environment's multipliers (toggled by make_env())
+    plus the agent's own cost duals on the delayed constraints.
     """
 
     def __init__(self, state_dim, action_dim, cfg):
@@ -128,7 +129,7 @@ class AblationAgent(SafePPO_Agent):
                          latent_dim=action_dim, use_safeguard=True,
                          use_projection=cfg.proj, use_kinetic=cfg.kin,
                          use_adaptation=cfg.adapt, use_safety_grad=cfg.grad,
-                         refine_apn=cfg.kin)
+                         refine_apn=cfg.kin, use_cost_duals=cfg.lagrangian)
         if not cfg.gru:
             self.policy.gru = MemorylessGRU(self.policy.gru)
             self.policy_old.gru = MemorylessGRU(self.policy_old.gru)
@@ -150,6 +151,8 @@ def make_env(use_lagrangian):
     Args:
         use_lagrangian: If False, dual ascent is disabled; the multipliers start
             at 0 and stay there, leaving only the static constraint shaping.
+            If True, the delayed constraints are left to the agent's cost
+            duals (agent_priced).
 
     Returns:
         FermentationEnv instance.
@@ -162,6 +165,7 @@ def make_env(use_lagrangian):
         max_flow_C5=cfg['max_flow_C5']
     )
     env.lagrange_updates_enabled = use_lagrangian
+    env.agent_priced = COST_CONSTRAINTS if use_lagrangian else ()
     return env
 
 

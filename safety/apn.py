@@ -13,7 +13,8 @@ boundary.  It works in three stages:
     L2  correct    A closed-form minimum-norm step on the heads that are short
                    of their boundary, damped by priority so the more important
                    head wins a conflict, then a final pass on the containment
-                   heads alone.  No optimizer and no iterations beyond a few
+                   heads alone.  Drain valves wider than needed to empty
+                   their reactor are trimmed first, so they stay a lever.  No optimizer and no iterations beyond a few
                    re-linearizations.
     L3  adapt      Buffers raised by the plant's own violation alarms
                    (AdaptiveBackoff) and the exact heads' residual fitted to
@@ -98,6 +99,9 @@ HEADS = (
 # compromise with a softer head can never leave them violated.
 CONTAINMENT_GROUPS = (1, 2, 3)
 GROUPS = tuple(sorted({h.group for h in HEADS}))
+# project() trims a valve this fraction below the opening that empties the
+# reactor in one hold, where the drain responds to the valve again.
+DRAIN_TRIM = 1e-3
 
 
 def stage_mask(state):
@@ -316,6 +320,31 @@ class MultiHeadAPN(nn.Module):
         delta = (A.transpose(1, 2) @ y).squeeze(-1)
         return (a.reshape(B, D) + delta).clamp(-1.0, 1.0).reshape_as(a)
 
+    @staticmethod
+    def _trim_drain(state, a):
+        """Close every unloading valve to just below the opening that empties its reactor.
+
+        A reactor that empties within the hold drains the same mass at any
+        wider opening, so the storage heads have no gradient in that valve
+        and the correction could never close it.  Just below that opening
+        the drain follows the valve again: the plant does the same, and the
+        valve is a lever once more.
+
+        Args:
+            state: Tensor [B, n, 28].
+            a: Actions [B, n, 4] in [-1, 1].
+
+        Returns:
+            Actions [B, n, 4] with the discharge dim of stage-3 reactors capped.
+        """
+        m_now = state[..., I_M] * state[..., I_MMAX] * M_NORM
+        u_empty = (m_now - DISCHARGE_FLOOR_KG).clamp(min=0.0) / (F_OUT_KGH * HOLD_H)
+        a_empty = (2.0 * u_empty * (1.0 - DRAIN_TRIM) - 1.0).clamp(-1.0, 1.0)
+        unloading = stage_mask(state)[..., 3] > 0
+        a = a.clone()
+        a[..., 3] = torch.where(unloading, torch.minimum(a[..., 3], a_empty), a[..., 3])
+        return a
+
     @torch.no_grad()
     def project(self, state, action, offsets=None, residual=None, iters=3,
                 containment_iters=2, eps=1e-3, damping=1e-4):
@@ -344,6 +373,8 @@ class MultiHeadAPN(nn.Module):
         if bool((m >= 0.0).all()):
             return a, stats
         stats["noop"] = False
+        a = self._trim_drain(state, a)
+        m = self.margins(state, a, offsets, residual)
 
         # Each pass: linearize only when some head is short, correct, then
         # re-check with a forward pass alone.

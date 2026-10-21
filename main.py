@@ -14,7 +14,7 @@ from experiments.train import train  # noqa: E402
 
 # ---------------- Run configuration ----------------
 # If True, trains and evaluates the baseline PPO without safety layer or projection network.
-RUN_BASELINE = True
+RUN_BASELINE = False
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 N_REACTORS = 3

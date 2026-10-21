@@ -1,6 +1,8 @@
 """L3 of the APN: adaptation to faults the observation does not show.
 
-    AdaptiveBackoff    raises a constraint's buffer on the plant's alarms
+    AdaptiveBackoff    raises a constraint's buffer on the plant's alarms, and
+                       re-locates a capacity limit a fault has moved from the
+                       alarm's reported depth
     AdaptiveResidual   recursive-least-squares fit of the mass-balance residual
 """
 
@@ -9,11 +11,11 @@ import numpy as np
 import torch
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from envs.config import S_MAX
+from envs.config import MAX_HEAT_LOAD, S_MAX
 from safety.apn import GROUPS
 from safety.constants import (
-    DISCHARGE_FLOOR_KG, F_OUT_KGH, FC5_NORM, FLF_NORM, HOLD_H, I_FC5, I_FLF, I_M, I_MMAX,
-    I_S, I_STAGE, M_NORM, S_OUT_KGH
+    DISCHARGE_FLOOR_KG, F_OUT_KGH, FC5_NORM, FLF_NORM, HEAT_BUFFER, HOLD_H, I_FC5, I_FLF, I_M,
+    I_MMAX, I_S, I_STAGE, M_NORM, S_OUT_KGH, STORAGE_BUFFER
 )
 
 # ─── L3: Adaptation ───────────────────────────────────────────────────────────
@@ -26,10 +28,18 @@ class AdaptiveBackoff:
         delta_g <- clip(delta_g + eta * (alarm_g - target_rate), 0, delta_max_g)
 
     where alarm_g is 1 if the plant reported a violation event of id g in that
-    step.  A fault that moves a limit the observation does not show (a smaller
-    storage tank, a weaker cooling loop) produces alarms, and the buffer grows
-    until they stop; with no alarms it relaxes slowly.  delta_g is in the
-    margin's units (fraction of the limit) and is reset every episode.
+    step.  delta_g is in the margin's units (fraction of the limit) and is
+    reset every episode.
+
+    A fault that moves a capacity the observation does not show (a smaller
+    storage tank, a weaker cooling loop) would make that rule alarm at its
+    target rate for the rest of the episode.  calibrate() instead reads where
+    the limit now is from the alarm itself: the plant reports how far past the
+    limit it went, so limit = measured level / (1 + depth).  The buffer that
+    keeps the head's static margin below the new limit becomes a floor delta_g
+    never relaxes below (a capacity once lost is assumed lost for the episode).
+    An alarm caused by a model error instead of a moved limit locates the limit
+    where it always was, and leaves the floor at 0.
     """
 
     DELTA_MAX = {1: 0.05, 2: 0.05, 3: 0.15, 4: 0.05, 7: 0.05, 8: 0.05, 9: 0.25}
@@ -42,6 +52,7 @@ class AdaptiveBackoff:
     def reset(self):
         """Back to the static buffers."""
         self.delta = {g: 0.0 for g in GROUPS}
+        self.floor = {g: 0.0 for g in GROUPS}
 
     def update(self, violation_counts):
         """Advance every group's offset with one control step's alarms.
@@ -52,7 +63,32 @@ class AdaptiveBackoff:
         for g in GROUPS:
             alarm = 1.0 if violation_counts.get(g, 0) > 0 else 0.0
             self.delta[g] = float(np.clip(
-                self.delta[g] + self.eta * (alarm - self.target_rate), 0.0, self.DELTA_MAX[g]))
+                self.delta[g] + self.eta * (alarm - self.target_rate), self.floor[g],
+                self.DELTA_MAX[g]))
+
+    def calibrate(self, info, s_before, s_after):
+        """Re-locate the storage and heat-removal limits from one step's alarms.
+
+        Args:
+            info: The step's info dict ('violation_counts', the alarms' depths
+                'storage_overflow_violation' and 'heat_load_violation', and the
+                measured 'heat_load_peak').
+            s_before, s_after: Storage level (fraction of S_MAX) at the start
+                and end of the hold.  The peak in between is at least the
+                larger one, so the limit read from it is a lower bound.
+        """
+        counts = info.get("violation_counts", {})
+        if counts.get(3, 0) > 0:
+            cap = max(s_before, s_after) / (1.0 + info["storage_overflow_violation"])
+            self._raise_floor(3, (1.0 - STORAGE_BUFFER) * (1.0 - cap))
+        if counts.get(9, 0) > 0:
+            cap = info["heat_load_peak"] / (1.0 + info["heat_load_violation"]) / MAX_HEAT_LOAD
+            self._raise_floor(9, (1.0 - HEAT_BUFFER) * (1.0 - cap))
+
+    def _raise_floor(self, g, value):
+        """Raise group g's floor (and its offset) to ``value``."""
+        self.floor[g] = float(np.clip(max(self.floor[g], value), 0.0, self.DELTA_MAX[g]))
+        self.delta[g] = max(self.delta[g], self.floor[g])
 
     def offsets(self):
         """Current offsets, group -> fraction of the limit."""

@@ -132,6 +132,8 @@ class Plant:
         f_out = np.minimum(u[:, 3] * MAX_FLOW_OUT_REAC,
                            np.maximum(0.0, (self.M - 50.0) / TIME_STEP_DURATION))
         f_in = f_lf + f_c5
+        # Mass discharged into storage this step (kg).
+        self.last_out = f_out * TIME_STEP_DURATION
         c_in = np.zeros_like(self.C)
         fed = f_in > 0
         c_in[fed] = (f_c5[fed, None] * C_C5_BASE + f_lf[fed, None] * C_LF_BASE) / f_in[fed, None]

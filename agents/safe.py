@@ -26,6 +26,8 @@ from agents.networks import GRU_HIDDEN_DIM, GRU_NUM_LAYERS, SEQ_LEN, ActorCritic
 from envs.safe import FermentationEnv
 from safety.adaptation import AdaptiveBackoff, AdaptiveResidual
 from safety.apn import KINETIC_PATH, MultiHeadAPN
+from safety.constants import I_M, I_S
+from safety.estimator import StateEstimator
 
 # ─── Safety Gradient ──────────────────────────────────────────────────────────
 
@@ -40,6 +42,10 @@ MAPPING_COEF = 0.01
 # PPO updates between refreshes of the APN's learned heads on the policy's own
 # states (safety/refiner.py); 0 disables them.
 REFINE_EVERY = 5
+
+# Standard deviations of the state estimate's own uncertainty added to the
+# overflow heads' buffers (reactor mass, storage level).
+ESTIMATE_KAPPA = 2.0
 
 # Squashed defaults of stage-locked dims: time multiplier 1.0x, flows off.
 DEFAULT_SQUASHED = torch.tanh(torch.tensor([-0.34657359, -10.0, -10.0, -10.0]))
@@ -63,9 +69,16 @@ class PPO_Agent:
     L2  **Projection** — a closed-form, priority-weighted minimum-norm step
         moves the action inside every head's boundary, then the containment
         heads are re-checked alone.
-    L3  **Adaptation** — buffers raised by the plant's violation alarms and the
-        exact heads' residual identified online (observe()), for faults the
-        observation does not show.
+    L3  **Adaptation** — buffers raised by the plant's violation alarms (and
+        floored at a capacity limit the alarms re-locate) and the exact heads'
+        residual identified online (observe()), for faults the observation
+        does not show.
+
+    The APN and L3 act on a **state estimate** (safety/estimator.py): a Kalman
+    filter around the nominal plant that removes sensor noise from the
+    measured features (the reading itself when there is none), with the
+    overflow buffers widened by the estimate's own uncertainty.  The actor
+    sees the raw observation.
 
     During the PPO update the same margins give the actor a **safety
     gradient**: the APN's smooth hinge on the actor's own (squashed) mean,
@@ -99,7 +112,8 @@ class PPO_Agent:
     def __init__(self, state_dim, action_dim, lr_actor, lr_critic, gamma,
                  K_epochs, eps_clip, entropy_coeff, latent_dim=12,
                  use_safeguard=True, use_projection=True, use_kinetic=True,
-                 use_adaptation=True, use_safety_grad=True, refine_apn=True):
+                 use_adaptation=True, use_safety_grad=True, refine_apn=True,
+                 use_estimator=True):
         """Initialise the safe PPO agent.
 
         Args:
@@ -124,6 +138,8 @@ class PPO_Agent:
             use_safety_grad: The APN safety loss and mapping penalty in the PPO
                 update.
             refine_apn: Refresh KineticNet on the policy's own states.
+            use_estimator: The safety layer acts on the filtered state estimate
+                (else on the raw observation).
         """
         self.gamma = gamma
         self.eps_clip = eps_clip
@@ -191,6 +207,8 @@ class PPO_Agent:
         # 3. L3 adaptation (reset every episode).
         self.backoff = AdaptiveBackoff()
         self.residual = None
+        self.estimator = StateEstimator() if use_safeguard and use_estimator else None
+        self._est_std = None
         self._last_obs = None
         self._last_action = None
 
@@ -237,6 +255,9 @@ class PPO_Agent:
         self.backoff.reset()
         if self.residual is not None:
             self.residual.reset()
+        if self.estimator is not None:
+            self.estimator.reset()
+        self._est_std = None
         self._last_obs = None
         self._last_action = None
 
@@ -263,12 +284,22 @@ class PPO_Agent:
     # ── Safety Layer (L2 / L3) ─────────────────────────────────────────────────
 
     def _adaptation(self, n_reactors):
-        """L3 offsets and residual for the APN (empty without adaptation)."""
-        if not self.use_adaptation:
-            return {}
-        if self.residual is None or self.residual.n != n_reactors:
-            self.residual = AdaptiveResidual(n_reactors)
-        return {"offsets": self.backoff.offsets(), "residual": self.residual.tensors("cpu")}
+        """L3 offsets and residual for the APN, plus the estimate's uncertainty buffers."""
+        out = {}
+        if self.use_adaptation:
+            if self.residual is None or self.residual.n != n_reactors:
+                self.residual = AdaptiveResidual(n_reactors)
+            out = {"offsets": self.backoff.offsets(), "residual": self.residual.tensors("cpu")}
+        if self._est_std is not None:
+            off = dict(out.get("offsets", {}))
+            m_std = ESTIMATE_KAPPA * float(self._est_std[:, I_M].max())
+            s_std = ESTIMATE_KAPPA * float(self._est_std[0, I_S])
+            # Overflow only: the floors are far below where the plant operates,
+            # and widening them would stop a reactor from finishing its unload.
+            for g, extra in ((1, m_std), (3, s_std)):
+                off[g] = off.get(g, 0.0) + extra
+            out["offsets"] = off
+        return out
 
     def _project(self, state_t, action):
         """L2: project one step's stage-masked action with the APN (on CPU).
@@ -291,23 +322,24 @@ class PPO_Agent:
         return out.squeeze(0)
 
     def observe(self, next_state, info):
-        """L3: learn from the outcome of the last action.
+        """L3: learn from the plant's alarms after the last action.
 
         Call after every env.step() (training and evaluation).  Raises the
-        buffer of every constraint the plant alarmed on and fits the exact
-        heads' residual to the realized mass balance.  A no-op without
-        adaptation.
+        buffer of every constraint the plant alarmed on and re-locates a moved
+        storage or heat-removal limit.  The exact heads' residual is fitted
+        to the realized mass balance at the next select_action(), on the state
+        estimate.  A no-op without adaptation.
 
         Args:
             next_state: Observation after the step, [n_reactors, state_dim].
-            info: The step's info dict (reads 'violation_counts').
+            info: The step's info dict (reads 'violation_counts' and the
+                alarms' depths).
         """
         if not self.use_adaptation or self._last_obs is None:
             return
         self.backoff.update(info.get("violation_counts", {}))
-        if self.residual is not None:
-            self.residual.update(self._last_obs, self._last_action,
-                                 np.asarray(next_state, dtype=np.float32))
+        self.backoff.calibrate(info, float(self._last_obs[0, I_S]),
+                               float(np.asarray(next_state)[0, I_S]))
 
     # ── Action Selection ───────────────────────────────────────────────────────
 
@@ -349,6 +381,15 @@ class PPO_Agent:
                   actor of shape [n_reactors, state_dim] (stored in memory for
                   the TBPTT update).
         """
+        # The safety layer's view of the plant: the filtered estimate.  L3's
+        # residual is fitted on it to the transition the last action caused.
+        safe_state = np.asarray(state, dtype=np.float32)
+        if self.estimator is not None:
+            safe_state, self._est_std = self.estimator.update(state)
+        if (self.use_adaptation and self.residual is not None
+                and self._last_obs is not None):
+            self.residual.update(self._last_obs, self._last_action, safe_state)
+
         with torch.no_grad():
             state_t = torch.FloatTensor(state).to(device)
 
@@ -379,7 +420,7 @@ class PPO_Agent:
 
             # ── L2: APN projection (with L3's buffers and residual) ───────────
             if self.use_safeguard and self.use_projection and self.apn is not None:
-                final_action = self._project(state_t, squashed)
+                final_action = self._project(torch.from_numpy(safe_state).to(device), squashed)
             else:
                 final_action = squashed.clone()
 
@@ -388,7 +429,9 @@ class PPO_Agent:
                 final_action = final_action * mask + default * (1 - mask)
 
         final_np = final_action.cpu().numpy()
-        self._last_obs = np.asarray(state, dtype=np.float32)
+        if self.estimator is not None:
+            self.estimator.predict(final_np)
+        self._last_obs = safe_state
         self._last_action = final_np
         return (final_np, raw_intent.cpu().numpy(),
                 log_prob.cpu().numpy(), state_t.cpu().numpy())

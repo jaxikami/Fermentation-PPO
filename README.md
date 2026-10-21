@@ -59,8 +59,9 @@ safety/                   the multi-head APN
 experiments/
   config.py               RunConfig: agent choice, paths, env/agent factories
   train.py / evaluate.py  main.py's training loop and noisy evaluation
+  compare.py              Benchmark vs Safe violations by condition (python -m experiments.compare)
   ablation/               study config, ablated agent, runs, summary, plots, CLI
-reporting/                CSV logs, evaluation plots, training and attention plots
+reporting/                CSV logs, evaluation, comparison, training and attention plots
 ```
 
 ## Usage
@@ -110,4 +111,11 @@ To evaluate an existing trained model:
    ```bash
    python main.py
    ```
-This will run multiple episodes with the policy, optionally injecting Gaussian noise to test robustness, and will generate plots of the best trajectory.
+This will run multiple episodes with the policy, optionally injecting Gaussian noise to test robustness, and will generate plots of the best trajectory in `bench_plot/` or `safe_plot/`. Once both agents have been evaluated, the Benchmark-vs-Safe production comparisons (`prod_merged*.png`) go to `compare_plot/`.
+
+### Benchmark vs Safe PPO
+
+```bash
+python -m experiments.compare
+```
+Evaluates both final checkpoints, each on its own environment, with no noise, action noise, state noise and every disturbance scenario (the ablation study's conditions), 50 episodes each by default. Writes the violation events per episode of each constraint to `compare_plot/compare_violations.png` and `.csv`.

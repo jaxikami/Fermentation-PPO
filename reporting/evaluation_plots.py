@@ -10,6 +10,9 @@ import numpy as np
 
 matplotlib.use('Agg')
 
+# Benchmark-vs-Safe comparison figures (also experiments.compare's output).
+COMPARE_DIR = 'compare_plot'
+
 STAGE_NAMES = {0: 'Inoculation', 1: 'Fed-batch',
                2: 'Batch', 3: 'Unload', 4: 'Clean up'}
 STAGE_COLORS = {0: '#4E9AF1', 1: '#F1A14E',
@@ -44,6 +47,8 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     3. A Total-System overview plot, panels stacked top to bottom:
        - Cumulative harvested ethanol and average outlet concentration.
        - Episodes in which each constraint was violated, over all eval episodes.
+    4. When the other agent's eth_data.npz exists, three Benchmark-vs-Safe
+       production comparisons in COMPARE_DIR (prod_merged*.png).
 
     Args:
         time_hours: X-axis simulation time in hours.
@@ -416,9 +421,9 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
     fig_prod.savefig(os.path.join(out_dir, f'prod_{_suffix}.png'), dpi=150)
     plt.close(fig_prod)
 
-    # ── Merged Ethanol Production Plot (Benchmark vs Safe PPO) ────────────
+    # ── Merged Ethanol Production Plots (Benchmark vs Safe PPO) ───────────
     # When both run artifacts exist, produce direct head-to-head comparisons
-    # for production mass and outlet concentration quality.
+    # for production mass and outlet concentration quality in COMPARE_DIR.
     _other_dir = 'safe_plot' if benchmark else 'bench_plot'
     _other_npz = os.path.join(_other_dir, 'eth_data.npz')
     if os.path.exists(_other_npz):
@@ -431,8 +436,36 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
             _s_t_eth, _s_eth, _s_t_conc, _s_conc = t_eth, _eth_plot, t, running_outlet_conc
             _b_t_eth, _b_eth = _od['t_eth'], _od['eth']
             _b_t_conc, _b_conc = _od['t_conc'], _od['conc']
+        os.makedirs(COMPARE_DIR, exist_ok=True)
 
-        # Merged figure 1: harvested ethanol only
+        # Merged figure 1: harvested ethanol and outlet concentration together
+        fig_m, ax_m = plt.subplots(figsize=(13, 5))
+        ax_m_conc = ax_m.twinx()
+        fig_m.suptitle('Ethanol Production — Benchmark vs Safe PPO (Best Episode)',
+                       fontsize=12, fontweight='bold')
+        ax_m.plot(_b_t_eth, _b_eth, color='#D35400', linewidth=2.2,
+                  label='Benchmark — Harvested Ethanol (kg)')
+        ax_m.plot(_s_t_eth, _s_eth, color='#1A7A4C', linewidth=2.2,
+                  label='Safe PPO — Harvested Ethanol (kg)')
+        ax_m_conc.plot(_b_t_conc, _b_conc, color='#A04000', linewidth=1.4,
+                       linestyle=':', label='Benchmark — Outlet Conc (g/kg)')
+        ax_m_conc.plot(_s_t_conc, _s_conc, color='#145A38', linewidth=1.4,
+                       linestyle=':', label='Safe PPO — Outlet Conc (g/kg)')
+        ax_m.set_xlabel('Time (hours)', fontsize=13)
+        ax_m.set_ylabel('Cumulative Harvested Ethanol (kg)', fontsize=13)
+        ax_m_conc.set_ylabel('Avg Ethanol Concentration (g/kg)', fontsize=13)
+        ax_m.tick_params(axis='both', labelsize=12)
+        ax_m_conc.tick_params(axis='y', labelsize=12)
+        _l1, _lab1 = ax_m.get_legend_handles_labels()
+        _l2, _lab2 = ax_m_conc.get_legend_handles_labels()
+        ax_m.legend(_l1 + _l2, _lab1 + _lab2, fontsize=11, loc='upper left')
+        ax_m.grid(True, linestyle='--', alpha=0.4)
+        ax_m.set_ylim(bottom=0)
+        fig_m.tight_layout()
+        fig_m.savefig(os.path.join(COMPARE_DIR, 'prod_merged.png'), dpi=150)
+        plt.close(fig_m)
+
+        # Merged figure 2: harvested ethanol only
         # Compares cumulative production volume over time.
         fig_eth, ax_eth_m = plt.subplots(figsize=(13, 5))
         fig_eth.suptitle('Harvested Ethanol — Benchmark vs Safe PPO (Best Episode)',
@@ -448,11 +481,10 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_eth_m.grid(True, linestyle='--', alpha=0.4)
         ax_eth_m.set_ylim(bottom=0)
         fig_eth.tight_layout()
-        fig_eth.savefig(os.path.join(out_dir, 'prod_merged_ethanol.png'), dpi=150)
-        fig_eth.savefig(os.path.join(_other_dir, 'prod_merged_ethanol.png'), dpi=150)
+        fig_eth.savefig(os.path.join(COMPARE_DIR, 'prod_merged_ethanol.png'), dpi=150)
         plt.close(fig_eth)
 
-        # Merged figure 2: outlet concentration only
+        # Merged figure 3: outlet concentration only
         # Compares product concentration quality over time.
         fig_conc, ax_conc_m = plt.subplots(figsize=(13, 5))
         fig_conc.suptitle('Outlet Ethanol Concentration — Benchmark vs Safe PPO (Best Episode)',
@@ -467,8 +499,7 @@ def plot_evaluation_results(time_hours, reactor_histories, flows,
         ax_conc_m.legend(fontsize=12, loc='upper left')
         ax_conc_m.grid(True, linestyle='--', alpha=0.4)
         fig_conc.tight_layout()
-        fig_conc.savefig(os.path.join(out_dir, 'prod_merged_concentration.png'), dpi=150)
-        fig_conc.savefig(os.path.join(_other_dir, 'prod_merged_concentration.png'), dpi=150)
+        fig_conc.savefig(os.path.join(COMPARE_DIR, 'prod_merged_concentration.png'), dpi=150)
         plt.close(fig_conc)
 
     # ── New plot 1: Central Storage Level Safety ──────────────────────────

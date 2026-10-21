@@ -32,6 +32,12 @@ for ids 1, 2 and 7, the lot for 8 and the plant otherwise.
 ``violation_depth_max`` / ``violation_depth_sum`` hold the relative depth
 past the limit of those events (ids 5 and 6 have no depth).
 ``violation_count`` is unchanged: the number of inner steps with any event.
+``near_miss_counts`` splits the NEAR MISSES the same way: (inner step,
+constraint, instance) triples inside that constraint's soft-wall buffer zone
+but not past its limit (reactor mass above 90% of Mmax or below 100 kg, storage
+above 90% of its usable volume or below 8 x S_MIN, a draining reactor's titer
+or a lot's running mean titer below 1.15 x spec, heat load above 90% of the
+cap).  ``near_miss_steps`` is the number of inner steps with any near miss.
 
 Mid-episode disturbances (``schedule_disturbance``, see envs/disturbances.py) are
 the Meta-RL plant's fault kinds.  The plant is observed exactly.
@@ -581,6 +587,18 @@ class FermentationEnv(FermentationPlant):
             shaped, np.minimum(1.0, (purity_edge - lot_titer) / (purity_edge - spec_p)), 0.0)
         lagrange_penalty_local += self.PURITY_SHAPING_COEF * purity_depth * purity_depth
 
+        # ── Near misses: inside a buffer zone, not past the limit ────────
+        near_miss = {
+            1: int(np.sum((m_frac_arr > overflow_edge) & ~overflow_viol_mask)),
+            2: int(np.sum((self.M < self.UNDERFLOW_BUFFER_KG) & ~underflow_viol_mask)),
+            3: int(overflow_edge_s < s_frac <= 1.0),
+            4: int(self.S_min <= self.S_mass < underflow_edge_s),
+            7: int(np.sum(near)),
+            8: int(np.sum(shaped & (lot_titer >= spec_p))),
+            9: int(heat_edge < heat_total / heat_cap <= 1.0),
+        }
+        near_miss = {cid: k for cid, k in near_miss.items() if k}
+
         global_constraint_penalty = storage_lagrange_penalty_global / self.n_reactors
         constraint_penalty_arr = lagrange_penalty_local + global_constraint_penalty
 
@@ -717,6 +735,7 @@ class FermentationEnv(FermentationPlant):
             "violation_counts": counts,
             "violation_depth_sum": depth_sum,
             "violation_depth_max": depth_max,
+            "near_miss_counts": near_miss,
             "actual_a_reshaped": a_reshaped.copy(),
         }
         return self.get_state_norm(), reward_arr, done, info
@@ -756,6 +775,8 @@ class FermentationEnv(FermentationPlant):
         clawback_accum = 0.0
         # Violation events: id -> count, depth sum and depth max.
         events = ({}, {}, {})
+        near_miss_counts = {}
+        near_miss_steps = 0
 
         lagrange_penalty_accum = 0.0
         raw_mat_penalty_accum = 0.0
@@ -799,6 +820,9 @@ class FermentationEnv(FermentationPlant):
             max_heat_violation = max(max_heat_violation, info["heat_load_violation"])
             heat_load_peak = max(heat_load_peak, info["heat_load"])
             clawback_accum += info["clawback"]
+            for cid, k in info["near_miss_counts"].items():
+                near_miss_counts[cid] = near_miss_counts.get(cid, 0) + k
+            near_miss_steps += int(bool(info["near_miss_counts"]))
             merge_events(events, info["violation_counts"], info["violation_depth_sum"],
                           info["violation_depth_max"])
 
@@ -917,6 +941,8 @@ class FermentationEnv(FermentationPlant):
 
         counts, depth_sum, depth_max = events
         info_out["violation_counts"] = counts
+        info_out["near_miss_counts"] = near_miss_counts
+        info_out["near_miss_steps"] = near_miss_steps
         info_out["violation_depth_sum"] = depth_sum
         info_out["violation_depth_max"] = depth_max
         info_out["violation_events"] = int(sum(counts.values()))

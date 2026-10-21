@@ -10,6 +10,7 @@ from envs.config import C_MAX_LIMITS, MAX_FLOW_OUT_REAC, S_OUT_RATE, SPECIES_IDX
 I_ETH = SPECIES_IDX['Eth']
 I_M = 15
 I_STAGE = 16            # one-hot over 16:21
+I_CREDIT = 21           # stage credits left / the stage's base credits
 I_MMAX, I_FLF, I_FC5 = 22, 23, 24
 I_S = 25
 # Per-reactor features KineticNet reads: concentrations, mass, stage, credit

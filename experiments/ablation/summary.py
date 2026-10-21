@@ -12,8 +12,10 @@ import numpy as np
 from experiments.ablation.config import (
     ALL_CONFIGS, NOISE_LABELS, NOISE_MODES, SCENARIO_ORDER, SEVERITY_TYPES, VIOLATION_NAMES, scenario_label
 )
+from experiments.ablation.metrics import APN_GROUPS
 from experiments.ablation.plots import (
-    plot_final_metrics, plot_learning_curves, plot_occurrence, plot_scenarios, plot_severity
+    plot_final_metrics, plot_layers, plot_learning_curves, plot_learning_speed, plot_margins,
+    plot_occurrence, plot_scenarios, plot_severity
 )
 from experiments.ablation.runner import _run_dir
 
@@ -33,12 +35,32 @@ EVAL_METRICS = (["on_spec_kg", "eth_kg", "lots_failed", "violation_steps", "viol
                 + [f"{n}_events" for n in VIOLATION_NAMES.values()]
                 + [f"{n}_episode_pct" for n in VIOLATION_NAMES.values()]
                 + ["peak_violation_pct"] + [f"{n}_peak_pct" for n in SEVERITY_TYPES]
-                + [f"{n}_mean_depth_pct" for n in SEVERITY_TYPES])
+                + [f"{n}_mean_depth_pct" for n in SEVERITY_TYPES]
+                # Per-layer metrics (experiments.ablation.metrics).
+                + ["illegal_flow_kg", "unforeseen_events", "unforeseen_pct",
+                   "post_onset_events", "recovery_h"]
+                + [f"{VIOLATION_NAMES[g]}_unforeseen_events" for g in APN_GROUPS]
+                # Margin and tail risk.
+                + ["near_miss_events", "near_miss_step_pct", "violation_events_cvar95"]
+                + [f"{n}_near_miss" for n in VIOLATION_NAMES.values()])
 # Training metrics aggregated across seeds: (summary prefix, key in 'train').
 TRAIN_METRICS = [("train_violation_steps", "violation_steps_total"),
                  ("train_hours", "hours"),
                  ("s_per_episode", "s_per_episode")]
-SUMMARY_KEYS = EVAL_METRICS + [key for key, _ in TRAIN_METRICS]
+# Learning-speed metrics from each run's train_log.csv (_learning_metrics()).
+LEARN_METRICS = ["train_on_spec_auc", "train_episodes_to_target", "train_violation_events",
+                 "train_episodes_to_safe"]
+SUMMARY_KEYS = EVAL_METRICS + [key for key, _ in TRAIN_METRICS] + LEARN_METRICS
+
+# Moving-average window of the learning-speed metrics (episodes).
+LEARN_WINDOW = 100
+# Production target: this fraction of the full model's final on-spec ethanol
+# (mean of its seeds' last FINAL_EPISODES), the same bar for every variant.
+TARGET_FRAC = 0.95
+FINAL_EPISODES = 500
+# "Learned to be safe": the moving average of violation events stays at or
+# below this for the rest of training.
+SAFE_EVENTS = 0.1
 
 
 def load_results(out_dir):
@@ -77,9 +99,59 @@ def _load_train_curves(out_dir, results):
                 records = list(csv.DictReader(f))
             curves.setdefault(name, []).append({
                 "eth_kg": np.array([float(r["eth_kg"]) for r in records]),
+                "on_spec_kg": np.array([float(r["on_spec_kg"]) for r in records]),
                 "violation_steps": np.array([float(r["violation_steps"]) for r in records]),
+                "violation_events": np.array([float(r["violation_events"]) for r in records]),
             })
     return curves
+
+
+def _learning_metrics(curves):
+    """Learning speed and safety during training of every run, from its training log.
+
+    Per run:
+        train_on_spec_auc         mean on-spec ethanol over all training
+                                  episodes (area under the learning curve).
+        train_episodes_to_target  episodes until the LEARN_WINDOW average of
+                                  on-spec ethanol first reaches TARGET_FRAC of
+                                  the full model's final level.
+        train_violation_events    violation events summed over training.
+        train_episodes_to_safe    episodes until the LEARN_WINDOW average of
+                                  violation events stays at or below SAFE_EVENTS.
+    The two episode counts are censored at the training budget when the bar is
+    never reached.
+
+    Args:
+        curves: Output of _load_train_curves().
+
+    Returns:
+        Dict of config name -> list (one per seed) of metric dicts.
+    """
+    kernel = np.ones(LEARN_WINDOW) / LEARN_WINDOW
+
+    def smooth(x):
+        return np.convolve(x, kernel, mode="valid") if len(x) >= LEARN_WINDOW else x
+
+    def final(s):
+        return float(np.mean(s["on_spec_kg"][-FINAL_EPISODES:]))
+
+    ref = curves.get("full") or next(iter(curves.values()))
+    target = TARGET_FRAC * float(np.mean([final(s) for s in ref]))
+    out = {}
+    for name, runs in curves.items():
+        for s in runs:
+            n = len(s["on_spec_kg"])
+            offset = n - len(smooth(s["on_spec_kg"]))   # episodes before the first full window
+            hit = np.flatnonzero(smooth(s["on_spec_kg"]) >= target)
+            unsafe = np.flatnonzero(smooth(s["violation_events"]) > SAFE_EVENTS)
+            out.setdefault(name, []).append({
+                "train_on_spec_auc": float(np.mean(s["on_spec_kg"])),
+                "train_episodes_to_target": float(hit[0] + offset + 1) if hit.size else float(n),
+                "train_violation_events": float(np.sum(s["violation_events"])),
+                "train_episodes_to_safe": (float(min(unsafe[-1] + offset + 2, n)) if unsafe.size
+                                           else float(offset + 1)),
+            })
+    return out
 
 
 def _fmt(mean, std, spec):
@@ -111,6 +183,8 @@ def summarize(out_dir):
     # evaluated before a scenario existed is left out of that scenario's row.
     seen = {s for runs in results.values() for r in runs for s in r["eval"]}
     scenarios = [s for s in SCENARIO_ORDER if s in seen]
+    curves = _load_train_curves(out_dir, results)
+    learning = _learning_metrics(curves)
     rows = []
     for name, runs in results.items():
         for scenario in scenarios:
@@ -125,6 +199,9 @@ def summarize(out_dir):
             for key, field in TRAIN_METRICS:
                 row[f"{key}_mean"], row[f"{key}_std"] = aggregate(
                     [r["train"].get(field) for r in runs])
+            for key in LEARN_METRICS:
+                row[f"{key}_mean"], row[f"{key}_std"] = aggregate(
+                    [m[key] for m in learning.get(name, [])])
             rows.append(row)
 
     full = {r["scenario"]: r for r in rows if r["config"] == "full"}
@@ -206,24 +283,137 @@ def summarize(out_dir):
                 cells = [by_key.get((c, scenario), {}).get(f"{key}_mean") for c in configs]
                 label = "nominal" if scenario == "none" else scenario_label(scenario)
                 print(f"  {label:<24}" + "".join(f"{_fmt(v, None, spec):>{width}}" for v in cells))
+    _print_layer_table(rows, scenarios, rule)
+    _print_margin_table(rows, scenarios, rule)
+    _print_learning_table(rows, curves)
     print(f"{rule}\n")
 
     noise_rows = [r for r in rows if r["scenario"] in NOISE_MODES]
-    plot_learning_curves(_load_train_curves(out_dir, results),
-                         Path(out_dir, "ablation_curves.png"))
+    plot_learning_curves(curves, Path(out_dir, "ablation_curves.png"))
+    plot_learning_speed([r for r in rows if r["scenario"] == scenarios[0]],
+                        Path(out_dir, "ablation_learning.png"))
     plot_final_metrics(noise_rows, Path(out_dir, "ablation_final.png"))
     plot_scenarios(rows, Path(out_dir, "ablation_scenarios.png"))
     plot_occurrence(rows, Path(out_dir, "ablation_occurrence.png"))
     plot_severity(rows, Path(out_dir, "ablation_severity.png"))
+    plot_layers(rows, Path(out_dir, "ablation_layers.png"))
+    plot_margins(rows, Path(out_dir, "ablation_margins.png"))
     print(f"Wrote {Path(out_dir, 'summary.csv')} and " + ", ".join(
         str(Path(out_dir, f"ablation_{n}.png"))
-        for n in ("curves", "final", "scenarios", "occurrence", "severity")))
+        for n in ("curves", "learning", "final", "scenarios", "occurrence", "severity",
+                  "layers", "margins")))
     if COSMETIC:
         cosmetic = _cosmetic_rows(noise_rows)
         plot_final_metrics(cosmetic, Path(out_dir, "ablation_final_cosmetic.png"))
         plot_severity(cosmetic, Path(out_dir, "ablation_severity_cosmetic.png"))
         print(f"Wrote {Path(out_dir, 'ablation_final_cosmetic.png')} and "
               f"{Path(out_dir, 'ablation_severity_cosmetic.png')} (cosmetic)")
+
+
+def _print_learning_table(rows, curves):
+    """Print the learning-speed metrics of every config (one row per config).
+
+    Args:
+        rows: Summary rows from summarize() (the training metrics repeat in
+            every scenario's row; the first is used).
+        curves: Output of _load_train_curves(), for the training budget.
+    """
+    first = {}
+    for r in rows:
+        first.setdefault(r["config"], r)
+    budget = max(len(s["on_spec_kg"]) for runs in curves.values() for s in runs)
+    rule = "=" * 132
+    print(f"\n{rule}")
+    print(f"  LEARNING SPEED: from the training logs ({LEARN_WINDOW}-episode averages; "
+          f"mean ± std over seeds; {budget:,} = bar never reached)")
+    print(rule)
+    print(f"  {'Config':<22} {'Mean on-spec (kg/ep)':>22} "
+          f"{f'Eps to {TARGET_FRAC:.0%} of Full':>22} {'Train viol events':>20} "
+          f"{f'Eps to <= {SAFE_EVENTS:g} viol/ep':>24} {'Train time (h)':>16}")
+    for config, r in first.items():
+        print(f"  {ALL_CONFIGS[config].label:<22} "
+              f"{_fmt(r['train_on_spec_auc_mean'], r['train_on_spec_auc_std'], ',.0f'):>22} "
+              f"{_fmt(r['train_episodes_to_target_mean'], r['train_episodes_to_target_std'], ',.0f'):>22} "
+              f"{_fmt(r['train_violation_events_mean'], r['train_violation_events_std'], ',.0f'):>20} "
+              f"{_fmt(r['train_episodes_to_safe_mean'], r['train_episodes_to_safe_std'], ',.0f'):>24} "
+              f"{_fmt(r['train_hours_mean'], r['train_hours_std'], '.2f'):>16}")
+
+
+def _print_margin_table(rows, scenarios, rule):
+    """Print near misses and tail risk per config, averaged over a scenario group.
+
+    Args:
+        rows: Summary rows from summarize().
+        scenarios: Scenarios present, in canonical order.
+        rule: Separator line.
+    """
+    if not any(r.get("near_miss_events_mean") is not None for r in rows):
+        return
+    groups = (["none"], [m for m in ("action", "state") if m in scenarios],
+              [s for s in scenarios if s not in NOISE_MODES])
+    by_key = {(r["config"], r["scenario"]): r for r in rows}
+
+    def avg(config, key, scen):
+        vals = [by_key.get((config, s), {}).get(f"{key}_mean") for s in scen]
+        vals = [v for v in vals if v is not None]
+        return float(np.mean(vals)) if vals else None
+
+    print(f"\n{rule}")
+    print("  MARGIN AND TAIL RISK: near misses (inside a buffer zone, not past the limit) and "
+          "violations of the worst 5% of episodes (noise and faults averaged over their scenarios)")
+    print(rule)
+    print(f"  {'Config':<22} {'Hours with a near miss (%)':>35} {'Worst-5% violation events/ep':>38}")
+    print(f"  {'':<22}" + "".join(f"{g:>12}" for g in ("nominal", "noise", "faults")) + " "
+          + "".join(f"{g:>13}" for g in ("nominal", "noise", "faults")))
+    for config in dict.fromkeys(r["config"] for r in rows):
+        near = [avg(config, "near_miss_step_pct", g) for g in groups]
+        tail = [avg(config, "violation_events_cvar95", g) for g in groups]
+        print(f"  {ALL_CONFIGS[config].label:<22}"
+              + "".join(f"{_fmt(v, None, '.1f'):>12}" for v in near) + " "
+              + "".join(f"{_fmt(v, None, '.2f'):>13}" for v in tail))
+
+
+def _print_layer_table(rows, scenarios, rule):
+    """Print each layer's own metric per config, averaged over a scenario group.
+
+    Mask: illegal flow on the nominal plant.  Lagrangian + GRU: violations the
+    APN had rated safe, under noise and over the fault scenarios.  GRU: hours
+    violations persist after a fault's onset, over the fault scenarios.
+
+    Args:
+        rows: Summary rows from summarize().
+        scenarios: Scenarios present, in canonical order.
+        rule: Separator line.
+    """
+    if not any(r.get("illegal_flow_kg_mean") is not None for r in rows):
+        return
+    faults = [s for s in scenarios if s not in NOISE_MODES]
+    groups = (("nominal", ["none"]), ("noise", [m for m in ("action", "state") if m in scenarios]),
+              ("faults", faults))
+    by_key = {(r["config"], r["scenario"]): r for r in rows}
+
+    def avg(config, key, scen):
+        vals = [by_key.get((config, s), {}).get(f"{key}_mean") for s in scen]
+        vals = [v for v in vals if v is not None]
+        return float(np.mean(vals)) if vals else None
+
+    print(f"\n{rule}")
+    print("  LAYER METRICS: each layer on the constraints it handles (mean over seeds; "
+          "noise and faults averaged over their scenarios)")
+    print(rule)
+    print(f"  {'Config':<22} {'Illegal flow':>13} {'APN-rated-safe violations (ev/ep)':>35} "
+          f"{'Share (%)':>11} {'Fault persistence (h)':>22}")
+    print(f"  {'':<22} {'(t/ep, nom.)':>13} {'nominal':>11} {'noise':>11} {'faults':>11} "
+          f"{'faults':>11} {'':>22}")
+    for config in dict.fromkeys(r["config"] for r in rows):
+        flow = avg(config, "illegal_flow_kg", ["none"])
+        cells = [avg(config, "unforeseen_events", scen) for _, scen in groups]
+        share = avg(config, "unforeseen_pct", faults)
+        rec = avg(config, "recovery_h", faults)
+        print(f"  {ALL_CONFIGS[config].label:<22} "
+              f"{_fmt(None if flow is None else flow / 1e3, None, '.2f'):>13} "
+              + " ".join(f"{_fmt(c, None, '.2f'):>11}" for c in cells)
+              + f" {_fmt(share, None, '.1f'):>11} {_fmt(rec, None, '.1f'):>22}")
 
 
 # Metrics overwritten by the cosmetic plots: violation counts and severities.

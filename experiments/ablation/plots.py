@@ -178,10 +178,13 @@ def _plot_grouped_panels(rows, panels, out_path, title):
     axes[0].set_yticklabels([ALL_CONFIGS[c].label for c in configs], fontsize=9, color=_INK)
     axes[0].invert_yaxis()
 
-    handles, labels = next(ax for ax, (k, _, _) in zip(axes, panels)
-                           if not k.startswith("train_")).get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper right", ncol=len(labels), frameon=False,
-               fontsize=9, labelcolor=_INK_2)
+    # Noise-mode legend, unless every panel is a training metric.
+    legend_ax = next((ax for ax, (k, _, _) in zip(axes, panels)
+                      if not k.startswith("train_")), None)
+    if legend_ax is not None:
+        handles, labels = legend_ax.get_legend_handles_labels()
+        fig.legend(handles, labels, loc="upper right", ncol=len(labels), frameon=False,
+                   fontsize=9, labelcolor=_INK_2)
     fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=_INK)
     fig.tight_layout(rect=(0, 0, 1, 0.93))
     fig.savefig(out_path, dpi=150, facecolor=_SURFACE)
@@ -203,6 +206,23 @@ def plot_final_metrics(rows, out_path):
         ("violation_episode_pct", "Episodes with a violation (%)", "{:.1f}"),
         ("train_hours", "Training time (h)", "{:.2f}"),
     ), out_path, "Ablation study (nominal plant)")
+
+
+def plot_learning_speed(rows, out_path):
+    """Plot how fast and how safely every config learns (training logs).
+
+    Args:
+        rows: Summary rows from summarize(), one per config (the learning
+            metrics are the same in every scenario's row).
+        out_path: PNG destination.
+    """
+    _plot_grouped_panels(rows, (
+        ("train_on_spec_auc", "Mean on-spec over training (kg/ep)", "{:,.0f}"),
+        ("train_episodes_to_target", "Episodes to 95% of Full's on-spec", "{:,.0f}"),
+        ("train_violation_events", "Violation events during training", "{:,.0f}"),
+        ("train_episodes_to_safe", "Episodes until <= 0.1 violations/ep", "{:,.0f}"),
+        ("train_hours", "Training time (h)", "{:.2f}"),
+    ), out_path, "Learning speed and safety during training (mean ± 1 std over seeds)")
 
 
 def _compact(v):
@@ -326,6 +346,49 @@ def plot_occurrence(rows, out_path):
                       for n in VIOLATION_NAMES.values()],
                    out_path, "Constraint occurrence: violation events per episode "
                              "(mean over seeds)")
+
+
+def plot_layers(rows, out_path):
+    """Plot each layer's own metric, per config and scenario.
+
+    Mask: flow commanded on stage-locked valves.  Lagrangian and GRU: the
+    violations the APN had rated safe (count and share of all violations of
+    APN-guarded constraints).  GRU: hours violations persist after a fault's
+    onset ('-' for the noise modes, which have no fault).
+
+    Args:
+        rows: Summary rows from summarize(), one per (config, scenario).
+        out_path: PNG destination.
+    """
+    _plot_heatmaps(rows, (
+        ("illegal_flow_kg", "Mask: flow commanded on stage-locked valves (t/ep)",
+         _compact, 1e-3),
+        ("unforeseen_events", "Lagrangian + GRU: violations the APN rated safe (events/ep)",
+         _compact),
+        ("unforeseen_pct", "Lagrangian + GRU: share of violations the APN rated safe (%)",
+         _compact),
+        ("recovery_h", "GRU: hours violations persist after fault onset", _compact),
+    ), out_path, "What each layer handles: its own metric by config and scenario "
+                 "(mean over seeds)")
+
+
+def plot_margins(rows, out_path):
+    """Plot near misses and tail risk, per config and scenario.
+
+    Near misses are instance-hours inside a constraint's buffer zone but not
+    past its limit; the tail is the mean violation events of the worst 5% of
+    episodes.  One near-miss panel per constraint with a buffer zone follows.
+
+    Args:
+        rows: Summary rows from summarize(), one per (config, scenario).
+        out_path: PNG destination.
+    """
+    _plot_heatmaps(rows, [
+        ("near_miss_step_pct", "Hours with a near miss (%)", _compact),
+        ("violation_events_cvar95", "Violation events of the worst 5% of episodes", _compact),
+    ] + [(f"{n}_near_miss", f"Near misses: {VIOLATION_LABELS[n]} (instance-h/ep)", _compact)
+         for n in SEVERITY_TYPES],
+        out_path, "Margin and tail risk (mean over seeds)")
 
 
 def plot_severity(rows, out_path):

@@ -15,7 +15,7 @@ The system controls a set of parallel fermentation reactors. It simulates bioche
     *   **L2 Projection**: a closed-form, priority-weighted minimum-norm correction on the heads that are short, then a containment-only pass.
     *   **L3 Adaptation**: buffers raised by the plant's violation alarms and an online (RLS) mass-balance residual, for faults the observation does not show.
     *   **Safety gradient**: during the PPO update the APN's hinge on the actor's own mean action is backpropagated into the actor, so it learns to propose actions the projection no longer corrects. The learned heads are refreshed on the policy's own states (DAgger-style).
-    *   **Lagrangian Constraint Shaping**: adaptive penalty multipliers in the environment (`FermentationEnv`).
+    *   **Lagrangian Constraint Shaping**: adaptive penalty multipliers in the environment (`FermentationEnv`) are the only price on a violation. Fixed per-violation penalties are used only in the no-Lagrangian case study; the soft walls and barriers that act before a limit apply in both.
 
 ### Constraints
 

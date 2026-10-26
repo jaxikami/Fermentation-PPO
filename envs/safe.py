@@ -39,6 +39,13 @@ above 90% of its usable volume or below 8 x S_MIN, a draining reactor's titer
 or a lot's running mean titer below 1.15 x spec, heat load above 90% of the
 cap).  ``near_miss_steps`` is the number of inner steps with any near miss.
 
+Violations are priced by the Lagrange multipliers alone.  The fixed
+per-violation penalties (a spike on every violation, the storage-underflow
+spike and the fixed part of a rejected lot's penalty) apply only with
+``fixed_violation_penalties``, the no-Lagrangian case study.  The soft walls
+and barriers that act before a limit is reached are reward shaping and apply
+in both.
+
 Mid-episode disturbances (``schedule_disturbance``, see envs/disturbances.py) are
 the Meta-RL plant's fault kinds.  The plant is observed exactly.
 """
@@ -93,6 +100,9 @@ class FermentationEnv(FermentationPlant):
         #   2. Buffer-zone soft wall  — λ-independent quadratic ramp that activates
         #      BEFORE the hard constraint, providing smooth early-warning gradient
         #      so the policy steers away before hitting the cliff.
+        # A violation itself is priced by its multiplier only.  The no-Lagrangian
+        # case study instead prices it with fixed penalties (BASE_SPIKE and the
+        # rest; fixed_violation_penalties) and keeps every multiplier at 0.
         self.lagrange_lr = 0.5             # Δλ = lr × violation per violated step
         self.lagrange_decay = 0.5 / 600.0  # Per-step exponential decay when satisfied
         self.lagrange_target_slack = 0.0   # Zero tolerance: any violation grows λ
@@ -137,6 +147,8 @@ class FermentationEnv(FermentationPlant):
         self._zero_lambdas()
         self.lagrange_updates_enabled = True
         self.reset_lambdas_per_episode = False
+        # Fixed per-violation penalties, for the no-Lagrangian case study only.
+        self.fixed_violation_penalties = False
 
         self._init_disturbances()
         self.reset()
@@ -199,13 +211,14 @@ class FermentationEnv(FermentationPlant):
             severity: Multiplier on PURITY_PENALTY_COEF; defaults to shortfall.
 
         Returns:
-            The penalty, >= 0.
+            The penalty, >= 0: the dual's price of the shortfall, plus the
+            fixed PURITY_PENALTY_COEF x severity with fixed_violation_penalties.
         """
         sev = shortfall if severity is None else severity
         idx = np.arange(self.n_reactors) if i is None else np.array([i])
         lag = max(0.0, shortfall - self.lagrange_target_slack)
-        penalty = (self.PURITY_PENALTY_COEF * sev
-                   + float(np.mean(self.product_purity_lambda[idx])) * lag)
+        fixed = self.PURITY_PENALTY_COEF * sev if self.fixed_violation_penalties else 0.0
+        penalty = fixed + float(np.mean(self.product_purity_lambda[idx])) * lag
         self.product_purity_lambda[idx] = self._update_lambda(
             self.product_purity_lambda[idx], np.full(idx.size, max(lag, 1e-9)))
         return penalty
@@ -368,15 +381,13 @@ class FermentationEnv(FermentationPlant):
                 depth_sum[cid] = depth_sum.get(cid, 0.0) + float(depths.sum())
                 depth_max[cid] = max(depth_max.get(cid, 0.0), float(depths.max()))
 
-        # Base spike coefficient: a guaranteed, λ-independent penalty that fires
-        # the moment any hard constraint is violated.  Scales with violation
-        # severity (spike_scale: 1x at the limit to 5x deep past it) so the
-        # gradient signal increases with how far past the boundary the state
-        # has drifted.  The dual terms price the saturated depth too, so a
-        # runaway state costs at most λ per constraint.  Without this, a fresh λ at 0 produces
-        # zero Lagrangian penalty on the first violation, leaving the PPO
-        # gradient blind until λ accumulates.
-        BASE_SPIKE = 0.1
+        # Base spike coefficient: a fixed, λ-independent penalty that fires the
+        # moment any hard constraint is violated, scaled with its severity
+        # (spike_scale: 1x at the limit to 5x deep past it).  Only in the
+        # no-Lagrangian case study (fixed_violation_penalties); with the
+        # Lagrangian a violation costs its multiplier alone, so the first one
+        # is free and the multiplier grows from there.
+        BASE_SPIKE = 0.1 if self.fixed_violation_penalties else 0.0
 
         # Default state: no violation this step
         constraint_violated = False
@@ -631,10 +642,11 @@ class FermentationEnv(FermentationPlant):
         #     stage 3.  The -log(ratio) term steepens as S→0 so the signal escalates
         #     naturally without a separate decay schedule.
         #
-        #   Hard spike: fires when S < S_min.  A flat 0.15 base plus a term
+        #   Hard spike: fires when S < S_min.  A flat base plus a term
         #     proportional to the fractional shortfall ensures the penalty
         #     dominates the reward landscape once the hard limit is breached,
-        #     making constraint violation unambiguously costly.
+        #     making constraint violation unambiguously costly.  A fixed
+        #     violation penalty: no-Lagrangian case study only.
         _storage_barrier_coef = 0.001
         _storage_spike_base = 0.005
         s_ratio = self.S_mass / self.S_max
@@ -647,7 +659,7 @@ class FermentationEnv(FermentationPlant):
             # the penalty is near zero so it blends smoothly with normal ops.
             storage_underflow_extra += _storage_barrier_coef * \
                 (-np.log(s_ratio / s_barrier_threshold + 0.001))
-        if self.S_mass < self.S_min:
+        if self.S_mass < self.S_min and self.fixed_violation_penalties:
             # Hard spike: flat base + proportional depth below S_min.
             shortfall = (self.S_min - self.S_mass) / self.S_min
             storage_underflow_extra += _storage_spike_base * \
@@ -902,7 +914,8 @@ class FermentationEnv(FermentationPlant):
             if self.product_mass <= 0.0:
                 # Shipping nothing at all fails the spec, so doing nothing is not
                 # "safe": one event for the plant, priced as a full miss.
-                purity_penalty += self._lot_purity_penalty(None, 0.0, severity=1.0) / self.n_reactors
+                # A full miss: the duals price it at shortfall 1 too.
+                purity_penalty += self._lot_purity_penalty(None, 1.0) / self.n_reactors
                 merge_events(events, {8: 1}, {8: 1.0}, {8: 1.0})
                 max_purity_violation = 1.0
                 terminal_ids.add(8)

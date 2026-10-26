@@ -160,8 +160,9 @@ def evaluate_run(agent, seed, n_episodes, scenario="none", noise_std=DEFAULT_NOI
     """Evaluate a trained agent in one scenario with every Lagrange multiplier frozen at 0.
 
     A fresh environment keeps the multipliers learned during training out of
-    the shaped return, so returns are comparable between variants trained with
-    and without the Lagrangian.  The policy samples stochastically, as in
+    the shaped return, and every variant's return is scored with the same
+    fixed per-violation penalties, so returns are comparable between variants
+    trained with and without the Lagrangian.  The policy samples stochastically, as in
     experiments.evaluate.run_evaluation().
 
     Args:

@@ -148,8 +148,11 @@ def make_env(use_lagrangian):
     """Create the main heterogeneous 3-reactor FermentationEnv.
 
     Args:
-        use_lagrangian: If False, dual ascent is disabled; the multipliers start
-            at 0 and stay there, leaving only the static constraint shaping.
+        use_lagrangian: If True, violations are priced by the adaptive
+            multipliers alone.  If False (the no-Lagrangian case study), dual
+            ascent is disabled, the multipliers stay at 0 and the fixed
+            per-violation penalties price them instead.  The soft walls and
+            barriers apply either way.
 
     Returns:
         FermentationEnv instance.
@@ -162,6 +165,7 @@ def make_env(use_lagrangian):
         max_flow_C5=cfg['max_flow_C5']
     )
     env.lagrange_updates_enabled = use_lagrangian
+    env.fixed_violation_penalties = not use_lagrangian
     return env
 
 

@@ -25,9 +25,9 @@ MIN_ENTROPY = 1e-5
 SCHEDULE_EPISODES = 50000
 
 # ─── Study Defaults ───────────────────────────────────────────────────────────
-DEFAULT_EPISODES = 10000
+DEFAULT_EPISODES = 3000
 DEFAULT_EVAL_EPISODES = 100
-DEFAULT_SEEDS = [0, 1, 2]
+DEFAULT_SEEDS = [0, 1, 2, 3, 4]
 # Fastest on a 16-thread CPU + one GPU (full config, measured episodes/s over
 # all workers): 1 -> 0.54, 4 -> 1.67, 8 -> 2.98, 10 -> 3.78, 12 -> 3.59;
 # beyond that the per-step projection and simulator contend for the cores.

@@ -18,7 +18,7 @@ RUN_BASELINE = False
 EVAL_ONLY = False
 TRAIN_EPISODES = 50000
 N_REACTORS = 3
-EVAL_NOISE_MODE = 'action'  # Options: 'action', 'state', 'all', 'none'
+EVAL_NOISE_MODE = 'none'  # Options: 'action', 'state', 'all', 'none'
 
 
 if __name__ == "__main__":

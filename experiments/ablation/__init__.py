@@ -125,7 +125,7 @@ different --noise-std or --eval-episodes, or before the current metrics) is
 re-evaluated from its saved policy.pth without retraining.
 
 Usage:
-    python ablation.py                                # leave-one-out, seeds 0-2
+    python ablation.py                                # leave-one-out, seeds 0-4
     python ablation.py --configs full no_mask --seeds 0 1 2 3 4
     python ablation.py --design factorial --episodes 5000
     python ablation.py --fault-patterns step spike gradual recurrent

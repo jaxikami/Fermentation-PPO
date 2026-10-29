@@ -99,7 +99,7 @@ Models are periodically saved to the `policy/` directory, and training metrics a
 ```bash
 python ablation.py
 ```
-Leave-one-out over every component, seeds 0-2, 10 worker processes by default (the fastest count measured on a 16-thread CPU with one GPU). Results land in `ablation/`; `--summarize-only` re-plots.
+Leave-one-out over every component, seeds 0-4, 3,000 training episodes per run, 10 worker processes by default (the fastest count measured on a 16-thread CPU with one GPU). Results land in `ablation/`; `--summarize-only` re-plots.
 
 ### Evaluation
 

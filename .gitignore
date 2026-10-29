@@ -16,3 +16,5 @@ policy/apn_kinetic_data.npz
 docs/
 
 *.npz
+
+*.json

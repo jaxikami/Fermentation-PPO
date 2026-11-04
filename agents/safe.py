@@ -303,15 +303,14 @@ class PPO_Agent(PPOBase):
         """L2: project one step's stage-masked action with the APN (on CPU).
 
         Args:
-            state_t: Observation tensor [n_reactors, state_dim].
-            action: Squashed, stage-masked action [n_reactors, action_dim].
+            state_t: Observation tensor [n_reactors, state_dim] (host).
+            action: Squashed, stage-masked action [n_reactors, action_dim] (host).
 
         Returns:
-            Projected action [n_reactors, action_dim] on the agent's device.
+            Projected action [n_reactors, action_dim] on the host.
         """
-        out, stats = self.apn_infer.project(state_t.cpu().unsqueeze(0), action.cpu().unsqueeze(0),
+        out, stats = self.apn_infer.project(state_t.unsqueeze(0), action.unsqueeze(0),
                                             **self._adaptation(state_t.size(0)))
-        out = out.to(state_t.device)
         self._proj_calls += 1
         self._proj_noop += int(stats["noop"])
         self._proj_iters += stats["iters"]
@@ -388,51 +387,59 @@ class PPO_Agent(PPOBase):
                 and self._last_obs is not None):
             self.residual.update(self._last_obs, self._last_action, safe_state)
 
+        state_np = np.asarray(state, dtype=np.float32)
+        n_react = state_np.shape[0]
         with torch.no_grad():
-            state_t = torch.FloatTensor(state).to(device)
+            state_t = torch.from_numpy(state_np).to(device)
 
-            # A. Actor: sample raw latent intent with recurrent memory.
-            # Snapshot h BEFORE this step so learn() can use it as the TBPTT
-            # chunk initial state for whichever SEQ_LEN window starts here.
-            _n_react = state_t.size(0)
-            h_snap = (self.h.cpu().numpy() if self.h is not None
-                      else np.zeros((GRU_NUM_LAYERS, _n_react, GRU_HIDDEN_DIM),
-                                    dtype=np.float32))
-            self._h_buffer.append(h_snap)
-
-            unsafe_action, log_prob, h_new = self.policy_old.act(
-                state_t, self.h)
+            # A. Actor: sample raw latent intent with recurrent memory.  The
+            # hidden state BEFORE this step is snapshotted for learn(), the
+            # TBPTT chunk initial state for whichever SEQ_LEN window starts here.
+            h_prev = self.h
+            unsafe_action, log_prob, h_new = self.policy_old.act(state_t, h_prev)
             self.h = h_new
-
-            # The raw intent from the actor MUST remain unmodified for PPO
-            # logprobs: evaluate() recomputes the log-prob of exactly this z.
-            raw_intent = unsafe_action.clone()
-            squashed = torch.tanh(unsafe_action)
+            # tanh on the actor's device; everything after it is elementwise
+            # and runs on the host.  One transfer brings back the squashed
+            # action, the raw intent z (evaluate() recomputes the log-prob of
+            # exactly this z), its log-prob and the hidden-state snapshot.
+            squashed_t = torch.tanh(unsafe_action)
+            parts = [squashed_t.reshape(-1), unsafe_action.reshape(-1), log_prob.reshape(-1)]
+            if h_prev is not None:
+                parts.append(h_prev.reshape(-1))
+            flat = torch.cat(parts).cpu()
+            n_act = squashed_t.numel()
+            squashed = flat[:n_act].reshape(squashed_t.shape)
+            raw_intent = flat[n_act:2 * n_act].reshape(unsafe_action.shape).numpy().copy()
+            log_prob_np = flat[2 * n_act:2 * n_act + log_prob.numel()].reshape(
+                log_prob.shape).numpy().copy()
+            if h_prev is not None:
+                h_snap = flat[2 * n_act + log_prob.numel():].reshape(h_prev.shape).numpy()
+            else:
+                h_snap = np.zeros((GRU_NUM_LAYERS, n_react, GRU_HIDDEN_DIM), dtype=np.float32)
+            self._h_buffer.append(h_snap)
 
             # ── SERL checkpoint 2 ─────────────────────────────────────────────
             if self.use_safeguard:
                 mask = FermentationEnv.get_action_mask(
-                    state_t[..., :self.policy.env_state_dim]).to(device)
-                default = DEFAULT_SQUASHED.to(device)
-                squashed = squashed * mask + default * (1 - mask)
+                    torch.from_numpy(state_np)[..., :self.policy.env_state_dim])
+                squashed = squashed * mask + DEFAULT_SQUASHED * (1 - mask)
 
             # ── L2: APN projection (with L3's buffers and residual) ───────────
             if self.use_safeguard and self.use_projection and self.apn is not None:
-                final_action = self._project(torch.from_numpy(safe_state).to(device), squashed)
+                final_action = self._project(torch.from_numpy(safe_state), squashed)
             else:
                 final_action = squashed.clone()
 
             # ── SERL checkpoint 3 (final absolute override) ───────────────────
             if self.use_safeguard:
-                final_action = final_action * mask + default * (1 - mask)
+                final_action = final_action * mask + DEFAULT_SQUASHED * (1 - mask)
 
-        final_np = final_action.cpu().numpy()
+        final_np = final_action.numpy()
         if self.estimator is not None:
             self.estimator.predict(final_np)
         self._last_obs = safe_state
         self._last_action = final_np
-        return (final_np, raw_intent.cpu().numpy(),
-                log_prob.cpu().numpy(), state_t.cpu().numpy())
+        return final_np, raw_intent, log_prob_np, state_np
 
     # ── PPO Update Internals ───────────────────────────────────────────────────
 

@@ -272,11 +272,13 @@ class PPO_Agent(PPOBase):
             state_t = torch.from_numpy(obs).to(device)
             z, log_prob = self.policy_old.act(state_t)
             action = torch.tanh(z)
-
-        return (action.cpu().numpy(),
-                z.cpu().numpy(),
-                log_prob.cpu().numpy(),
-                state_t.cpu().numpy())
+            # One device-to-host transfer for the three outputs.
+            flat = torch.cat([action.reshape(-1), z.reshape(-1), log_prob.reshape(-1)]).cpu()
+        n = action.numel()
+        return (flat[:n].reshape(action.shape).numpy(),
+                flat[n:2 * n].reshape(z.shape).numpy(),
+                flat[2 * n:].reshape(log_prob.shape).numpy(),
+                obs)
 
     def learn(self, memory, batch_size=None, lam=0.95):
         """Run a flat PPO update with feedforward value estimation.

@@ -39,12 +39,14 @@ envs/
   config.py               physical parameters and limits
   kinetics.py             Numba RK4 biochemical kinetics
   disturbances.py         mid-episode plant faults and evaluation scenarios
-  plant.py                FermentationPlant: what both environments share
-  safe.py                 FermentationEnv: Lagrangian shaping, soft walls
-  bench.py                FermentationEnvBench: static penalties (baseline)
+  plant.py                FermentationPlant: the inner step's stages, the outer step
+                          and episode-end accounting both environments share
+  safe.py                 FermentationEnv: its constraint pricing (Lagrangian, soft walls)
+  bench.py                FermentationEnvBench: stage overrides and static penalties (baseline)
 agents/
   networks.py             GRU actor-critic and cross-reactor attention (+ device)
   memory.py               rollout buffer and reward normalisation
+  ppo.py                  PPO machinery both agents share (rollout tensors, GAE, sync)
   safe.py                 Safe PPO agent: safety stack and safety gradient
   bench.py                standard PPO baseline (static penalties)
 safety/                   the multi-head APN
@@ -62,7 +64,16 @@ experiments/
   compare.py              Benchmark vs Safe violations by condition (python -m experiments.compare)
   ablation/               study config, ablated agent, runs, summary, plots, CLI
 reporting/                CSV logs, evaluation, comparison, training and attention plots
+tests/golden/             golden-master traces of the envs and agents (python -m pytest tests)
+tools/bench_train.py      training throughput with a per-stage breakdown (python -m tools.bench_train)
 ```
+
+### Tests
+
+```bash
+python -m pytest tests
+```
+Seeded traces of both environments (bitwise), both agents' action selection and one PPO update (rtol 1e-5), and the labelling plant against `FermentationEnv` are compared with `tests/golden/ref/`. Re-record only for an intended behaviour change: `python -m tests.golden.record`.
 
 ## Usage
 

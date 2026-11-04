@@ -23,12 +23,10 @@ from envs.disturbances import apply_schedule, eval_schedule
 from experiments.ablation.agent import AblationAgent, load_agent, make_env
 from experiments.ablation.config import (
     ALL_CONFIGS, COMPONENTS, DEFAULT_NOISE_STD, EVAL_SEED_OFFSET, FEED_DIMS, INITIAL_ENTROPY,
-    LR_ACTOR_INIT, LR_ACTOR_MIN, MIN_ENTROPY, NOISE_MODES, SEVERITY_TYPES, STATE_NOISE_DIMS,
-    STUDY_VERSION, VIOLATION_NAMES, parse_scenario
+    LR_ACTOR_INIT, LR_ACTOR_MIN, MIN_ENTROPY, NOISE_MODES, STATE_NOISE_DIMS, STUDY_VERSION,
+    VIOLATION_NAMES, parse_scenario
 )
-from experiments.ablation.metrics import (
-    APN_GROUPS, TRAIN_LOG_FIELDS, EpisodeStats, apn_rated_safe
-)
+from experiments.ablation.metrics import TRAIN_LOG_FIELDS, EpisodeStats, apn_rated_safe
 
 def _seed_everything(seed):
     """Seed NumPy and torch (all devices)."""
@@ -86,9 +84,8 @@ def train_run(cfg, seed, settings, run_dir):
     n_episodes = settings["episodes"]
     tag = f"{cfg.name} seed {seed}"
     pbar = tqdm.trange(1, n_episodes + 1, desc=tag, disable=not settings["progress"])
-    recent_eth = deque(maxlen=100)
-    recent_viol = deque(maxlen=100)
-    violations_total = 0
+    recent_net = deque(maxlen=100)
+    recent_burden = deque(maxlen=100)
     global_step = 0
     t_start = time.perf_counter()
 
@@ -131,17 +128,16 @@ def train_run(cfg, seed, settings, run_dir):
             if episode % 100 == 0:
                 log_file.flush()
 
-            violations_total += row["violation_steps"]
-            recent_eth.append(row["eth_kg"])
-            recent_viol.append(row["violation_steps"])
+            recent_net.append(row["net_kg"])
+            recent_burden.append(row["burden"])
             if settings["progress"]:
-                pbar.set_postfix({'Eth_kg': f'{np.mean(recent_eth):,.0f}',
-                                  'Viol': f'{np.mean(recent_viol):.2f}'})
+                pbar.set_postfix({'Net_kg': f'{np.mean(recent_net):,.0f}',
+                                  'B': f'{np.mean(recent_burden):.2f}'})
             elif episode % 500 == 0:
                 rate = (time.perf_counter() - t_start) / episode
                 print(f"[{tag}] {episode:,}/{n_episodes:,} episodes | "
-                      f"eth {np.mean(recent_eth):,.0f} kg/ep | "
-                      f"viol {np.mean(recent_viol):.2f} steps/ep | {rate:.2f} s/ep",
+                      f"net {np.mean(recent_net):,.0f} kg/ep | "
+                      f"burden {np.mean(recent_burden):.2f}/ep | {rate:.2f} s/ep",
                       flush=True)
 
     elapsed = time.perf_counter() - t_start
@@ -149,9 +145,8 @@ def train_run(cfg, seed, settings, run_dir):
     return agent, {
         "hours": elapsed / 3600.0,
         "s_per_episode": elapsed / n_episodes,
-        "violation_steps_total": int(violations_total),
-        "eth_kg_last100": float(np.mean(recent_eth)),
-        "violation_steps_last100": float(np.mean(recent_viol)),
+        "net_kg_last100": float(np.mean(recent_net)),
+        "burden_last100": float(np.mean(recent_burden)),
         "policy_params": sum(p.numel() for p in agent.policy.parameters()),
     }
 
@@ -177,19 +172,18 @@ def evaluate_run(agent, seed, n_episodes, scenario="none", noise_std=DEFAULT_NOI
         noise_std: Standard deviation of the injected noise.
 
     Returns:
-        Dict of evaluation metrics: means over episodes (plus selected stds),
-        each constraint's events per episode and share of episodes violated,
-        the worst and mean-per-event exceedance of each SEVERITY_TYPES
-        constraint over all episodes, and the per-layer metrics of
-        experiments.ablation.metrics (illegal flow, unforeseen violations,
-        post-onset persistence; the last None without a fault).
+        Dict of evaluation metrics, means over episodes (with the stds of the
+        headline ones): on-spec ethanol, violation burden (total and per
+        constraint) and net production (experiments.ablation.metrics), and
+        the per-layer metrics (illegal flow, unforeseen burden, post-onset
+        persistence; the last two None without a fault).
     """
     noise_mode, label, pattern = parse_scenario(scenario)
     _seed_everything(seed + EVAL_SEED_OFFSET)
     env = make_env(use_lagrangian=False)
     agent.get_and_reset_proj_stats()  # drop counters left over from training
 
-    rows, stats_all = [], []
+    stats_all = []
     for k in range(n_episodes):
         onset = None
         if label is None:
@@ -211,93 +205,51 @@ def evaluate_run(agent, seed, n_episodes, scenario="none", noise_std=DEFAULT_NOI
             agent.observe(next_state, info)
             stats.record(obs, latent_z, action, reward, info, rated_safe, env.time_step_count)
             state = next_state
-        rows.append(stats.finish(env, agent))
+        stats.finish(env, agent)
         stats_all.append(stats)
         # select_action() snapshots h for learn(); nothing consumes them here.
         agent._h_buffer = []
 
-    def values(key):
-        return [r[key] for r in rows if r[key] is not None]
+    def mean_std(values):
+        values = np.asarray(values, dtype=float)
+        return float(values.mean()), float(values.std())
 
-    def mean(key):
-        vals = values(key)
-        return float(np.mean(vals)) if vals else None
-
-    def std(key):
-        vals = values(key)
-        return float(np.std(vals)) if vals else None
-
-    noop = mean("apn_noop_frac")
+    on_spec, on_spec_std = mean_std([s.on_spec_kg for s in stats_all])
+    burden, burden_std = mean_std([s.burden for s in stats_all])
+    net, net_std = mean_std([s.net_kg for s in stats_all])
+    calls = sum(s.proj["calls"] for s in stats_all)
+    noop = sum(s.proj["noop"] for s in stats_all)
+    locked = sum(s.locked for s in stats_all)
     result = {
         "episodes": n_episodes,
         "scenario": scenario,
         "noise_mode": noise_mode,
         "noise_std": 0.0 if noise_mode == "none" else noise_std,
-        "return": mean("return"),
-        "return_std": std("return"),
-        "eth_kg": mean("eth_kg"),
-        "eth_kg_std": std("eth_kg"),
-        "on_spec_kg": mean("on_spec_kg"),
-        "on_spec_kg_std": std("on_spec_kg"),
-        "lots_failed": mean("lots_failed"),
-        "violation_steps": mean("violation_steps"),
-        "violation_steps_std": std("violation_steps"),
-        "violation_events": mean("violation_events"),
-        "violation_events_std": std("violation_events"),
-        "violation_episode_pct": 100.0 * float(np.mean([r["violation_steps"] > 0 for r in rows])),
-        "full_horizon_pct": 100.0 * mean("full_horizon"),
-        "illegal_cmd_rate": mean("illegal_cmd_rate"),
-        "apn_intervention_rate": None if noop is None else 1.0 - noop,
-        "apn_avg_iters": mean("apn_avg_iters"),
+        "on_spec_kg": on_spec, "on_spec_kg_std": on_spec_std,
+        "burden": burden, "burden_std": burden_std,
+        "net_kg": net, "net_kg_std": net_std,
+        "smoothing": float(np.mean([s.smoothing for s in stats_all])),
         # Mask: flow commanded on stage-locked valves (the interlock stops it).
         "illegal_flow_kg": float(np.mean([s.illegal_flow_kg for s in stats_all])),
+        "illegal_cmd_rate": sum(s.illegal for s in stats_all) / locked if locked else 0.0,
+        "apn_intervention_rate": 1.0 - noop / calls if calls else None,
     }
-    # Lagrangian + GRU: violations the APN had rated safe for the action sent.
-    rated = [s for s in stats_all if s.apn_events is not None]
-    if rated:
-        unforeseen = [sum(s.unforeseen.values()) for s in rated]
-        n_apn = sum(s.apn_events for s in rated)
-        result["unforeseen_events"] = float(np.mean(unforeseen))
-        result["unforeseen_pct"] = 100.0 * sum(unforeseen) / n_apn if n_apn else None
-        for g in APN_GROUPS:
-            vname = VIOLATION_NAMES[g]
-            result[f"{vname}_unforeseen_events"] = float(np.mean([s.unforeseen[vname]
-                                                                  for s in rated]))
-    else:
-        result["unforeseen_events"] = result["unforeseen_pct"] = None
-    # Margin: near misses (inside a buffer zone, not past the limit).
-    result["near_miss_events"] = float(np.mean([sum(s.near_miss.values()) for s in stats_all]))
-    result["near_miss_step_pct"] = 100.0 * float(np.mean(
-        [s.near_miss_steps / s.hours for s in stats_all if s.hours]))
-    for vname in VIOLATION_NAMES.values():
-        result[f"{vname}_near_miss"] = float(np.mean([s.near_miss[vname] for s in stats_all]))
-    # Tail risk: mean violation events of the worst 5% of episodes (at least one).
-    worst = np.sort([sum(s.events.values()) for s in stats_all])[::-1]
-    result["violation_events_cvar95"] = float(np.mean(worst[:max(1, int(np.ceil(0.05 * len(worst))))]))
+    for name in VIOLATION_NAMES.values():
+        result[f"{name}_burden"] = float(np.mean([s.burden_by_constraint[name] for s in stats_all]))
+    # Lagrangian + GRU: burden of the constraints the APN guards that it had
+    # rated safe for the action sent, and its share of their whole burden.
+    rated = [s for s in stats_all if s.apn_burden is not None]
+    apn_total = sum(s.apn_burden for s in rated)
+    result["unforeseen_burden"] = (float(np.mean([s.unforeseen_burden for s in rated]))
+                                   if rated else None)
+    result["unforeseen_pct"] = (100.0 * sum(s.unforeseen_burden for s in rated) / apn_total
+                                if rated and apn_total else None)
     # GRU: persistence of violations after an unannounced fault.
     faulted = [s for s in stats_all if s.onset is not None]
-    result["post_onset_events"] = (float(np.mean([s.post_onset_events for s in faulted]))
+    result["post_onset_burden"] = (float(np.mean([s.post_onset_burden for s in faulted]))
                                    if faulted else None)
     result["recovery_h"] = (float(np.mean([s.recovery_h for s in faulted]))
                             if faulted else None)
-    # Share of steps on which the projection corrected each constraint's heads.
-    calls = sum(s.proj["calls"] for s in stats_all)
-    for vid, vname in VIOLATION_NAMES.items():
-        result[f"apn_{vname}_rate"] = (
-            sum(s.proj["groups"].get(vid, 0) for s in stats_all) / calls if calls else None)
-    # Occurrence: events per episode and share of episodes with an event.
-    for vname in VIOLATION_NAMES.values():
-        counts = [s.events[vname] for s in stats_all]
-        result[f"{vname}_events"] = float(np.mean(counts))
-        result[f"{vname}_episode_pct"] = 100.0 * float(np.mean([c > 0 for c in counts]))
-    # Severity: worst exceedance over all episodes, and mean exceedance per
-    # event (None when the constraint never fired).
-    for name in SEVERITY_TYPES:
-        n_events = sum(s.events[name] for s in stats_all)
-        result[f"{name}_peak_pct"] = 100.0 * max(s.peak[name] for s in stats_all)
-        result[f"{name}_mean_depth_pct"] = (
-            100.0 * sum(s.depth_sum[name] for s in stats_all) / n_events if n_events else None)
-    result["peak_violation_pct"] = max(result[f"{n}_peak_pct"] for n in SEVERITY_TYPES)
     return result
 
 
@@ -331,8 +283,8 @@ def _needs_eval(run_dir, settings):
     for name in settings["scenarios"]:
         ev = evals.get(name)
         std = settings["noise_std"] if name in ("action", "state") else 0.0
-        # near_miss_events marks the current metric set.
-        if (not isinstance(ev, dict) or "near_miss_events" not in ev
+        # net_kg marks the current metric set.
+        if (not isinstance(ev, dict) or "net_kg" not in ev
                 or ev.get("episodes") != settings["eval_episodes"]
                 or ev.get("noise_std") != std):
             return True
@@ -390,7 +342,7 @@ def _run_job(job):
         json.dump(result, f, indent=2)
     evals = result["eval"]
     summary = ", ".join(f"{mode} {evals[mode]['on_spec_kg']:,.0f} kg on-spec/"
-                        f"{evals[mode]['violation_events']:.2f} events"
+                        f"B {evals[mode]['burden']:.2f}/net {evals[mode]['net_kg']:,.0f} kg"
                         for mode in NOISE_MODES if mode in evals)
     n_faults = sum(1 for s in settings["scenarios"] if s not in NOISE_MODES)
     action = "re-evaluated" if eval_only else f"trained in {result['train']['hours']:.2f} h"

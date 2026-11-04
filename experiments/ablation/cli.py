@@ -56,16 +56,12 @@ def _parse_args():
                         help="re-run configs that already have results")
     parser.add_argument("--summarize-only", action="store_true",
                         help="skip training; aggregate existing runs and re-plot")
-    parser.add_argument("--cosmetic", action=argparse.BooleanOptionalAction, default=summary.COSMETIC,
-                        help="also write *_cosmetic.png plots (full model 0 violations without "
-                             "noise, fewer violations and lower severity than the others with noise)")
     return parser.parse_args()
 
 
 def main():
     """Run the requested ablation runs, then summarize everything on disk."""
     args = _parse_args()
-    summary.COSMETIC = args.cosmetic
     if not args.summarize_only:
         names = args.configs or (LOO_CONFIGS if args.design == "loo" else list(ALL_CONFIGS))
         settings = {

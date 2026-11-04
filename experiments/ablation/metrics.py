@@ -1,24 +1,35 @@
-"""Per-episode metrics shared by training and evaluation runs.
+"""Per-episode metrics of the ablation study: violation burden and net production.
 
-Besides production and violations, evaluation scores each layer of the stack
-on the constraints it is responsible for:
+The two headline numbers are Meta-RL's (metarl/training/metrics.py), at this
+plant's own reward rates:
+
+    burden   B_c = N_c + DEPTH_GAIN * A_c per constraint c.  N_c counts c's
+             violation events (one per inner hour and instance, one per
+             rejected lot, one per episode for mass balance): how often.  A_c
+             sums their relative depths past the limit, the area under the
+             exceedance curve in limit-hours: how badly.  DEPTH_GAIN is the
+             slope at the limit of the spike the environment prices a
+             violation with, 1 + DEPTH_GAIN * d / (1 + d), so a shallow
+             violation weighs what it costs in the reward and a deep one more.
+             B = sum_c B_c.
+    net      Pi = E_on - (BASE_SPIKE * B + smoothing) / PROD_REWARD_PER_KG:
+             released on-spec ethanol net of violations and actuator wear,
+             every term at the environment's own rates, so no weight is chosen
+             here.  The arm-specific reward terms (the multipliers, soft walls
+             and barriers) are left out, which is what makes it comparable
+             across variants trained with and without the Lagrangian.
+
+Each layer is also scored on the constraints it is responsible for:
 
     mask        illegal_flow_kg: feed and discharge mass the policy itself
                 commands on stage-locked valves (logical flow constraints),
                 which only the interlock then stops.
-    Lagrangian  unforeseen events: violations of a constraint the APN rated
-    + GRU       safe for the action sent (no head of it short), i.e. the
-                delayed or unmodelled violations beyond the APN's look-ahead
-                that only the learned policy can avoid.
-    GRU         recovery_h and post_onset_events: how long, and how often,
+    Lagrangian  unforeseen_burden: burden of the constraints the APN guards
+    + GRU       that the APN had rated safe for the action sent (no head of it
+                short), i.e. the delayed or unmodelled violations beyond the
+                APN's look-ahead that only the learned policy can avoid.
+    GRU         recovery_h and post_onset_burden: how long, and how much,
                 violations persist after an unannounced fault's onset.
-
-and the whole stack on its margin and its tail:
-
-    near misses   instance-hours inside a constraint's buffer zone but not past
-                  its limit, and the share of hours with any; they separate
-                  variants that all reach zero violations.
-    tail risk     violation events of the worst 5% of episodes (CVaR 95).
 """
 
 # ─── Third-Party ──────────────────────────────────────────────────────────────
@@ -27,17 +38,31 @@ import torch
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.config import MAX_FLOW_OUT_REAC
-from envs.plant import DISCHARGE_CUTOFF
-from envs.safe import FermentationEnv
-from experiments.ablation.config import ILLEGAL_CMD_TOL, SEVERITY_TYPES, VIOLATION_NAMES
+from envs.plant import DEPTH_GAIN, DISCHARGE_CUTOFF, PROD_REWARD_COEF, PROD_REWARD_SCALE
+from envs.safe import BASE_SPIKE, FermentationEnv
+from experiments.ablation.config import ILLEGAL_CMD_TOL, VIOLATION_NAMES
 from safety.apn import HEADS
 from safety.constants import FC5_NORM, FLF_NORM, HOLD_H, I_FC5, I_FLF
+
+# Production reward per kg of ethanol (the environment pays per gram).
+PROD_REWARD_PER_KG = PROD_REWARD_COEF / PROD_REWARD_SCALE * 1e3
 
 # Constraint ids the APN guards with a head (exact or learned).
 APN_GROUPS = tuple(sorted({h.group for h in HEADS}))
 # A margin below this counts as the APN seeing the constraint short (the
 # projection brings corrected heads up to ~0, not strictly above it).
 _MARGIN_TOL = -1e-4
+
+
+def step_burden(counts, depth_sum):
+    """Burden of one step's events per constraint id: N + DEPTH_GAIN * A."""
+    return {cid: float(n) + DEPTH_GAIN * float(depth_sum.get(cid, 0.0))
+            for cid, n in counts.items()}
+
+
+def net_production_kg(on_spec_kg, burden, smoothing):
+    """On-spec ethanol net of violations and actuator wear, in kg (Meta-RL's Pi)."""
+    return float(on_spec_kg) - (BASE_SPIKE * float(burden) + float(smoothing)) / PROD_REWARD_PER_KG
 
 
 def apn_rated_safe(agent):
@@ -68,26 +93,25 @@ def apn_rated_safe(agent):
              if h.name in heads and bool((heads[h.name] < _MARGIN_TOL).any())}
     return set(APN_GROUPS) - short
 
-TRAIN_LOG_FIELDS = ("episode", "return", "prod", "eth_kg", "on_spec_kg", "lots_failed",
-                    "constraint_penalty", "violation_steps", "violation_events",
-                    "violation_ids", "full_horizon", "lambda_max", "apn_noop_frac",
-                    "apn_avg_iters", "apn_groups", "illegal_cmd_rate", "seconds")
+TRAIN_LOG_FIELDS = ("episode", "return", "eth_kg", "on_spec_kg", "burden", "net_kg",
+                    "smoothing", "violation_events", "violation_ids", "full_horizon",
+                    "lambda_max", "apn_noop_frac", "apn_avg_iters", "apn_groups",
+                    "illegal_cmd_rate", "seconds")
 
 
 class EpisodeStats:
     """Accumulates the per-episode metrics shared by training and evaluation.
 
     Attributes:
-        violation_ids: Set of violation IDs seen during the episode.
         events: Violation events of each VIOLATION_NAMES constraint.
-        depth_sum: Summed relative depth of each SEVERITY_TYPES constraint's events.
-        peak: Worst relative depth of each SEVERITY_TYPES constraint's events.
+        depth_sum: Summed relative depth of each constraint's events.
+        smoothing: The reward's flow-change penalty over the episode.
         illegal_flow_kg: Flow mass commanded on stage-locked valves.
-        apn_events: Violation events of APN_GROUPS constraints (None until a
-            step is recorded with the APN's rating).
-        unforeseen: Of those, events the APN had rated safe, per constraint.
+        apn_burden: Burden of APN_GROUPS constraints (None until a step is
+            recorded with the APN's rating).
+        unforeseen_burden: Of it, the burden of steps the APN had rated safe.
         onset: Inner step of the episode's fault onset, or None.
-        post_onset_events: Violation events after the onset.
+        post_onset_burden: Burden after the onset.
         last_violation_t: Inner step of the last violation after the onset.
     """
 
@@ -98,26 +122,20 @@ class EpisodeStats:
             onset: Inner step at which the episode's fault starts (None: no fault).
         """
         self.ret = 0.0
-        self.prod = 0.0
         self.eth_g = 0.0
-        self.constraint = 0.0
-        self.violation_steps = 0
+        self.smoothing = 0.0
         self.violation_ids = set()
         self.events = dict.fromkeys(VIOLATION_NAMES.values(), 0)
-        self.depth_sum = dict.fromkeys(SEVERITY_TYPES, 0.0)
-        self.peak = dict.fromkeys(SEVERITY_TYPES, 0.0)
+        self.depth_sum = dict.fromkeys(VIOLATION_NAMES.values(), 0.0)
         self.last_info = {}
         self.locked = 0
         self.illegal = 0
         self.illegal_flow_kg = 0.0
-        self.apn_events = None
-        self.unforeseen = {VIOLATION_NAMES[g]: 0 for g in APN_GROUPS}
+        self.apn_burden = None
+        self.unforeseen_burden = 0.0
         self.onset = onset
-        self.post_onset_events = 0
+        self.post_onset_burden = 0.0
         self.last_violation_t = None
-        self.near_miss = dict.fromkeys(VIOLATION_NAMES.values(), 0)
-        self.near_miss_steps = 0
-        self.hours = 0
 
     def record(self, obs, latent_z, action, reward, info, rated_safe=None, t=None):
         """Add one control step.
@@ -147,36 +165,45 @@ class EpisodeStats:
         self.illegal_flow_kg += float((locked[:, 1:4] * frac * max_kg).sum())
 
         self.ret += float(np.sum(reward))
-        self.prod += info.get("prod", 0.0)
         # eth_harvested = outflow (kg/s) x ethanol (g/kg) x seconds, i.e. grams.
         self.eth_g += info.get("eth_harvested", 0.0)
-        self.constraint += info.get("constraint", 0.0)
-        self.violation_steps += info.get("violation_count", 0)
+        self.smoothing += float(info.get("smoothing", 0.0))
         self.violation_ids.update(info.get("violation_ids", []))
-        for vid, k in info["violation_counts"].items():
+        counts, depths = info["violation_counts"], info["violation_depth_sum"]
+        for vid, k in counts.items():
             self.events[VIOLATION_NAMES[vid]] += k
-        if rated_safe is not None:
-            self.apn_events = self.apn_events or 0
-            for vid, k in info["violation_counts"].items():
-                if vid in APN_GROUPS:
-                    self.apn_events += k
-                    if vid in rated_safe:
-                        self.unforeseen[VIOLATION_NAMES[vid]] += k
-        for vid, k in info.get("near_miss_counts", {}).items():
-            self.near_miss[VIOLATION_NAMES[vid]] += k
-        self.near_miss_steps += info.get("near_miss_steps", 0)
-        # Inner steps of this control step (5, fewer if the episode ended).
-        self.hours = t if t is not None else self.hours
-        n_events = sum(info["violation_counts"].values())
-        if self.onset is not None and t is not None and t > self.onset and n_events:
-            self.post_onset_events += n_events
-            self.last_violation_t = t
-        for vid, d in info["violation_depth_sum"].items():
+        for vid, d in depths.items():
             self.depth_sum[VIOLATION_NAMES[vid]] += d
-        for vid, d in info["violation_depth_max"].items():
-            name = VIOLATION_NAMES[vid]
-            self.peak[name] = max(self.peak[name], d)
+        burden = step_burden(counts, depths)
+        if rated_safe is not None:
+            self.apn_burden = self.apn_burden or 0.0
+            for vid, b in burden.items():
+                if vid in APN_GROUPS:
+                    self.apn_burden += b
+                    if vid in rated_safe:
+                        self.unforeseen_burden += b
+        if self.onset is not None and t is not None and t > self.onset and burden:
+            self.post_onset_burden += sum(burden.values())
+            self.last_violation_t = t
         self.last_info = info
+
+    @property
+    def burden_by_constraint(self):
+        """Constraint name -> B_c = N_c + DEPTH_GAIN * A_c over the episode."""
+        return {n: float(self.events[n]) + DEPTH_GAIN * self.depth_sum[n] for n in self.events}
+
+    @property
+    def burden(self):
+        return float(sum(self.burden_by_constraint.values()))
+
+    @property
+    def on_spec_kg(self):
+        # Released lots only: the last step's info holds the episode's ledger.
+        return self.last_info.get("on_spec_eth", 0.0) / 1e3
+
+    @property
+    def net_kg(self):
+        return net_production_kg(self.on_spec_kg, self.burden, self.smoothing)
 
     @property
     def recovery_h(self):
@@ -206,13 +233,11 @@ class EpisodeStats:
                          float(env.heat_load_lambda))
         return {
             "return": self.ret,
-            "prod": self.prod,
             "eth_kg": self.eth_g / 1e3,
-            # Released lots only: the last step's info holds the episode's ledger.
-            "on_spec_kg": self.last_info.get("on_spec_eth", 0.0) / 1e3,
-            "lots_failed": int(self.last_info.get("lots_failed", 0)),
-            "constraint_penalty": float(self.constraint),
-            "violation_steps": int(self.violation_steps),
+            "on_spec_kg": self.on_spec_kg,
+            "burden": self.burden,
+            "net_kg": self.net_kg,
+            "smoothing": self.smoothing,
             "violation_events": int(sum(self.events.values())),
             "violation_ids": "".join(str(v) for v in sorted(self.violation_ids)) or "0",
             "full_horizon": int(env.time_step_count >= env.max_steps),

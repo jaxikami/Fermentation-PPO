@@ -60,12 +60,23 @@ Constraints:
     spec (75 g/L mean titer per batch lot; a rejected lot earns nothing), and
     the plant's heat-removal capacity (total CO2 evolution rate of all
     reactors under one shared cooling loop's cap).
-    Every constraint is tracked by occurrence, the number of violation events
-    per episode (one per inner step, constraint and reactor or lot, as
-    envs/safe.py counts them), and the share of episodes with one; and, where
-    it has a magnitude (all but instability and mass balance), by severity:
-    the worst exceedance over all evaluation episodes and the mean exceedance
-    per event, both as a percentage of the limit.
+
+Metrics (Meta-RL's, experiments/ablation/metrics.py):
+    burden   B = sum over constraints of N_c + DEPTH_GAIN * A_c: violation
+             events (one per inner step, constraint and reactor or lot, as
+             envs/safe.py counts them) plus DEPTH_GAIN times the area under
+             their exceedance curve (summed relative depth past the limit).
+    net      Pi = on-spec ethanol - (BASE_SPIKE * B + smoothing) / production
+             reward per kg: production net of violations and actuator wear at
+             the reward's own rates.
+    Both are reported per evaluation episode with the on-spec ethanol E, and
+    their areas under the learning curves (mean per training episode).  Every
+    variant is contrasted with Full by paired differences over seeds with a
+    95% t interval and a verdict on burden and output (experiments/ablation/
+    summary.py), per scenario and per scenario group.  Each layer is also
+    scored on its own constraint class (illegal flow for the mask, the burden
+    the APN rated safe for the Lagrangian + GRU, post-fault persistence for
+    the GRU).
 
 Disturbances:
     Training runs on the nominal plant, as Meta-RL trains its saferl arm.
@@ -84,8 +95,8 @@ Protocol:
     equal sample counts.  For a given seed every variant starts from identical
     initial weights.  Trained policies are evaluated on a fresh FermentationEnv
     with all multipliers frozen at 0, so shaped returns are comparable with and
-    without the Lagrangian; the physical KPIs (on-spec ethanol, constraint
-    violations) are the primary metrics.  Each policy is evaluated in every
+    without the Lagrangian; the burden, on-spec ethanol and net production
+    are the primary metrics.  Each policy is evaluated in every
     scenario: on the nominal plant three times, as in experiments.evaluate.run_evaluation()
     (without noise, with multiplicative Gaussian actuator noise on the feed
     and product flows, and with additive Gaussian sensor noise on the
@@ -111,12 +122,16 @@ Outputs (under --out, default ablation/):
     runs/<config>__seed<k>/policy.pth      final policy weights and refined KineticNet
     summary.csv                            mean and std across seeds per
                                            (config, scenario)
-    ablation_curves.png                    learning curves against the full model
-    ablation_final.png                     final evaluation metrics per noise mode
-    ablation_scenarios.png                 production and violations, config x scenario
-    ablation_occurrence.png                violation events per episode by constraint,
-                                           config x scenario
-    ablation_severity.png                  worst exceedance by constraint, config x scenario
+    contrasts.csv                          paired gaps to Full and verdicts per
+                                           scenario, scenario group and in training
+    ablation_curves.png                    net production and burden learning curves
+                                           against the full model
+    ablation_learning.png                  areas under the learning curves
+    ablation_final.png                     B, E and Pi per noise mode
+    ablation_scenarios.png                 B, E and Pi, config x scenario
+    ablation_burden.png                    burden by constraint, config x scenario
+    ablation_layers.png                    each layer's own metric, config x scenario
+    ablation_contrasts.png                 gaps to Full per scenario group (forest plot)
 
 Runs with an eval.json are skipped, so re-running the same command resumes an
 interrupted study; a run that was interrupted part-way restarts from scratch.

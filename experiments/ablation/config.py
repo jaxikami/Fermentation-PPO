@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.disturbances import EVAL_DISTURBANCES, FAULT_PATTERNS
-from envs.plant import DEPTH_CONSTRAINTS
 
 # ─── Training Protocol (mirrors experiments.train) ─────────────────────────────────
 N_REACTORS = 3
@@ -43,7 +42,18 @@ EVAL_SEED_OFFSET = 10_000
 # 3: lower soft walls, depth-graded spikes and lagrange_max 2 (commits 245c0bf, bce2bfe).
 # 4: violations priced by the multipliers alone; fixed per-violation penalties
 #    only in the no-Lagrangian case study.
-STUDY_VERSION = 4
+# 5: training logs carry the violation burden and net production.
+STUDY_VERSION = 5
+
+# ─── Paired Statistics (Meta-RL's, metarl/training/config.py) ──────────────────
+# Two-sided 95% t critical values by degrees of freedom (1.960 beyond 30).
+T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+       8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+       14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+       20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
+       26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042}
+# A significant gap smaller than this fraction of the reference is "tiny".
+PRACTICAL_MIN_REL_EFFECT = 0.01
 
 # A raw command on a stage-locked dimension counts as illegal when it differs
 # from the interlock default by more than this, in [-1, 1] action units (2.5%
@@ -62,16 +72,6 @@ VIOLATION_LABELS = {
     "instability": "Instability", "mass_balance": "Mass balance",
     "harvest_titer": "Harvest titer floor", "product_purity": "Product purity",
     "heat_load": "Heat-removal capacity",
-}
-
-# Violations with a magnitude: FermentationEnv.step() reports each event's
-# relative depth past the limit in info["violation_depth_max" / "_sum"].
-SEVERITY_TYPES = tuple(VIOLATION_NAMES[i] for i in DEPTH_CONSTRAINTS)
-SEVERITY_UNITS = {
-    "reactor_overflow": "% over Mmax", "reactor_underflow": "% under dry floor",
-    "storage_overflow": "% over usable volume", "storage_underflow": "% under S_min",
-    "harvest_titer": "% under 65 g/L", "product_purity": "% under 75 g/L",
-    "heat_load": "% over heat cap",
 }
 
 # ─── Evaluation Noise (mirrors experiments.evaluate.run_evaluation()) ─────────────────────────

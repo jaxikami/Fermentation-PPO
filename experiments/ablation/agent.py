@@ -9,7 +9,6 @@ import torch.nn as nn
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from agents.checkpoint import load_checkpoint
-from agents.networks import device
 from agents.safe import PPO_Agent as SafePPO_Agent
 from envs.config import get_main_reactor_config
 from envs.safe import FermentationEnv

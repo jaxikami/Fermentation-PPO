@@ -17,12 +17,12 @@ import copy
 # ─── Third-Party ──────────────────────────────────────────────────────────────
 import numpy as np
 import torch
-import torch.nn as nn
 from torch.amp import autocast, GradScaler
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from agents.memory import RunningMeanStd
 from agents.networks import GRU_HIDDEN_DIM, GRU_NUM_LAYERS, SEQ_LEN, ActorCritic, device
+from agents.ppo import PPOBase
 from envs.safe import FermentationEnv
 from safety.adaptation import AdaptiveBackoff, AdaptiveResidual
 from safety.apn import KINETIC_PATH, MultiHeadAPN
@@ -53,7 +53,7 @@ DEFAULT_SQUASHED = torch.tanh(torch.tensor([-0.34657359, -10.0, -10.0, -10.0]))
 # ─── PPO Agent ────────────────────────────────────────────────────────────────
 
 
-class PPO_Agent:
+class PPO_Agent(PPOBase):
     """Safe Recurrent PPO agent for multi-reactor fermentation control.
 
     A recurrent actor-critic (GRU + cross-reactor attention) proposes the
@@ -211,8 +211,6 @@ class PPO_Agent:
         self._est_std = None
         self._last_obs = None
         self._last_action = None
-
-        self.valueLoss = nn.SmoothL1Loss()
 
         # Running stats for reward normalisation (Welford online estimator).
         # Updated once per learn() call with the full rollout reward batch.
@@ -448,18 +446,7 @@ class PPO_Agent:
             A tuple of (old_states, old_latents, old_logprobs, old_safe_acts,
             done_t, rewards, is_terminals) as device tensors and raw lists.
         """
-        if memory._preallocated:
-            n = memory._ptr
-            old_states    = torch.from_numpy(memory._states_buf[:n]).to(device)
-            old_latents   = torch.from_numpy(memory._actions_buf[:n]).to(device)
-            old_logprobs  = torch.from_numpy(memory._logprobs_buf[:n]).squeeze().to(device)
-            old_safe_acts = torch.from_numpy(memory._safe_acts_buf[:n]).to(device)
-        else:
-            old_states    = torch.tensor(np.array(memory.states),      dtype=torch.float32).to(device)
-            old_latents   = torch.tensor(np.array(memory.actions),     dtype=torch.float32).to(device)
-            old_logprobs  = torch.tensor(np.array(memory.logprobs),    dtype=torch.float32).squeeze().to(device)
-            old_safe_acts = torch.tensor(np.array(memory.safe_actions),dtype=torch.float32).to(device)
-
+        old_states, old_latents, old_logprobs, old_safe_acts = self._rollout_tensors(memory)
         done_t = torch.tensor(np.array(memory.is_terminals), dtype=torch.float32).to(device)
         return old_states, old_latents, old_logprobs, old_safe_acts, done_t, memory.rewards, memory.is_terminals
 
@@ -479,7 +466,6 @@ class PPO_Agent:
                 - b_returns: Return targets of shape [T, B].
                 - values_t: Raw value estimates of shape [B, T].
         """
-        T = old_states.shape[0]
         B = old_states.shape[1]
 
         with torch.no_grad():
@@ -489,26 +475,11 @@ class PPO_Agent:
             values_t = self.policy.critic(feat_v).squeeze(-1)  # [B, T]
             values = values_t.permute(1, 0).cpu().numpy()      # [T, B]
 
-            values_padded = np.vstack([values, np.zeros((1, B))])
+            # Whitened with the running reward statistics (Welford).
             rewards_arr = np.array(rewards, dtype=np.float32)
-
             self.reward_rms.update(rewards_arr)
             rewards_arr = self.reward_rms.normalize(rewards_arr)
-
-            advantages = np.zeros_like(rewards_arr)
-            gae = np.zeros(B, dtype=np.float32)
-
-            for t in reversed(range(T)):
-                mask_val = 1.0 - is_terminals[t]
-                delta = (rewards_arr[t] + self.gamma * values_padded[t + 1] * mask_val
-                         - values_padded[t])
-                gae = delta + self.gamma * lam * mask_val * gae
-                advantages[t] = gae
-
-            returns = advantages + values
-            b_advs = torch.tensor(advantages, dtype=torch.float32).to(device)
-            b_returns = torch.tensor(returns, dtype=torch.float32).to(device)
-            b_advs = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
+            b_advs, b_returns = self._gae(values, rewards_arr, is_terminals, lam)
 
         return b_advs, b_returns, values_t
 
@@ -725,7 +696,7 @@ class PPO_Agent:
                 self._scaler.update()
 
         # Step 5: Sync old policy & Reset State
-        self.policy_old.load_state_dict(self.policy.state_dict())
+        self._sync_old_policy()
         self._h_buffer = []
         self.h = None
 

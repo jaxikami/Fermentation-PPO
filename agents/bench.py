@@ -14,7 +14,6 @@ Pipeline overview::
     frame stack + reactor mean pool -> Actor (MLP policy) -> tanh squash -> environment
 
 Key components:
-    PPOMemory: Rollout buffer for trajectory storage.
     ActorCritic: Feedforward shared encoder with separate actor/critic heads.
     PPO_Agent: Flat PPO update loop over T*B samples (no TBPTT), trained
         on the environment's static penalties.
@@ -29,12 +28,10 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
-# Apply backend fixes for AMD ROCm/HIP on Windows to prevent C++ compiler failure
-torch.backends.cudnn.enabled = False
-if hasattr(torch.backends, 'miopen'):
-    torch.backends.miopen.enabled = False
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# ─── Local ────────────────────────────────────────────────────────────────────
+# agents.networks also applies the ROCm backend settings both agents run under.
+from agents.networks import device
+from agents.ppo import PPOBase
 
 # Observations stacked per input: fixed-window memory in place of the GRU.
 HISTORY_LEN = 4
@@ -46,39 +43,6 @@ HIDDEN_DIM = 584
 N_LAYERS = 3
 # Actor/critic head width, as in the safe agent.
 HEAD_HIDDEN = 128
-
-
-class PPOMemory:
-    """Rollout buffer for benchmark PPO training.
-
-    Stores one rollout segment before learn() consumes it.
-
-    Attributes:
-        states: Observed states for each step.
-        actions: Latent actions z from the actor (pre-tanh).
-        safe_actions: Tanh-squashed actions sent to environment.
-        logprobs: Action log-probabilities under policy_old.
-        rewards: Reward arrays for each step.
-        is_terminals: Terminal flags for each step.
-    """
-
-    def __init__(self):
-        """Initialise an empty rollout buffer."""
-        self.states = []
-        self.actions = []       # Latent 'z' from the actor (pre-tanh)
-        self.safe_actions = []  # Tanh-squashed action actually sent to env
-        self.logprobs = []
-        self.rewards = []
-        self.is_terminals = []
-
-    def clear(self):
-        """Clear all stored rollout data in-place."""
-        del self.states[:]
-        del self.actions[:]
-        del self.safe_actions[:]
-        del self.logprobs[:]
-        del self.rewards[:]
-        del self.is_terminals[:]
 
 
 class ActorCritic(nn.Module):
@@ -191,7 +155,7 @@ class ActorCritic(nn.Module):
         return log_probs, state_values, dist_entropy
 
 
-class PPO_Agent:
+class PPO_Agent(PPOBase):
     """Standard feedforward Proximal Policy Optimization agent.
 
     Standard feedforward Proximal Policy Optimization agent.
@@ -329,17 +293,7 @@ class PPO_Agent:
             lam: GAE lambda for bias-variance trade-off.
         """
         # ── Materialise rollout memory as GPU tensors ────────────────────────
-        if memory._preallocated:
-            n = memory._ptr
-            old_states   = torch.from_numpy(memory._states_buf[:n]).to(device)
-            old_latents  = torch.from_numpy(memory._actions_buf[:n]).to(device)
-            old_logprobs = torch.from_numpy(memory._logprobs_buf[:n]).squeeze().to(device)
-        else:
-            old_states   = torch.tensor(np.array(memory.states),   dtype=torch.float32).to(device)
-            old_latents  = torch.tensor(np.array(memory.actions),  dtype=torch.float32).to(device)
-            old_logprobs = torch.tensor(np.array(memory.logprobs), dtype=torch.float32).squeeze().to(device)
-        rewards      = memory.rewards
-        is_terminals = memory.is_terminals
+        old_states, old_latents, old_logprobs = self._rollout_tensors(memory, sent_actions=False)
 
         T = old_states.shape[0]
         B = old_states.shape[1]
@@ -350,24 +304,8 @@ class PPO_Agent:
             values_flat = self.policy.critic(
                 self.policy.encoder(states_flat)).squeeze(-1)
             values = values_flat.reshape(T, B).cpu().numpy()
-
-            values_padded = np.vstack([values, np.zeros((1, B))])
-            rewards_arr   = np.array(rewards, dtype=np.float32)
-            advantages    = np.zeros_like(rewards_arr)
-            gae           = np.zeros(B, dtype=np.float32)
-
-            for t in reversed(range(T)):
-                mask_val = 1.0 - is_terminals[t]
-                delta = (rewards_arr[t]
-                         + self.gamma * values_padded[t + 1] * mask_val
-                         - values_padded[t])
-                gae = delta + self.gamma * lam * mask_val * gae
-                advantages[t] = gae
-
-            returns   = advantages + values
-            b_advs    = torch.tensor(advantages, dtype=torch.float32).to(device)
-            b_returns = torch.tensor(returns,    dtype=torch.float32).to(device)
-            b_advs    = (b_advs - b_advs.mean()) / (b_advs.std() + 1e-8)
+            b_advs, b_returns = self._gae(values, np.array(memory.rewards, dtype=np.float32),
+                                          memory.is_terminals, lam)
 
         # Flatten T × B → N for flat minibatch updates
         states_flat  = old_states.reshape(T * B, -1)
@@ -406,4 +344,4 @@ class PPO_Agent:
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
             self.optimizer.step()
 
-        self.policy_old.load_state_dict(self.policy.state_dict())
+        self._sync_old_policy()

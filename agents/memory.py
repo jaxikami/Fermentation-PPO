@@ -70,40 +70,28 @@ class RunningMeanStd:
 class PPOMemory:
     """Rollout buffer that accumulates one trajectory segment for the PPO update.
 
-    When reserve() is called with known capacity and shapes, the four main
-    tensors (states, actions, safe_actions, logprobs) are backed by contiguous
-    pre-allocated NumPy arrays and filled via direct index assignment.  This
-    eliminates per-step Python list growth and the expensive np.array(list)
-    reconstruction at learn() time.
+    reserve() backs the four main arrays (states, latent actions, sent
+    actions, log-probs) with contiguous pre-allocated NumPy buffers filled by
+    index assignment, so learn() reads them without rebuilding arrays from
+    lists.  rewards and is_terminals stay plain lists (GAE walks them step
+    by step).
 
-    rewards and is_terminals are kept as plain lists because their shapes
-    vary (per-reactor reward vectors vs scalar bools) and they are processed
-    differently in GAE computation.
-
-    Call clear() after learn() consumes the buffer.
+    Call reserve() once before the first rollout and clear() after learn()
+    consumes the buffer.
 
     Attributes:
-        states: List or pre-allocated buffer of observation arrays.
-        actions: List or pre-allocated buffer of latent 'z' from the actor (pre-tanh).
-        safe_actions: List or pre-allocated buffer of projected safe actions sent to env.
-        logprobs: List or pre-allocated buffer of log-probabilities.
         rewards: List of per-step reward arrays.
         is_terminals: List of terminal flags per step.
     """
 
     def __init__(self):
-        """Initialise empty rollout buffer."""
-        self.states = []
-        self.actions = []       # Latent 'z' from the actor (pre-tanh)
-        self.safe_actions = []  # Projected safe action actually sent to env
-        self.logprobs = []
+        """Initialise an empty rollout buffer (reserve() before use)."""
         self.rewards = []
         self.is_terminals = []
-        self._preallocated = False
         self._ptr = 0
 
     def reserve(self, capacity, n_reactors, state_dim, action_dim):
-        """Switch to preallocated array-backed storage.
+        """Allocate the array-backed storage.
 
         Must be called once before the first rollout starts.  Subsequent
         clear() calls reset the pointer without re-allocating.
@@ -120,11 +108,10 @@ class PPOMemory:
         self._actions_buf   = np.empty((capacity, n_reactors, action_dim), dtype=np.float32)
         self._safe_acts_buf = np.empty((capacity, n_reactors, action_dim), dtype=np.float32)
         self._logprobs_buf  = np.empty((capacity, n_reactors),             dtype=np.float32)
-        self._preallocated = True
         self._ptr = 0
 
     def append(self, state, action, logprob, safe_action, reward, is_terminal):
-        """Append one step; uses array indexing when preallocated.
+        """Append one step.
 
         Args:
             state: Observation array for this step.
@@ -134,28 +121,16 @@ class PPOMemory:
             reward: Reward array for this step.
             is_terminal: Whether this step terminates the episode.
         """
-        if self._preallocated:
-            self._states_buf[self._ptr]    = state
-            self._actions_buf[self._ptr]   = action
-            self._logprobs_buf[self._ptr]  = logprob
-            self._safe_acts_buf[self._ptr] = safe_action
-            self._ptr += 1
-        else:
-            self.states.append(state)
-            self.actions.append(action)
-            self.logprobs.append(logprob)
-            self.safe_actions.append(safe_action)
+        self._states_buf[self._ptr]    = state
+        self._actions_buf[self._ptr]   = action
+        self._logprobs_buf[self._ptr]  = logprob
+        self._safe_acts_buf[self._ptr] = safe_action
+        self._ptr += 1
         self.rewards.append(reward)
         self.is_terminals.append(is_terminal)
 
     def clear(self):
-        """Reset the buffer; pointer-reset only when preallocated."""
-        if self._preallocated:
-            self._ptr = 0
-        else:
-            del self.states[:]
-            del self.actions[:]
-            del self.safe_actions[:]
-            del self.logprobs[:]
+        """Reset the buffer for the next rollout (the arrays stay allocated)."""
+        self._ptr = 0
         del self.rewards[:]
         del self.is_terminals[:]

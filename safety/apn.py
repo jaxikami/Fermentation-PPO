@@ -247,42 +247,48 @@ class MultiHeadAPN(nn.Module):
             out["heat"] = (1.0 - HEAT_BUFFER - off.get(9, 0.0)) - peak
         return out
 
-    def margins(self, state, action, offsets=None, residual=None):
-        """Margins flattened to [B, H] in layout() column order."""
-        heads = self.head_margins(state, action, offsets, residual)
+    def _flatten(self, heads):
+        """head_margins() output as [B, H] in layout() column order."""
         cols = [heads[h.name] if h.per_reactor else heads[h.name].unsqueeze(1)
                 for h in self.heads]
         return torch.cat(cols, dim=1)
 
-    def margins_and_jacobian(self, state, action, offsets=None, residual=None):
-        """Flattened margins and their Jacobian in the action.
+    def margins(self, state, action, offsets=None, residual=None):
+        """Margins flattened to [B, H] in layout() column order."""
+        return self._flatten(self.head_margins(state, action, offsets, residual))
+
+    def _margins_graph(self, state, action, offsets=None, residual=None):
+        """head_margins() with its autograd graph in the action, for _jacobian().
+
+        Returns:
+            A tuple of the heads dict and the action leaf they depend on.
+        """
+        with torch.enable_grad():
+            a = action.detach().requires_grad_(True)
+            return self.head_margins(state, a, offsets, residual), a
+
+    def _jacobian(self, heads, a):
+        """Jacobian [B, H, n * 4] of _margins_graph() heads in their action leaf.
 
         Every per-reactor head depends on its own reactor's action only, so
         one backward pass per head gives all of its rows; the plant heads take
-        one each.
-
-        Returns:
-            A tuple of margins [B, H] and Jacobian [B, H, n * 4] (detached).
+        one each.  Consumes the graph.
         """
-        B, n, _ = action.shape
-        eye = torch.eye(n, device=action.device)
+        B, n, _ = a.shape
+        eye = torch.eye(n, device=a.device)
+        js = []
         with torch.enable_grad():
-            a = action.detach().requires_grad_(True)
-            heads = self.head_margins(state, a, offsets, residual)
-            ms, js = [], []
             for k, h in enumerate(self.heads):
-                m = heads[h.name]
-                g = torch.autograd.grad(m.sum(), a, retain_graph=k < len(self.heads) - 1,
+                g = torch.autograd.grad(heads[h.name].sum(), a,
+                                        retain_graph=k < len(self.heads) - 1,
                                         allow_unused=True)[0]
                 if g is None:
                     g = torch.zeros_like(a)
                 if h.per_reactor:
-                    ms.append(m)
                     js.append((g.unsqueeze(1) * eye[None, :, :, None]).reshape(B, n, n * ACTION_DIM))
                 else:
-                    ms.append(m.unsqueeze(1))
                     js.append(g.reshape(B, 1, n * ACTION_DIM))
-        return torch.cat(ms, 1).detach(), torch.cat(js, 1).detach()
+        return torch.cat(js, 1).detach()
 
     # ── L2: Correction ────────────────────────────────────────────────────────
 
@@ -374,10 +380,12 @@ class MultiHeadAPN(nn.Module):
             return a, stats
         stats["noop"] = False
         a = self._trim_drain(state, a)
-        m = self.margins(state, a, offsets, residual)
 
         # Each pass: linearize only when some head is short, correct, then
-        # re-check with a forward pass alone.
+        # re-check.  The re-check's forward pass keeps its graph, so the next
+        # linearization needs only the backward passes.
+        heads, leaf = self._margins_graph(state, a, offsets, residual)
+        m = self._flatten(heads).detach()
         move = lay.influence.unsqueeze(0) * stage_mask(state).reshape(B, 1, n * ACTION_DIM)
         cont = lay.containment.unsqueeze(0)
         passes = [(None, damping)] * iters + [(cont, damping * 1e-2)] * containment_iters
@@ -389,11 +397,12 @@ class MultiHeadAPN(nn.Module):
                 if only is None:
                     continue    # joint passes done: go to the containment check
                 break
-            _, J = self.margins_and_jacobian(state, a, offsets, residual)
+            J = self._jacobian(heads, leaf)
             stats["iters"] += 1
             stats["groups"].update(lay.groups[c] for c in active.any(0).nonzero().flatten().tolist())
             a = self._correct(a, m, J * move, active, lay.priority, eps, damp)
-            m = self.margins(state, a, offsets, residual)
+            heads, leaf = self._margins_graph(state, a, offsets, residual)
+            m = self._flatten(heads).detach()
         return a, stats
 
     # ── Safety Gradient ───────────────────────────────────────────────────────

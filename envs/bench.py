@@ -267,14 +267,3 @@ class FermentationEnvBench(FermentationPlant):
     def _empty_shipment_penalty(self):
         # A full miss, spread evenly like the other plant spikes.
         return self.spike_coef * spike_scale(1.0)
-
-    # --- OUTER STEP EXTRAS ---
-
-    def _new_step_extras(self):
-        return {"dense_eth": 0.0}
-
-    def _accumulate_step_extras(self, extras, info):
-        extras["dense_eth"] += info.get("dense_eth", 0.0)
-
-    def _step_extras_info(self, extras, steps_completed):
-        return {"dense_eth": extras["dense_eth"]}

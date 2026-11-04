@@ -160,7 +160,6 @@ class FermentationEnv(FermentationPlant):
 
         self._zero_lambdas()
         self.lagrange_updates_enabled = True
-        self.reset_lambdas_per_episode = False
         # Fixed per-violation penalties, for the no-Lagrangian case study only.
         self.fixed_violation_penalties = False
 
@@ -177,11 +176,11 @@ class FermentationEnv(FermentationPlant):
     def reset(self):
         """Reset biological state, resources, and episode bookkeeping.
 
+        The Lagrange multipliers carry over from one episode to the next.
+
         Returns:
             Normalized observation array of shape [n_reactors, 28].
         """
-        if self.reset_lambdas_per_episode:
-            self._zero_lambdas()
         self._reset_plant()
         return self.get_state_norm()
 

@@ -43,8 +43,7 @@ MULTI_FAULT = (
 # Per-step plant fields recorded besides _get_full_internal_state().
 _EXTRA_FIELDS = ("params", "C_C5", "C_LF", "feed_gain", "_downstream_mult",
                  "_turnaround_mult", "_storage_cap_mult", "_cooling_cap_mult",
-                 "_current_leak_rate", "_current_contam_rate", "_current_toxin_mag",
-                 "stage_time_remaining", "prev_eth_total")
+                 "_current_leak_rate", "_current_contam_rate", "_current_toxin_mag")
 
 
 def seed_all(seed):

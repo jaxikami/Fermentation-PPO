@@ -151,7 +151,6 @@ class FermentationPlant(DisturbanceMixin):
         # ---------------- Core dimensions ----------------
         self.control_action_interval = control_action_interval
         self.n_reactors = n_reactors
-        self.max_stage_time = 150.0
         self.n_stage = 5
 
         # RL Agent Input Dimensionality Layout:
@@ -238,7 +237,6 @@ class FermentationPlant(DisturbanceMixin):
         self.C = np.zeros((self.n_reactors, len(self.species_names)))
 
         self.current_stage = np.zeros(self.n_reactors, dtype=np.int32)
-        self.stage_time_remaining = np.zeros(self.n_reactors, dtype=np.float64)
 
         # 3. Inoculation Setup (Initial Yeast Loading)
         init_cell_conc = (1000 * 147.0) / 10000.0
@@ -249,8 +247,6 @@ class FermentationPlant(DisturbanceMixin):
         self.stage_credits = np.zeros(self.n_reactors, dtype=np.float64)
         for i in range(self.n_reactors):
             self.stage_credits[i] = self.base_credits[self.current_stage[i]]
-        # Dense reward: track per-reactor ethanol mass for Δ computation
-        self.prev_eth_total = np.zeros(self.n_reactors)
 
         # 5. Product ledger.  Ethanol is kg x titer (g, as eth_harvested), so
         # eth / mass is a mass-weighted mean titer in the units of C[Eth].
@@ -484,8 +480,6 @@ class FermentationPlant(DisturbanceMixin):
         self.C[i, self.idx['Cell']] = init_cell_conc
         # A turnaround_delay fault stretches the charge, as the cleanup.
         self.stage_credits[i] = self.base_credits[0] * self._turnaround_mult
-        # reset dense-reward baseline for new batch
-        self.prev_eth_total[i] = 0.0
 
     # ─── Inner Step ──────────────────────────────────────────────────────────
 

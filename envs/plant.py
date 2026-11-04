@@ -13,9 +13,11 @@ import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.config import (
-    BASE_CREDITS, C_C5_BASE, C_LF_BASE, C_MAX_LIMITS, HEAT_LOAD_SCALE, INITIAL_C5,
-    INITIAL_LF, MAX_FLOW_OUT_REAC, MAX_HEAT_LOAD, MIN_HARVEST_TITER, MIN_PRODUCT_TITER,
-    S_INITIAL, S_MAX, S_MIN, S_OUT_RATE, SPECIES_IDX, SPECIES_NAMES, TIME_STEP_DURATION
+    BASE_CREDITS, C_C5_BASE, C_LF_BASE, C_MAX_LIMITS, CHARGE_MASS_KG, DISCHARGE_FLOOR_KG,
+    DRY_FLOOR_KG, FC5_NORM, FLF_NORM, HEAT_LOAD_SCALE, INIT_CELL_CONC, INITIAL_C5, INITIAL_LF,
+    M_NORM, MAX_FLOW_OUT_REAC, MAX_HEAT_LOAD, MIN_HARVEST_TITER, MIN_PRODUCT_TITER,
+    N_INNER_STEPS, S_INITIAL, S_MAX, S_MIN, S_OUT_RATE, SPECIES_IDX, SPECIES_NAMES,
+    TIME_STEP_DURATION, UNLOAD_COMPLETE_KG
 )
 from envs.disturbances import DisturbanceMixin
 from envs.kinetics import (_ETA, _PH_G_FACTOR, _PH_X_FACTOR, calculate_rates_numba,
@@ -201,12 +203,12 @@ class FermentationPlant(DisturbanceMixin):
         # 30 sub-steps (dt=120 s) is numerically stable for the fermentation
         # kinetics (fastest rates ~0.07/h → Δc < 0.003 per sub-step at dt=120s)
         # and halves the Numba ODE integration cost vs the original 60 sub-steps.
-        self.n_inner_steps = 30
+        self.n_inner_steps = N_INNER_STEPS
         self.smoothing_coef = 0.005
 
         # Reactor dry floor (kg): a leak never drains a vessel below it, and
         # the underflow violation (id 2) is measured against it.
-        self.DRY_FLOOR = 10.0
+        self.DRY_FLOOR = DRY_FLOOR_KG
 
         # Product quality (the Meta-RL plant's concentration constraints) and
         # the shared cooling loop's capacity.
@@ -233,14 +235,13 @@ class FermentationPlant(DisturbanceMixin):
         self.S_mass = self.S_initial
 
         # 2. Reactor State Initialization
-        self.M = np.full(self.n_reactors, 10000.0)
+        self.M = np.full(self.n_reactors, CHARGE_MASS_KG)
         self.C = np.zeros((self.n_reactors, len(self.species_names)))
 
         self.current_stage = np.zeros(self.n_reactors, dtype=np.int32)
 
         # 3. Inoculation Setup (Initial Yeast Loading)
-        init_cell_conc = (1000 * 147.0) / 10000.0
-        self.C[:, self.idx['Cell']] = init_cell_conc
+        self.C[:, self.idx['Cell']] = INIT_CELL_CONC
 
         # 4. Tracking and Housekeeping
         self.prev_flow_action = np.zeros(self.n_reactors * 3)
@@ -383,9 +384,9 @@ class FermentationPlant(DisturbanceMixin):
             self.stage_credits.reshape(-1, 1) / current_base_credits)
 
         # 4.5 Normalize Structural Limits (Heterogeneous capabilities exposed to the network)
-        norm_Mmax = (self.Mmax.reshape(-1, 1) / 220000.0)
-        norm_Fmax_LF = (self.max_flow_LF.reshape(-1, 1) / (2487/3600 * 4.0))
-        norm_Fmax_C5 = (self.max_flow_C5.reshape(-1, 1) / (628/3600 * 4.0))
+        norm_Mmax = (self.Mmax.reshape(-1, 1) / M_NORM)
+        norm_Fmax_LF = (self.max_flow_LF.reshape(-1, 1) / FLF_NORM)
+        norm_Fmax_C5 = (self.max_flow_C5.reshape(-1, 1) / FC5_NORM)
 
         # 5. Normalize Central Storage Mass
         norm_S = np.array([self.S_mass / self.S_max])
@@ -470,14 +471,12 @@ class FermentationPlant(DisturbanceMixin):
                         i: Reactor index to reset.
         """
         # Signed net discharge: positive = mass left system, negative = mass added from outside.
-        net_discharge = float(self.M[i]) - 10000.0
+        net_discharge = float(self.M[i]) - CHARGE_MASS_KG
         self.episode_mass_discharged += net_discharge
 
-        self.M[i] = 10000.0
+        self.M[i] = CHARGE_MASS_KG
         self.C[i, :] = 0.0
-
-        init_cell_conc = (1000 * 147.0) / 10000.0
-        self.C[i, self.idx['Cell']] = init_cell_conc
+        self.C[i, self.idx['Cell']] = INIT_CELL_CONC
         # A turnaround_delay fault stretches the charge, as the cleanup.
         self.stage_credits[i] = self.base_credits[0] * self._turnaround_mult
 
@@ -578,7 +577,7 @@ class FermentationPlant(DisturbanceMixin):
                 self.current_stage[i] = 0
                 closed_lots[i] = self._close_lot(i)
                 self._reset_single_reactor(i)
-            elif self.current_stage[i] == 3 and self.M[i] >= 100.0:
+            elif self.current_stage[i] == 3 and self.M[i] >= UNLOAD_COMPLETE_KG:
                 self.stage_credits[i] = 0.0
             else:
                 self.current_stage[i] += 1
@@ -605,7 +604,7 @@ class FermentationPlant(DisturbanceMixin):
         fl = StepFlows()
         f_in_lf_req = a_reshaped[:, 1] * self.max_flow_LF * self.feed_gain
         f_in_c5_req = a_reshaped[:, 2] * self.max_flow_C5 * self.feed_gain
-        max_possible_f = np.maximum(0.0, (self.M - 50.0) / self.time_step_duration)
+        max_possible_f = np.maximum(0.0, (self.M - DISCHARGE_FLOOR_KG) / self.time_step_duration)
         fl.F_out = np.minimum(a_reshaped[:, 3] * self.max_flow_out_reac, max_possible_f)
         fl.total_outflow = float(np.sum(fl.F_out))
 

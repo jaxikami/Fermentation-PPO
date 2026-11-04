@@ -22,22 +22,22 @@ import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.config import (
-    BASE_CREDITS, C_C5_BASE, C_LF_BASE, C_MAX_LIMITS, HEAT_LOAD_SCALE,
-    MAX_FLOW_OUT_REAC, SPECIES_IDX, TIME_STEP_DURATION, get_main_reactor_config
+    BASE_CREDITS, C_C5_BASE, C_LF_BASE, C_MAX_LIMITS, CHARGE_MASS_KG, CONTROL_ACTION_INTERVAL,
+    DISCHARGE_FLOOR_KG, FC5_NORM, FLF_NORM, HEAT_LOAD_SCALE, INIT_CELL_CONC, M_NORM,
+    MAX_FLOW_OUT_REAC, N_INNER_STEPS, SPECIES_IDX, TIME_STEP_DURATION, UNLOAD_COMPLETE_KG,
+    get_main_reactor_config
 )
 from envs.kinetics import _ETA, _PH_G_FACTOR, _PH_X_FACTOR, calculate_rates_numba, integrate_rk4
+from envs.plant import DISCHARGE_CUTOFF
 
-DISCHARGE_CUTOFF = 0.02        # envs.plant.DISCHARGE_CUTOFF
-N_SUBSTEPS = 30                # FermentationEnv.n_inner_steps
-DECISION_H = 5                 # FermentationEnv.control_action_interval
+N_SUBSTEPS = N_INNER_STEPS
+DECISION_H = CONTROL_ACTION_INTERVAL
 FEED_CAP = 0.95                # the overflow head's wall
-INIT_CELL = (1000 * 147.0) / 10000.0
+INIT_CELL = INIT_CELL_CONC
 I_ETH, I_CO2, I_CELL = SPECIES_IDX['Eth'], SPECIES_IDX['CO2'], SPECIES_IDX['Cell']
 NOMINAL_PARAMS = np.array([_ETA, _PH_G_FACTOR, _PH_X_FACTOR])
 # Default of a stage-masked time dim (select_action's tanh(-0.34657359)).
 MASKED_TIME = np.tanh(-0.34657359)
-FLF_NORM = 2487 / 3600 * 4.0
-FC5_NORM = 628 / 3600 * 4.0
 
 
 class Plant:
@@ -70,7 +70,7 @@ class Plant:
         n = len(Mmax)
         C = np.zeros((n, 15))
         C[:, I_CELL] = INIT_CELL
-        return cls(C, np.full(n, 10000.0), np.zeros(n, int), np.full(n, BASE_CREDITS[0]),
+        return cls(C, np.full(n, CHARGE_MASS_KG), np.zeros(n, int), np.full(n, BASE_CREDITS[0]),
                    Mmax, FLF, FC5, params)
 
     @classmethod
@@ -78,7 +78,7 @@ class Plant:
         """Rebuild reactors from normalized observations [N, >=25] (exact on the nominal plant)."""
         obs = np.asarray(obs, dtype=np.float64)
         stage = obs[:, 16:21].argmax(1)
-        Mmax = obs[:, 22] * 220000.0
+        Mmax = obs[:, 22] * M_NORM
         return cls(obs[:, :15] * C_MAX_LIMITS, obs[:, 15] * Mmax, stage,
                    obs[:, 21] * BASE_CREDITS[stage], Mmax, obs[:, 23] * FLF_NORM,
                    obs[:, 24] * FC5_NORM, params)
@@ -92,7 +92,7 @@ class Plant:
         """Per-reactor observation features [N, 25] as get_state_norm() builds them."""
         return np.hstack([
             self.C / C_MAX_LIMITS, (self.M / self.Mmax)[:, None], np.eye(5)[self.stage],
-            (self.credits / BASE_CREDITS[self.stage])[:, None], (self.Mmax / 220000.0)[:, None],
+            (self.credits / BASE_CREDITS[self.stage])[:, None], (self.Mmax / M_NORM)[:, None],
             (self.FLF / FLF_NORM)[:, None], (self.FC5 / FC5_NORM)[:, None],
         ]).astype(np.float32)
 
@@ -114,14 +114,14 @@ class Plant:
         self.credits -= mult
         due = self.credits <= 0
         reset = due & (self.stage == 4)
-        hold = due & (self.stage == 3) & (self.M >= 100.0)
+        hold = due & (self.stage == 3) & (self.M >= UNLOAD_COMPLETE_KG)
         adv = due & ~reset & ~hold
         self.credits[hold] = 0.0
         self.stage[adv] += 1
         self.credits[adv] = BASE_CREDITS[self.stage[adv]]
         if np.any(reset):
             self.stage[reset] = 0
-            self.M[reset] = 10000.0
+            self.M[reset] = CHARGE_MASS_KG
             self.C[reset] = 0.0
             self.C[reset, I_CELL] = INIT_CELL
             self.credits[reset] = BASE_CREDITS[0]
@@ -130,7 +130,7 @@ class Plant:
         f_lf = u[:, 1] * self.FLF
         f_c5 = u[:, 2] * self.FC5
         f_out = np.minimum(u[:, 3] * MAX_FLOW_OUT_REAC,
-                           np.maximum(0.0, (self.M - 50.0) / TIME_STEP_DURATION))
+                           np.maximum(0.0, (self.M - DISCHARGE_FLOOR_KG) / TIME_STEP_DURATION))
         f_in = f_lf + f_c5
         # Mass discharged into storage this step (kg).
         self.last_out = f_out * TIME_STEP_DURATION
@@ -152,7 +152,7 @@ class Plant:
         u = (masked_action(self.stage, action).astype(np.float64) + 1.0) / 2.0
         hold_s = TIME_STEP_DURATION * DECISION_H
         feed = (u[:, 1] * self.FLF + u[:, 2] * self.FC5) * hold_s
-        out = np.minimum(u[:, 3] * MAX_FLOW_OUT_REAC * hold_s, np.maximum(self.M - 50.0, 0.0))
+        out = np.minimum(u[:, 3] * MAX_FLOW_OUT_REAC * hold_s, np.maximum(self.M - DISCHARGE_FLOOR_KG, 0.0))
         room = np.maximum(FEED_CAP * self.Mmax - self.M + out, 0.0)
         scale = np.where(feed > room, room / np.maximum(feed, 1e-9), 1.0)
         u[:, 1] *= scale

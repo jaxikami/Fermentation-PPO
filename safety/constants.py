@@ -4,7 +4,10 @@
 import os
 
 # ─── Local ────────────────────────────────────────────────────────────────────
-from envs.config import C_MAX_LIMITS, MAX_FLOW_OUT_REAC, S_OUT_RATE, SPECIES_IDX
+from envs.config import (  # noqa: F401  (re-exported for the safety layer)
+    C_MAX_LIMITS, CONTROL_ACTION_INTERVAL, DISCHARGE_FLOOR_KG, DRY_FLOOR_KG, FC5_NORM, FLF_NORM,
+    M_NORM, MAX_FLOW_OUT_REAC, S_OUT_RATE, SPECIES_IDX
+)
 
 # ─── Observation Layout (envs.plant.FermentationPlant.get_state_norm) ─────────────
 I_ETH = SPECIES_IDX['Eth']
@@ -18,19 +21,17 @@ I_S = 25
 REACTOR_FEATURES = 25
 ACTION_DIM = 4
 
-# Denormalisation constants of get_state_norm().
-M_NORM = 220000.0
-FLF_NORM = 2487.0 / 3600.0 * 4.0       # kg/s
-FC5_NORM = 628.0 / 3600.0 * 4.0        # kg/s
+# Denormalisation constants of get_state_norm(): M_NORM, FLF_NORM and
+# FC5_NORM (envs.config), and the titer's.
 TITER_NORM = float(C_MAX_LIMITS[I_ETH])
 
 # ─── Plant Constants ──────────────────────────────────────────────────────────
-# An action is held for control_action_interval (5) one-hour inner steps.
-HOLD_H = 5.0
+# An action is held for CONTROL_ACTION_INTERVAL one-hour inner steps.  The
+# plant never drains a vessel below DISCHARGE_FLOOR_KG; DRY_FLOOR_KG is the
+# underflow limit (violation id 2).
+HOLD_H = float(CONTROL_ACTION_INTERVAL)
 F_OUT_KGH = MAX_FLOW_OUT_REAC * 3600.0
 S_OUT_KGH = S_OUT_RATE * 3600.0
-DISCHARGE_FLOOR_KG = 50.0               # the plant never drains a vessel below it
-DRY_FLOOR_KG = 10.0                     # FermentationEnv.DRY_FLOOR (violation id 2)
 
 # Static buffers inside each margin (L3 adds its offsets on top).
 MASS_BUFFER = 0.05

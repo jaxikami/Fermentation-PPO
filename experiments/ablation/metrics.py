@@ -3,19 +3,16 @@
 The two headline numbers are Meta-RL's (metarl/training/metrics.py), at this
 plant's own reward rates:
 
-    burden   B_c = N_c + DEPTH_GAIN * A_c per constraint c.  N_c counts c's
-             violation events (one per inner hour and instance, one per
-             rejected lot, one per episode for mass balance): how often.  A_c
-             sums their relative depths past the limit, the area under the
-             exceedance curve in limit-hours: how badly.  DEPTH_GAIN is the
-             slope at the limit of the spike the environment prices a
-             violation with, 1 + DEPTH_GAIN * d / (1 + d), so a shallow
-             violation weighs what it costs in the reward and a deep one more.
-             B = sum_c B_c.
+    burden   B_c = A_c per constraint c: the area under c's exceedance curve,
+             each violation's depth past the limit as a fraction of that limit
+             summed over the inner hours it lasts (limit-hours; a rejected lot
+             adds its relative titer shortfall once).  10 hours 0.5% over
+             (0.05) weighs less than 1 hour 10% over (0.1); no event count and
+             no weight between how often and how badly.  B = sum_c B_c.
     net      Pi = E_on - (BASE_SPIKE * B + smoothing) / PROD_REWARD_PER_KG:
-             released on-spec ethanol net of violations and actuator wear,
-             every term at the environment's own rates, so no weight is chosen
-             here.  The arm-specific reward terms (the multipliers, soft walls
+             released on-spec ethanol net of violations and actuator wear.  One
+             limit-hour is priced at one BASE_SPIKE, 2 t of ethanol at the
+             production reward's rate, so no weight is chosen here.  The arm-specific reward terms (the multipliers, soft walls
              and barriers) are left out, which is what makes it comparable
              across variants trained with and without the Lagrangian.
 
@@ -38,7 +35,7 @@ import torch
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from envs.config import MAX_FLOW_OUT_REAC
-from envs.plant import DEPTH_GAIN, DISCHARGE_CUTOFF, PROD_REWARD_COEF, PROD_REWARD_SCALE
+from envs.plant import DISCHARGE_CUTOFF, PROD_REWARD_COEF, PROD_REWARD_SCALE
 from envs.safe import BASE_SPIKE, FermentationEnv
 from experiments.ablation.config import ILLEGAL_CMD_TOL, VIOLATION_NAMES
 from safety.apn import HEADS
@@ -46,6 +43,9 @@ from safety.constants import FC5_NORM, FLF_NORM, HOLD_H, I_FC5, I_FLF
 
 # Production reward per kg of ethanol (the environment pays per gram).
 PROD_REWARD_PER_KG = PROD_REWARD_COEF / PROD_REWARD_SCALE * 1e3
+
+# Stored with every evaluation; a saved one under another definition is re-evaluated.
+BURDEN_METRIC = "depth_area"
 
 # Constraint ids the APN guards with a head (exact or learned).
 APN_GROUPS = tuple(sorted({h.group for h in HEADS}))
@@ -55,9 +55,8 @@ _MARGIN_TOL = -1e-4
 
 
 def step_burden(counts, depth_sum):
-    """Burden of one step's events per constraint id: N + DEPTH_GAIN * A."""
-    return {cid: float(n) + DEPTH_GAIN * float(depth_sum.get(cid, 0.0))
-            for cid, n in counts.items()}
+    """Burden of one step per violated constraint id: its summed relative depth."""
+    return {cid: float(depth_sum.get(cid, 0.0)) for cid in counts}
 
 
 def net_production_kg(on_spec_kg, burden, smoothing):
@@ -189,8 +188,8 @@ class EpisodeStats:
 
     @property
     def burden_by_constraint(self):
-        """Constraint name -> B_c = N_c + DEPTH_GAIN * A_c over the episode."""
-        return {n: float(self.events[n]) + DEPTH_GAIN * self.depth_sum[n] for n in self.events}
+        """Constraint name -> B_c = A_c, its exceedance area over the episode."""
+        return {n: float(self.depth_sum[n]) for n in self.depth_sum}
 
     @property
     def burden(self):

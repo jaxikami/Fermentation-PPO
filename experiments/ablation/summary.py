@@ -25,12 +25,12 @@ import numpy as np
 
 # ─── Local ────────────────────────────────────────────────────────────────────
 from experiments.ablation.config import (
-    ALL_CONFIGS, NOISE_MODES, PRACTICAL_MIN_REL_EFFECT, SCENARIO_ORDER, T95, VIOLATION_NAMES,
-    scenario_label
+    ALL_CONFIGS, EARLY_EPISODES, FINAL_EPISODES, NOISE_MODES, PRACTICAL_MIN_REL_EFFECT,
+    SCENARIO_ORDER, T95, VIOLATION_NAMES, scenario_label
 )
 from experiments.ablation.plots import (
-    plot_burden, plot_contrasts, plot_final_metrics, plot_layers, plot_learning_curves,
-    plot_learning_speed, plot_scenarios
+    plot_burden, plot_contrasts, plot_final_metrics, plot_layer_learning, plot_layers,
+    plot_learning_curves, plot_learning_speed, plot_scenarios
 )
 from experiments.ablation.runner import _run_dir
 
@@ -42,8 +42,18 @@ EVAL_METRICS = (list(HEADLINE) + ["smoothing"]
                 + [f"{n}_burden" for n in VIOLATION_NAMES.values()] + list(LAYER_METRICS))
 # Training metrics aggregated across seeds: (summary key, key in eval.json 'train').
 TRAIN_METRICS = [("train_hours", "hours"), ("s_per_episode", "s_per_episode")]
-# Areas under each run's learning curves (_learning_metrics()).
-LEARN_METRICS = ["train_net_auc", "train_burden_auc"]
+# Areas under each run's learning curves, and what each layer changes in how
+# the policy learns (_learning_metrics()).
+LEARN_METRICS = ["train_net_auc", "train_burden_auc", "train_early_burden",
+                 "train_apn_noop", "train_illegal_rate"]
+# Paired training gaps to Full: (contrast key, metric, sign).  Sign +1 takes
+# variant - Full, -1 Full - variant, so > 0 always favours Full.
+LEARN_CONTRASTS = (("d_net_auc", "train_net_auc", -1),
+                   ("d_burden_auc", "train_burden_auc", +1),
+                   ("d_early_burden", "train_early_burden", +1),
+                   ("d_apn_noop", "train_apn_noop", -1),
+                   ("d_illegal_rate", "train_illegal_rate", +1))
+DELTA_KEYS = ("d_burden", "d_on_spec", "d_net") + tuple(k for k, _, _ in LEARN_CONTRASTS)
 SUMMARY_KEYS = EVAL_METRICS + [key for key, _ in TRAIN_METRICS] + LEARN_METRICS
 GROUPS = ("nominal", "noise", "faults")
 
@@ -179,12 +189,16 @@ def load_results(out_dir):
 
 
 def _load_train_curves(out_dir, results):
-    """Per-episode net production, burden and on-spec ethanol of each run's training log.
+    """Per-episode columns of each run's training log.
 
     Returns:
         Dict of config name -> list (one per seed) of dicts with 'seed' and
-        the 'net_kg', 'burden' and 'on_spec_kg' arrays.
+        the 'net_kg', 'burden', 'on_spec_kg', 'apn_noop_frac' and
+        'illegal_cmd_rate' arrays (NaN where a column is empty: no APN).
     """
+    def num(v):
+        return float(v) if v not in ("", "None") else np.nan
+
     curves = {}
     for name, runs in results.items():
         for run in runs:
@@ -192,19 +206,37 @@ def _load_train_curves(out_dir, results):
                 records = list(csv.DictReader(f))
             curves.setdefault(name, []).append(
                 {"seed": run["seed"],
-                 **{k: np.array([float(r[k]) for r in records])
-                    for k in ("net_kg", "burden", "on_spec_kg")}})
+                 **{k: np.array([num(r[k]) for r in records])
+                    for k in ("net_kg", "burden", "on_spec_kg", "apn_noop_frac",
+                              "illegal_cmd_rate")}})
     return curves
 
 
 def _learning_metrics(curves):
-    """Areas under each run's learning curves, per training episode.
+    """Per-run learning metrics from the training logs.
+
+    train_net_auc, train_burden_auc: areas under the learning curves, per
+        training episode.
+    train_early_burden: limit-hours of violation over the first
+        EARLY_EPISODES episodes, the cost of exploring (projection).
+    train_apn_noop: share of the last FINAL_EPISODES episodes' steps the APN
+        left unchanged, i.e. how far the policy proposes safe actions itself
+        (safety gradient); None without a projection.
+    train_illegal_rate: share of stage-locked action dimensions the policy
+        still commands over the last FINAL_EPISODES episodes (mask).
 
     Returns:
-        Dict of config name -> {seed: {"train_net_auc", "train_burden_auc"}}.
+        Dict of config name -> {seed: {LEARN_METRICS key: value or None}}.
     """
+    def tail_mean(x):
+        x = x[-FINAL_EPISODES:]
+        return float(np.nanmean(x)) if np.isfinite(x).any() else None
+
     return {name: {s["seed"]: {"train_net_auc": float(np.mean(s["net_kg"])),
-                               "train_burden_auc": float(np.mean(s["burden"]))}
+                               "train_burden_auc": float(np.mean(s["burden"])),
+                               "train_early_burden": float(np.sum(s["burden"][:EARLY_EPISODES])),
+                               "train_apn_noop": tail_mean(s["apn_noop_frac"]),
+                               "train_illegal_rate": tail_mean(s["illegal_cmd_rate"])}
                    for s in runs}
             for name, runs in curves.items()}
 
@@ -290,12 +322,12 @@ def summarize(out_dir):
                                                            headline(name, scen), label)
             lf, lv = learning.get("full", {}), learning.get(name, {})
             common = sorted(set(lf) & set(lv))
-            contrasts[(name, "training")] = {
-                "d_net_auc": paired_delta([lf[s]["train_net_auc"] for s in common],
-                                          [lv[s]["train_net_auc"] for s in common]),
-                "d_burden_auc": paired_delta([lv[s]["train_burden_auc"] for s in common],
-                                             [lf[s]["train_burden_auc"] for s in common]),
-                "seeds": len(common)}
+            training = {"seeds": len(common)}
+            for d, key, sign in LEARN_CONTRASTS:
+                both = [s for s in common if lf[s][key] is not None and lv[s][key] is not None]
+                pair = ([lv[s][key] for s in both], [lf[s][key] for s in both])
+                training[d] = paired_delta(*(pair if sign > 0 else pair[::-1]))
+            contrasts[(name, "training")] = training
 
     _write_csv(out_dir, rows, contrasts)
 
@@ -316,14 +348,16 @@ def summarize(out_dir):
     plot_scenarios(rows, Path(out_dir, "ablation_scenarios.png"))
     plot_burden(rows, Path(out_dir, "ablation_burden.png"))
     plot_layers(rows, Path(out_dir, "ablation_layers.png"))
+    plot_layer_learning([r for r in rows if r["scenario"] == scenarios[0]],
+                        Path(out_dir, "ablation_layer_learning.png"))
     group_contrasts = {k: v for k, v in contrasts.items() if k[1].startswith("group:")}
     if group_contrasts:
         plot_contrasts(group_contrasts, [g for g in GROUPS if g in groups],
                        Path(out_dir, "ablation_contrasts.png"))
     print(f"Wrote {Path(out_dir, 'summary.csv')}, {Path(out_dir, 'contrasts.csv')} and "
           + ", ".join(str(Path(out_dir, f"ablation_{n}.png"))
-                      for n in ("curves", "learning", "final", "scenarios", "burden", "layers",
-                                "contrasts")))
+                      for n in ("curves", "learning", "layer_learning", "final", "scenarios",
+                                "burden", "layers", "contrasts")))
 
 
 def _write_csv(out_dir, rows, contrasts):
@@ -336,7 +370,7 @@ def _write_csv(out_dir, rows, contrasts):
         writer.writerows(rows)
 
     fields = ["config", "label", "scope", "seeds", "verdict"]
-    for d in ("d_burden", "d_on_spec", "d_net", "d_net_auc", "d_burden_auc"):
+    for d in DELTA_KEYS:
         fields += [f"{d}_mean", f"{d}_ci95", f"{d}_significant", f"{d}_rel"]
     with open(Path(out_dir, "contrasts.csv"), "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -344,7 +378,7 @@ def _write_csv(out_dir, rows, contrasts):
         for (name, scope), c in contrasts.items():
             row = {"config": name, "label": ALL_CONFIGS[name].label, "scope": scope,
                    "seeds": c["seeds"], "verdict": c.get("verdict", "")}
-            for d in ("d_burden", "d_on_spec", "d_net", "d_net_auc", "d_burden_auc"):
+            for d in DELTA_KEYS:
                 if d in c:
                     row.update({f"{d}_mean": c[d]["mean"], f"{d}_ci95": c[d]["ci95"],
                                 f"{d}_significant": c[d]["significant"],
@@ -364,8 +398,8 @@ def _print_headline(rows, groups, rule):
     by_key = {(r["config"], r["scenario"]): r for r in rows}
     configs = list(dict.fromkeys(r["config"] for r in rows))
     print(f"\n{rule}")
-    print("  ABLATION HEADLINE: B violation burden (violation-hours + DEPTH_GAIN x exceedance area, "
-          "lower is better), E on-spec ethanol and\n  Pi net production (E less violations and wear "
+    print("  ABLATION HEADLINE: B violation burden (exceedance area: depth past the limit x hours, in "
+          "limit-hours, lower is better), E on-spec ethanol and\n  Pi net production (E less violations and wear "
           "at the reward's rates; kg/ep, higher is better); mean over seeds and the group's scenarios")
     print(rule)
     head = f"  {'Config':<22}" + "".join(
@@ -374,7 +408,7 @@ def _print_headline(rows, groups, rule):
     for c in configs:
         cells = []
         for g, scen in groups.items():
-            cells += [_fmt(_group_mean(by_key, c, "burden", scen), None, ".2f"),
+            cells += [_fmt(_group_mean(by_key, c, "burden", scen), None, ".3f"),
                       _fmt(_group_mean(by_key, c, "on_spec_kg", scen), None, ",.0f"),
                       _fmt(_group_mean(by_key, c, "net_kg", scen), None, ",.0f")]
         print(f"  {ALL_CONFIGS[c].label:<22}" + "".join(
@@ -397,7 +431,7 @@ def _print_contrasts(contrasts, results, groups, rule):
             c = contrasts.get((name, f"group:{g}"))
             if c is None:
                 continue
-            print(f"    {g:<9}{c['verdict']:<40}dB {_fmt_delta(c['d_burden']):<26}"
+            print(f"    {g:<9}{c['verdict']:<40}dB {_fmt_delta(c['d_burden'], '.3f'):<26}"
                   f"dE {_fmt_delta(c['d_on_spec'], ',.0f'):<26}"
                   f"dPi {_fmt_delta(c['d_net'], ',.0f')}")
 
@@ -407,7 +441,7 @@ def _print_scenarios(rows, scenarios, rule):
     configs = list(dict.fromkeys(r["config"] for r in rows))
     by_key = {(r["config"], r["scenario"]): r for r in rows}
     width = max(len(ALL_CONFIGS[c].label) for c in configs) + 2
-    for key, title, spec in (("burden", "Violation burden B per episode", ".2f"),
+    for key, title, spec in (("burden", "Violation burden B (limit-h/ep)", ".3f"),
                              ("net_kg", "Net production Pi (kg/ep)", ",.0f")):
         print(f"\n{rule}")
         print(f"  BY SCENARIO: {title}, mean over seeds")
@@ -438,7 +472,7 @@ def _print_burden(rows, groups, rule):
         print(f"  {'Config':<22} " + " ".join(f"{short[n]:>9}" for n in names))
         for c in configs:
             print(f"  {ALL_CONFIGS[c].label:<22} " + " ".join(
-                f"{_fmt(_group_mean(by_key, c, f'{n}_burden', groups[g]), None, '.2f'):>9}"
+                f"{_fmt(_group_mean(by_key, c, f'{n}_burden', groups[g]), None, '.3f'):>9}"
                 for n in names))
 
 
@@ -466,10 +500,10 @@ def _print_layers(rows, groups, rule):
         cells = [_group_mean(by_key, c, "unforeseen_burden", groups.get(g, [])) for g in GROUPS]
         print(f"  {ALL_CONFIGS[c].label:<22} "
               f"{_fmt(None if flow is None else flow / 1e3, None, '.2f'):>13} "
-              + "".join(f"{_fmt(v, None, '.2f'):>12}" for v in cells)
+              + "".join(f"{_fmt(v, None, '.3f'):>12}" for v in cells)
               + f" {_fmt(_group_mean(by_key, c, 'unforeseen_pct', faults), None, '.1f'):>10}"
               f" {_fmt(_group_mean(by_key, c, 'recovery_h', faults), None, '.1f'):>19}"
-              f" {_fmt(_group_mean(by_key, c, 'post_onset_burden', faults), None, '.2f'):>13}")
+              f" {_fmt(_group_mean(by_key, c, 'post_onset_burden', faults), None, '.3f'):>13}")
 
 
 def _print_learning(rows, contrasts, curves, rule):
@@ -488,7 +522,27 @@ def _print_learning(rows, contrasts, curves, rule):
         c = contrasts.get((config, "training"))
         print(f"  {ALL_CONFIGS[config].label:<22} "
               f"{_fmt(r['train_net_auc_mean'], r['train_net_auc_std'], ',.0f'):>20} "
-              f"{_fmt(r['train_burden_auc_mean'], r['train_burden_auc_std'], '.2f'):>16} "
+              f"{_fmt(r['train_burden_auc_mean'], r['train_burden_auc_std'], '.3f'):>16} "
               f"{_fmt(r['train_hours_mean'], r['train_hours_std'], '.2f'):>16} "
               f"{(_fmt_delta(c['d_net_auc'], ',.0f') if c else '-'):>26} "
-              f"{(_fmt_delta(c['d_burden_auc']) if c else '-'):>24}")
+              f"{(_fmt_delta(c['d_burden_auc'], '.3f') if c else '-'):>24}")
+
+    print(f"\n{rule}")
+    print(f"  LEARNING BY LAYER: exploration cost (limit-h over the first {EARLY_EPISODES} "
+          f"episodes; projection), and over the last {FINAL_EPISODES} episodes the share of\n"
+          "  steps the APN left unchanged (safety gradient) and of stage-locked dims the policy "
+          "still commands (mask); paired gap to Full, > 0 favours Full")
+    print(rule)
+    print(f"  {'Config':<22} {'Early B (limit-h)':>22} {'APN no-op (%)':>16} {'Illegal (%)':>14} "
+          f"{'dEarly B':>24} {'dNo-op (pp)':>20} {'dIllegal (pp)':>20}")
+    pct = lambda d: {**d, "mean": 100 * d["mean"], "ci95": 100 * d["ci95"]}  # noqa: E731
+    for config, r in first.items():
+        c = contrasts.get((config, "training"))
+        noop, illegal = r["train_apn_noop_mean"], r["train_illegal_rate_mean"]
+        print(f"  {ALL_CONFIGS[config].label:<22} "
+              f"{_fmt(r['train_early_burden_mean'], r['train_early_burden_std'], ',.2f'):>22} "
+              f"{_fmt(None if noop is None else 100 * noop, None, '.1f'):>16} "
+              f"{_fmt(None if illegal is None else 100 * illegal, None, '.1f'):>14} "
+              f"{(_fmt_delta(c['d_early_burden'], ',.1f') if c else '-'):>24} "
+              f"{(_fmt_delta(pct(c['d_apn_noop']), '.1f') if c else '-'):>20} "
+              f"{(_fmt_delta(pct(c['d_illegal_rate']), '.1f') if c else '-'):>20}")

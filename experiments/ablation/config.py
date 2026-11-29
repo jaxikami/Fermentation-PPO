@@ -55,6 +55,15 @@ T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
 # A significant gap smaller than this fraction of the reference is "tiny".
 PRACTICAL_MIN_REL_EFFECT = 0.01
 
+# ─── Learning Metrics Per Layer (training logs) ───────────────────────────────
+# Exploration cost: limit-hours of violation over the first EARLY_EPISODES
+# training episodes (the projection's job while the policy is still random).
+EARLY_EPISODES = 300
+# End-of-training window for the APN no-op rate (the safety gradient: how often
+# the policy's own action needs no correction) and the illegal command rate
+# (the mask: how often the policy still commands stage-locked flows).
+FINAL_EPISODES = 100
+
 # A raw command on a stage-locked dimension counts as illegal when it differs
 # from the interlock default by more than this, in [-1, 1] action units (2.5%
 # of the flow range).

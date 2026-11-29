@@ -62,13 +62,14 @@ Constraints:
     reactors under one shared cooling loop's cap).
 
 Metrics (Meta-RL's, experiments/ablation/metrics.py):
-    burden   B = sum over constraints of N_c + DEPTH_GAIN * A_c: violation
-             events (one per inner step, constraint and reactor or lot, as
-             envs/safe.py counts them) plus DEPTH_GAIN times the area under
-             their exceedance curve (summed relative depth past the limit).
+    burden   B = sum over constraints of the area under their exceedance
+             curve: each violation's depth past its limit, as a fraction of
+             that limit, summed over the hours it lasts (limit-hours; a
+             rejected lot adds its relative titer shortfall once).  How long
+             and how far a limit is broken count, not how many events.
     net      Pi = on-spec ethanol - (BASE_SPIKE * B + smoothing) / production
-             reward per kg: production net of violations and actuator wear at
-             the reward's own rates.
+             reward per kg: production net of violations and actuator wear,
+             one limit-hour priced at 2 t of ethanol (the reward's rates).
     Both are reported per evaluation episode with the on-spec ethanol E, and
     their areas under the learning curves (mean per training episode).  Every
     variant is contrasted with Full by paired differences over seeds with a
@@ -76,7 +77,10 @@ Metrics (Meta-RL's, experiments/ablation/metrics.py):
     summary.py), per scenario and per scenario group.  Each layer is also
     scored on its own constraint class (illegal flow for the mask, the burden
     the APN rated safe for the Lagrangian + GRU, post-fault persistence for
-    the GRU).
+    the GRU), and on what it changes in learning, from the training logs:
+    the burden of the first 300 episodes (exploration cost, projection), and
+    over the last 100 the share of steps the APN left unchanged (safety
+    gradient) and of stage-locked dims the policy still commands (mask).
 
 Disturbances:
     Training runs on the nominal plant, as Meta-RL trains its saferl arm.
@@ -127,6 +131,8 @@ Outputs (under --out, default ablation/):
     ablation_curves.png                    net production and burden learning curves
                                            against the full model
     ablation_learning.png                  areas under the learning curves
+    ablation_layer_learning.png            exploration cost, APN no-op rate and illegal
+                                           command rate over training
     ablation_final.png                     B, E and Pi per noise mode
     ablation_scenarios.png                 B, E and Pi, config x scenario
     ablation_burden.png                    burden by constraint, config x scenario

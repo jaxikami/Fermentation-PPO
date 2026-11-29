@@ -64,7 +64,8 @@ def plot_learning_curves(curves, out_path, window=100):
     """Plot each ablated variant against the full model as small multiples.
 
     One row per variant: net production and violation burden per training
-    episode (moving averages), full model in gray.
+    episode (moving averages), full model in gray.  Each row has its own y
+    scale, so a variant that starts far off does not flatten the others.
 
     Args:
         curves: Output of summary._load_train_curves().
@@ -82,7 +83,7 @@ def plot_learning_curves(curves, out_path, window=100):
                 [np.convolve(s["burden"], kernel, mode="valid") for s in runs])
 
     fig, axes = plt.subplots(len(variants), 2, figsize=(11, 2.2 * len(variants) + 1.0),
-                             sharex=True, sharey="col", squeeze=False)
+                             sharex=True, squeeze=False)
     fig.patch.set_facecolor(_SURFACE)
     ref = panels("full") if has_ref else None
     for row, name in enumerate(variants):
@@ -96,7 +97,8 @@ def plot_learning_curves(curves, out_path, window=100):
         axes[row, 0].set_title(ALL_CONFIGS[name].label, loc="left", fontsize=10,
                                fontweight="bold", color=_INK)
         axes[row, 0].set_ylabel("Net production, kg/ep", fontsize=9, color=_INK_2)
-        axes[row, 1].set_ylabel("Violation burden /ep", fontsize=9, color=_INK_2)
+        axes[row, 1].set_ylabel("Burden, limit-h/ep", fontsize=9, color=_INK_2)
+        axes[row, 1].set_ylim(bottom=0)   # burden is non-negative; the std band is not
     for ax in axes[-1]:
         ax.set_xlabel(f"Training episode ({window}-episode average)", fontsize=9, color=_INK_2)
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
@@ -180,7 +182,9 @@ def _plot_grouped_panels(rows, panels, out_path, title):
         ax.set_title(panel_title, loc="left", fontsize=10, color=_INK)
         ax.tick_params(axis="y", length=0)
         ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
-        if span >= 1000:
+        if "%" in fmt:
+            ax.xaxis.set_major_formatter(StrMethodFormatter("{x:.0%}"))
+        elif span >= 1000:
             ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
     axes[0].set_yticks(y)
     axes[0].set_yticklabels([ALL_CONFIGS[c].label for c in configs], fontsize=9, color=_INK)
@@ -207,7 +211,7 @@ def plot_final_metrics(rows, out_path):
         out_path: PNG destination.
     """
     _plot_grouped_panels(rows, (
-        ("burden", "Violation burden B per episode", "{:.2f}"),
+        ("burden", "Violation burden B (limit-h/ep)", "{:.3f}"),
         ("on_spec_kg", "On-spec ethanol E (kg/ep)", "{:,.0f}"),
         ("net_kg", "Net production Pi (kg/ep)", "{:,.0f}"),
         ("train_hours", "Training time (h)", "{:.2f}"),
@@ -224,9 +228,27 @@ def plot_learning_speed(rows, out_path):
     """
     _plot_grouped_panels(rows, (
         ("train_net_auc", "Net production over training (kg/ep)", "{:,.0f}"),
-        ("train_burden_auc", "Violation burden over training (/ep)", "{:.2f}"),
+        ("train_burden_auc", "Violation burden over training (limit-h/ep)", "{:.3f}"),
         ("train_hours", "Training time (h)", "{:.2f}"),
     ), out_path, "Area under the learning curves (mean ± 1 std over seeds)")
+
+
+def plot_layer_learning(rows, out_path):
+    """Plot what each layer changes in how the policy learns (training logs).
+
+    Exploration cost (projection), the APN's end-of-training no-op rate
+    (safety gradient) and the end-of-training illegal command rate (mask).
+
+    Args:
+        rows: Summary rows from summarize(), one per config.
+        out_path: PNG destination.
+    """
+    _plot_grouped_panels(rows, (
+        ("train_early_burden", "Exploration cost: burden, first episodes (limit-h)",
+         "{:,.1f}"),
+        ("train_apn_noop", "Steps the APN left unchanged, end of training", "{:.0%}"),
+        ("train_illegal_rate", "Locked dims still commanded, end of training", "{:.0%}"),
+    ), out_path, "What each layer changes in learning (mean ± 1 std over seeds)")
 
 
 def _compact(v):
@@ -328,7 +350,7 @@ def plot_scenarios(rows, out_path):
         out_path: PNG destination.
     """
     _plot_heatmaps(rows, (
-        ("burden", "Violation burden B per episode", _compact),
+        ("burden", "Violation burden B (limit-h/ep)", _compact),
         ("on_spec_kg", "On-spec ethanol E (t/ep)", _one_decimal, 1e-3),
         ("net_kg", "Net production Pi (t/ep)", _one_decimal, 1e-3),
     ), out_path, "Ablation study by scenario: noise modes on the nominal plant, then "
@@ -338,8 +360,8 @@ def plot_scenarios(rows, out_path):
 def plot_burden(rows, out_path):
     """Plot each constraint's violation burden, per config and scenario.
 
-    B_c = violation-hours of constraint c + DEPTH_GAIN x its exceedance area,
-    per evaluation episode, averaged over seeds.
+    B_c = exceedance area of constraint c (depth past the limit as a fraction
+    of it, summed over the hours it lasts) per evaluation episode, averaged over seeds.
 
     Args:
         rows: Summary rows from summarize(), one per (config, scenario).
@@ -348,8 +370,8 @@ def plot_burden(rows, out_path):
     _plot_heatmaps(rows, [("burden", "All constraints", _compact)]
                    + [(f"{n}_burden", VIOLATION_LABELS[n], _compact)
                       for n in VIOLATION_NAMES.values()],
-                   out_path, "Violation burden by constraint: violation-hours + DEPTH_GAIN x "
-                             "exceedance area per episode (mean over seeds)")
+                   out_path, "Violation burden by constraint: exceedance area in limit-hours "
+                             "per episode (mean over seeds)")
 
 
 def plot_layers(rows, out_path):

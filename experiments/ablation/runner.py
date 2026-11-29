@@ -26,7 +26,9 @@ from experiments.ablation.config import (
     LR_ACTOR_INIT, LR_ACTOR_MIN, MIN_ENTROPY, NOISE_MODES, STATE_NOISE_DIMS, STUDY_VERSION,
     VIOLATION_NAMES, parse_scenario
 )
-from experiments.ablation.metrics import TRAIN_LOG_FIELDS, EpisodeStats, apn_rated_safe
+from experiments.ablation.metrics import (
+    BURDEN_METRIC, TRAIN_LOG_FIELDS, EpisodeStats, apn_rated_safe
+)
 
 def _seed_everything(seed):
     """Seed NumPy and torch (all devices)."""
@@ -132,12 +134,12 @@ def train_run(cfg, seed, settings, run_dir):
             recent_burden.append(row["burden"])
             if settings["progress"]:
                 pbar.set_postfix({'Net_kg': f'{np.mean(recent_net):,.0f}',
-                                  'B': f'{np.mean(recent_burden):.2f}'})
+                                  'B': f'{np.mean(recent_burden):.3f}'})
             elif episode % 500 == 0:
                 rate = (time.perf_counter() - t_start) / episode
                 print(f"[{tag}] {episode:,}/{n_episodes:,} episodes | "
                       f"net {np.mean(recent_net):,.0f} kg/ep | "
-                      f"burden {np.mean(recent_burden):.2f}/ep | {rate:.2f} s/ep",
+                      f"burden {np.mean(recent_burden):.3f}/ep | {rate:.2f} s/ep",
                       flush=True)
 
     elapsed = time.perf_counter() - t_start
@@ -233,9 +235,11 @@ def evaluate_run(agent, seed, n_episodes, scenario="none", noise_std=DEFAULT_NOI
         "illegal_flow_kg": float(np.mean([s.illegal_flow_kg for s in stats_all])),
         "illegal_cmd_rate": sum(s.illegal for s in stats_all) / locked if locked else 0.0,
         "apn_intervention_rate": 1.0 - noop / calls if calls else None,
+        "burden_metric": BURDEN_METRIC,
     }
     for name in VIOLATION_NAMES.values():
         result[f"{name}_burden"] = float(np.mean([s.burden_by_constraint[name] for s in stats_all]))
+        result[f"{name}_events"] = float(np.mean([s.events[name] for s in stats_all]))
     # Lagrangian + GRU: burden of the constraints the APN guards that it had
     # rated safe for the action sent, and its share of their whole burden.
     rated = [s for s in stats_all if s.apn_burden is not None]
@@ -283,8 +287,7 @@ def _needs_eval(run_dir, settings):
     for name in settings["scenarios"]:
         ev = evals.get(name)
         std = settings["noise_std"] if name in ("action", "state") else 0.0
-        # net_kg marks the current metric set.
-        if (not isinstance(ev, dict) or "net_kg" not in ev
+        if (not isinstance(ev, dict) or ev.get("burden_metric") != BURDEN_METRIC
                 or ev.get("episodes") != settings["eval_episodes"]
                 or ev.get("noise_std") != std):
             return True
@@ -342,7 +345,7 @@ def _run_job(job):
         json.dump(result, f, indent=2)
     evals = result["eval"]
     summary = ", ".join(f"{mode} {evals[mode]['on_spec_kg']:,.0f} kg on-spec/"
-                        f"B {evals[mode]['burden']:.2f}/net {evals[mode]['net_kg']:,.0f} kg"
+                        f"B {evals[mode]['burden']:.3f}/net {evals[mode]['net_kg']:,.0f} kg"
                         for mode in NOISE_MODES if mode in evals)
     n_faults = sum(1 for s in settings["scenarios"] if s not in NOISE_MODES)
     action = "re-evaluated" if eval_only else f"trained in {result['train']['hours']:.2f} h"

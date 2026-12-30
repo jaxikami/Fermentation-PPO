@@ -1,0 +1,509 @@
+--- Ablation: 9 configs x 5 seeds = 45 runs, 45 to train, 0 to re-evaluate (0 already complete) ---
+  configs: full, no_gru, no_attn, no_lagrangian, no_mask, no_proj, no_kin, no_adapt, no_grad
+  3,000 training episodes per run on the nominal plant (schedule horizon 50,000), 100 evaluation episodes per scenario: none, action, state (std 0.05) + 11 disturbance scenarios (step)
+  device: cuda | workers: 10
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+Loaded the APN's learned heads.
+[no_gru seed 0] 500/3,000 episodes | net 71,532 kg/ep | burden 0.00/ep | 1.49 s/ep
+[no_gru seed 3] 500/3,000 episodes | net 63,655 kg/ep | burden 0.02/ep | 1.58 s/ep
+[no_gru seed 2] 500/3,000 episodes | net 63,280 kg/ep | burden 0.02/ep | 1.61 s/ep
+[no_gru seed 4] 500/3,000 episodes | net 62,908 kg/ep | burden 0.02/ep | 1.64 s/ep
+[full seed 0] 500/3,000 episodes | net 71,087 kg/ep | burden 0.02/ep | 1.68 s/ep
+[no_gru seed 1] 500/3,000 episodes | net 62,579 kg/ep | burden 0.04/ep | 1.78 s/ep
+[full seed 2] 500/3,000 episodes | net 69,952 kg/ep | burden 0.02/ep | 1.81 s/ep
+[full seed 3] 500/3,000 episodes | net 49,667 kg/ep | burden 2.09/ep | 1.81 s/ep
+[full seed 1] 500/3,000 episodes | net 67,091 kg/ep | burden 0.15/ep | 1.94 s/ep
+[full seed 4] 500/3,000 episodes | net 67,437 kg/ep | burden 0.16/ep | 1.95 s/ep
+[no_gru seed 0] 1,000/3,000 episodes | net 69,902 kg/ep | burden 0.00/ep | 1.47 s/ep
+[no_gru seed 3] 1,000/3,000 episodes | net 74,137 kg/ep | burden 0.00/ep | 1.52 s/ep
+[no_gru seed 2] 1,000/3,000 episodes | net 75,122 kg/ep | burden 0.00/ep | 1.55 s/ep
+[no_gru seed 4] 1,000/3,000 episodes | net 70,705 kg/ep | burden 0.05/ep | 1.56 s/ep
+[no_gru seed 1] 1,000/3,000 episodes | net 68,436 kg/ep | burden 0.01/ep | 1.64 s/ep
+[full seed 0] 1,000/3,000 episodes | net 76,605 kg/ep | burden 0.01/ep | 1.69 s/ep
+[full seed 2] 1,000/3,000 episodes | net 72,162 kg/ep | burden 0.00/ep | 1.76 s/ep
+[full seed 1] 1,000/3,000 episodes | net 73,931 kg/ep | burden 0.06/ep | 1.82 s/ep
+[full seed 3] 1,000/3,000 episodes | net 64,468 kg/ep | burden 0.16/ep | 1.86 s/ep
+[full seed 4] 1,000/3,000 episodes | net 68,294 kg/ep | burden 0.08/ep | 1.89 s/ep
+[no_gru seed 0] 1,500/3,000 episodes | net 74,192 kg/ep | burden 0.00/ep | 1.48 s/ep
+[no_gru seed 3] 1,500/3,000 episodes | net 75,313 kg/ep | burden 0.00/ep | 1.53 s/ep
+[no_gru seed 4] 1,500/3,000 episodes | net 74,566 kg/ep | burden 0.00/ep | 1.55 s/ep
+[no_gru seed 2] 1,500/3,000 episodes | net 76,362 kg/ep | burden 0.00/ep | 1.57 s/ep
+[no_gru seed 1] 1,500/3,000 episodes | net 65,570 kg/ep | burden 0.12/ep | 1.71 s/ep
+[full seed 0] 1,500/3,000 episodes | net 75,897 kg/ep | burden 0.00/ep | 1.74 s/ep
+[full seed 2] 1,500/3,000 episodes | net 74,015 kg/ep | burden 0.00/ep | 1.81 s/ep
+[full seed 1] 1,500/3,000 episodes | net 73,326 kg/ep | burden 0.04/ep | 1.86 s/ep
+[full seed 4] 1,500/3,000 episodes | net 65,381 kg/ep | burden 0.39/ep | 1.99 s/ep
+[no_gru seed 0] 2,000/3,000 episodes | net 74,360 kg/ep | burden 0.01/ep | 1.53 s/ep
+[full seed 3] 1,500/3,000 episodes | net 42,453 kg/ep | burden 11.47/ep | 2.06 s/ep
+[no_gru seed 3] 2,000/3,000 episodes | net 75,274 kg/ep | burden 0.00/ep | 1.58 s/ep
+[no_gru seed 4] 2,000/3,000 episodes | net 75,997 kg/ep | burden 0.00/ep | 1.59 s/ep
+[no_gru seed 2] 2,000/3,000 episodes | net 75,414 kg/ep | burden 0.00/ep | 1.59 s/ep
+[full seed 0] 2,000/3,000 episodes | net 75,706 kg/ep | burden 0.00/ep | 1.76 s/ep
+[no_gru seed 1] 2,000/3,000 episodes | net 51,822 kg/ep | burden 6.65/ep | 1.82 s/ep
+[full seed 2] 2,000/3,000 episodes | net 76,139 kg/ep | burden 0.00/ep | 1.83 s/ep
+[full seed 1] 2,000/3,000 episodes | net 76,426 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_gru seed 0] 2,500/3,000 episodes | net 76,216 kg/ep | burden 0.06/ep | 1.55 s/ep
+[no_gru seed 3] 2,500/3,000 episodes | net 72,783 kg/ep | burden 0.00/ep | 1.58 s/ep
+[no_gru seed 2] 2,500/3,000 episodes | net 74,654 kg/ep | burden 0.00/ep | 1.59 s/ep
+[no_gru seed 4] 2,500/3,000 episodes | net 76,074 kg/ep | burden 0.00/ep | 1.60 s/ep
+[full seed 4] 2,000/3,000 episodes | net 69,119 kg/ep | burden 0.11/ep | 2.08 s/ep
+[full seed 3] 2,000/3,000 episodes | net 67,279 kg/ep | burden 0.19/ep | 2.15 s/ep
+[full seed 0] 2,500/3,000 episodes | net 76,958 kg/ep | burden 0.00/ep | 1.77 s/ep
+[full seed 2] 2,500/3,000 episodes | net 72,905 kg/ep | burden 0.00/ep | 1.83 s/ep
+[full seed 1] 2,500/3,000 episodes | net 74,256 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_gru seed 0] 3,000/3,000 episodes | net 75,573 kg/ep | burden 0.00/ep | 1.56 s/ep
+[no_gru seed 3] 3,000/3,000 episodes | net 73,683 kg/ep | burden 0.00/ep | 1.59 s/ep
+[no_gru seed 1] 2,500/3,000 episodes | net 56,361 kg/ep | burden 4.76/ep | 1.90 s/ep
+[no_gru seed 2] 3,000/3,000 episodes | net 75,246 kg/ep | burden 0.00/ep | 1.61 s/ep
+[no_gru seed 4] 3,000/3,000 episodes | net 75,287 kg/ep | burden 0.00/ep | 1.63 s/ep
+[full seed 0] 3,000/3,000 episodes | net 76,605 kg/ep | burden 0.00/ep | 1.78 s/ep
+[full seed 4] 2,500/3,000 episodes | net 63,672 kg/ep | burden 2.56/ep | 2.16 s/ep
+[full seed 2] 3,000/3,000 episodes | net 74,973 kg/ep | burden 0.00/ep | 1.83 s/ep
+[full seed 3] 2,500/3,000 episodes | net 70,674 kg/ep | burden 0.12/ep | 2.23 s/ep
+[full seed 1] 3,000/3,000 episodes | net 74,660 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_gru seed 1] 3,000/3,000 episodes | net 49,699 kg/ep | burden 7.71/ep | 1.96 s/ep
+[full seed 4] 3,000/3,000 episodes | net 55,347 kg/ep | burden 6.28/ep | 2.26 s/ep
+[no_gru seed 3] trained in 1.32 h: none 76,651 kg on-spec/B 0.00/net 72,987 kg, action 76,996 kg on-spec/B 0.04/net 73,235 kg, state 75,507 kg on-spec/B 1.36/net 68,652 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_gru seed 0] trained in 1.30 h: none 79,858 kg on-spec/B 0.00/net 76,655 kg, action 79,865 kg on-spec/B 0.06/net 76,543 kg, state 78,361 kg on-spec/B 2.59/net 69,337 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[full seed 3] 3,000/3,000 episodes | net 70,634 kg/ep | burden 0.40/ep | 2.33 s/ep
+[no_gru seed 2] trained in 1.34 h: none 78,799 kg on-spec/B 0.00/net 75,593 kg, action 78,966 kg on-spec/B 0.09/net 75,568 kg, state 77,436 kg on-spec/B 1.56/net 70,452 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_gru seed 4] trained in 1.36 h: none 78,594 kg on-spec/B 0.00/net 75,783 kg, action 78,591 kg on-spec/B 0.06/net 75,581 kg, state 77,779 kg on-spec/B 4.65/net 65,061 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[full seed 0] trained in 1.49 h: none 80,066 kg on-spec/B 0.00/net 77,142 kg, action 80,013 kg on-spec/B 0.11/net 76,836 kg, state 78,422 kg on-spec/B 2.72/net 69,473 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[full seed 2] trained in 1.52 h: none 78,537 kg on-spec/B 0.00/net 75,446 kg, action 78,263 kg on-spec/B 0.06/net 75,067 kg, state 77,355 kg on-spec/B 0.82/net 72,219 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[full seed 1] trained in 1.55 h: none 78,208 kg on-spec/B 0.00/net 75,266 kg, action 77,733 kg on-spec/B 0.00/net 74,767 kg, state 77,115 kg on-spec/B 1.20/net 71,282 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_attn seed 0] 500/3,000 episodes | net -3,560 kg/ep | burden 31.79/ep | 1.79 s/ep
+[no_attn seed 1] 500/3,000 episodes | net 70,148 kg/ep | burden 0.00/ep | 1.94 s/ep
+[no_attn seed 2] 500/3,000 episodes | net 69,409 kg/ep | burden 0.00/ep | 1.91 s/ep
+[no_attn seed 3] 500/3,000 episodes | net 69,674 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_attn seed 4] 500/3,000 episodes | net -52,651 kg/ep | burden 51.27/ep | 1.99 s/ep
+[no_lagrangian seed 0] 500/3,000 episodes | net 71,170 kg/ep | burden 0.00/ep | 1.89 s/ep
+[no_attn seed 0] 1,000/3,000 episodes | net -482,471 kg/ep | burden 262.36/ep | 1.81 s/ep
+[no_lagrangian seed 1] 500/3,000 episodes | net 68,135 kg/ep | burden 0.04/ep | 2.07 s/ep
+[no_attn seed 1] 1,000/3,000 episodes | net 71,019 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_attn seed 2] 1,000/3,000 episodes | net 72,571 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_gru seed 1] trained in 1.63 h: none 70,043 kg on-spec/B 0.03/net 67,316 kg, action 58,263 kg on-spec/B 63.73/net -71,717 kg, state 64,537 kg on-spec/B 13.32/net 34,685 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_attn seed 3] 1,000/3,000 episodes | net 70,815 kg/ep | burden 0.01/ep | 1.74 s/ep
+[no_attn seed 4] 1,000/3,000 episodes | net 71,447 kg/ep | burden 0.03/ep | 1.89 s/ep
+[no_lagrangian seed 0] 1,000/3,000 episodes | net 73,488 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_attn seed 0] 1,500/3,000 episodes | net 65,256 kg/ep | burden 0.00/ep | 1.77 s/ep
+[no_attn seed 1] 1,500/3,000 episodes | net 73,352 kg/ep | burden 0.00/ep | 1.85 s/ep
+[no_lagrangian seed 1] 1,000/3,000 episodes | net 73,168 kg/ep | burden 0.03/ep | 1.96 s/ep
+[full seed 4] trained in 1.89 h: none 72,877 kg on-spec/B 5.27/net 59,997 kg, action 55,538 kg on-spec/B 173.05/net -292,631 kg, state 64,822 kg on-spec/B 14.36/net 33,208 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_attn seed 2] 1,500/3,000 episodes | net 73,324 kg/ep | burden 0.01/ep | 1.84 s/ep
+[no_attn seed 3] 1,500/3,000 episodes | net 72,511 kg/ep | burden 0.00/ep | 1.75 s/ep
+[full seed 3] trained in 1.94 h: none 75,216 kg on-spec/B 0.05/net 72,313 kg, action 65,562 kg on-spec/B 37.84/net -12,720 kg, state 68,083 kg on-spec/B 13.54/net 37,711 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_lagrangian seed 2] 500/3,000 episodes | net 63,370 kg/ep | burden 0.04/ep | 2.01 s/ep
+[no_attn seed 4] 1,500/3,000 episodes | net 73,669 kg/ep | burden 0.00/ep | 1.84 s/ep
+[no_attn seed 0] 2,000/3,000 episodes | net 69,950 kg/ep | burden 0.00/ep | 1.76 s/ep
+[no_lagrangian seed 0] 1,500/3,000 episodes | net 74,910 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_attn seed 1] 2,000/3,000 episodes | net 75,112 kg/ep | burden 0.00/ep | 1.85 s/ep
+[no_lagrangian seed 1] 1,500/3,000 episodes | net 73,442 kg/ep | burden 0.00/ep | 1.92 s/ep
+[no_attn seed 2] 2,000/3,000 episodes | net 75,645 kg/ep | burden 0.00/ep | 1.82 s/ep
+[no_attn seed 3] 2,000/3,000 episodes | net 73,297 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_lagrangian seed 3] 500/3,000 episodes | net 72,208 kg/ep | burden 0.00/ep | 1.97 s/ep
+[no_lagrangian seed 2] 1,000/3,000 episodes | net 74,447 kg/ep | burden 0.00/ep | 1.92 s/ep
+[no_lagrangian seed 4] 500/3,000 episodes | net 68,830 kg/ep | burden 0.04/ep | 2.10 s/ep
+[no_attn seed 4] 2,000/3,000 episodes | net 74,557 kg/ep | burden 0.00/ep | 1.82 s/ep
+[no_attn seed 0] 2,500/3,000 episodes | net 67,018 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_lagrangian seed 0] 2,000/3,000 episodes | net 75,323 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_attn seed 1] 2,500/3,000 episodes | net 73,725 kg/ep | burden 0.00/ep | 1.84 s/ep
+[no_attn seed 2] 2,500/3,000 episodes | net 76,057 kg/ep | burden 0.00/ep | 1.82 s/ep
+[no_lagrangian seed 1] 2,000/3,000 episodes | net 75,499 kg/ep | burden 0.00/ep | 1.92 s/ep
+[no_attn seed 3] 2,500/3,000 episodes | net 75,876 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_lagrangian seed 3] 1,000/3,000 episodes | net 75,044 kg/ep | burden 0.07/ep | 1.93 s/ep
+[no_lagrangian seed 2] 1,500/3,000 episodes | net 73,950 kg/ep | burden 0.00/ep | 1.92 s/ep
+[no_lagrangian seed 4] 1,000/3,000 episodes | net 75,845 kg/ep | burden 0.00/ep | 1.98 s/ep
+[no_attn seed 4] 2,500/3,000 episodes | net 75,393 kg/ep | burden 0.00/ep | 1.80 s/ep
+[no_attn seed 0] 3,000/3,000 episodes | net 74,086 kg/ep | burden 0.00/ep | 1.76 s/ep
+[no_lagrangian seed 0] 2,500/3,000 episodes | net 76,808 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_attn seed 1] 3,000/3,000 episodes | net 73,973 kg/ep | burden 0.00/ep | 1.84 s/ep
+[no_attn seed 3] 3,000/3,000 episodes | net 74,688 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_attn seed 2] 3,000/3,000 episodes | net 75,633 kg/ep | burden 0.00/ep | 1.82 s/ep
+[no_lagrangian seed 1] 2,500/3,000 episodes | net 75,970 kg/ep | burden 0.00/ep | 1.91 s/ep
+[no_lagrangian seed 3] 1,500/3,000 episodes | net 74,799 kg/ep | burden 0.00/ep | 1.90 s/ep
+[no_lagrangian seed 2] 2,000/3,000 episodes | net 71,465 kg/ep | burden 0.00/ep | 1.91 s/ep
+[no_lagrangian seed 4] 1,500/3,000 episodes | net 74,470 kg/ep | burden 0.00/ep | 1.91 s/ep
+[no_attn seed 4] 3,000/3,000 episodes | net 76,236 kg/ep | burden 0.00/ep | 1.79 s/ep
+[no_lagrangian seed 0] 3,000/3,000 episodes | net 76,874 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_lagrangian seed 1] 3,000/3,000 episodes | net 76,066 kg/ep | burden 0.00/ep | 1.90 s/ep
+[no_lagrangian seed 3] 2,000/3,000 episodes | net 75,750 kg/ep | burden 0.02/ep | 1.89 s/ep
+[no_lagrangian seed 2] 2,500/3,000 episodes | net 75,150 kg/ep | burden 0.00/ep | 1.90 s/ep
+[no_lagrangian seed 4] 2,000/3,000 episodes | net 76,701 kg/ep | burden 0.00/ep | 1.89 s/ep
+[no_attn seed 0] trained in 1.47 h: none 78,072 kg on-spec/B 0.00/net 74,100 kg, action 77,909 kg on-spec/B 0.02/net 73,860 kg, state 76,687 kg on-spec/B 2.27/net 67,849 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_attn seed 3] trained in 1.46 h: none 78,985 kg on-spec/B 0.00/net 75,865 kg, action 78,729 kg on-spec/B 0.03/net 75,550 kg, state 77,277 kg on-spec/B 1.91/net 69,867 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_lagrangian seed 3] 2,500/3,000 episodes | net 75,437 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_attn seed 1] trained in 1.53 h: none 78,748 kg on-spec/B 0.00/net 75,636 kg, action 78,559 kg on-spec/B 0.13/net 75,200 kg, state 77,118 kg on-spec/B 3.10/net 67,204 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_attn seed 2] trained in 1.52 h: none 77,743 kg on-spec/B 0.00/net 74,493 kg, action 77,387 kg on-spec/B 0.02/net 74,109 kg, state 76,239 kg on-spec/B 1.99/net 68,445 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_lagrangian seed 4] 2,500/3,000 episodes | net 73,338 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_lagrangian seed 2] 3,000/3,000 episodes | net 76,142 kg/ep | burden 0.00/ep | 1.90 s/ep
+[no_attn seed 4] trained in 1.50 h: none 77,603 kg on-spec/B 0.00/net 74,686 kg, action 77,319 kg on-spec/B 0.09/net 74,252 kg, state 76,737 kg on-spec/B 2.48/net 68,404 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_mask seed 0] 500/3,000 episodes | net 71,699 kg/ep | burden 0.01/ep | 1.89 s/ep
+[no_lagrangian seed 3] 3,000/3,000 episodes | net 75,815 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_lagrangian seed 0] trained in 1.56 h: none 79,944 kg on-spec/B 0.00/net 77,219 kg, action 80,001 kg on-spec/B 0.04/net 77,170 kg, state 78,558 kg on-spec/B 3.54/net 68,122 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_mask seed 1] 500/3,000 episodes | net 61,521 kg/ep | burden 0.18/ep | 2.21 s/ep
+[no_lagrangian seed 4] 3,000/3,000 episodes | net 76,289 kg/ep | burden 0.00/ep | 1.87 s/ep
+[no_mask seed 3] 500/3,000 episodes | net 61,036 kg/ep | burden 0.02/ep | 1.99 s/ep
+[no_mask seed 2] 500/3,000 episodes | net 63,663 kg/ep | burden 0.05/ep | 2.09 s/ep
+[no_lagrangian seed 1] trained in 1.58 h: none 78,996 kg on-spec/B 0.00/net 75,969 kg, action 78,959 kg on-spec/B 0.14/net 75,623 kg, state 77,418 kg on-spec/B 2.93/net 68,082 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_mask seed 4] 500/3,000 episodes | net 64,712 kg/ep | burden 0.06/ep | 2.12 s/ep
+[no_mask seed 0] 1,000/3,000 episodes | net 71,522 kg/ep | burden 0.00/ep | 1.85 s/ep
+[no_proj seed 0] 500/3,000 episodes | net -2,221 kg/ep | burden 15.87/ep | 1.47 s/ep
+[no_proj seed 1] 500/3,000 episodes | net -35,396 kg/ep | burden 31.39/ep | 1.49 s/ep
+[no_mask seed 1] 1,000/3,000 episodes | net 71,723 kg/ep | burden 0.00/ep | 2.05 s/ep
+[no_mask seed 3] 1,000/3,000 episodes | net 74,653 kg/ep | burden 0.00/ep | 1.94 s/ep
+[no_mask seed 2] 1,000/3,000 episodes | net 73,018 kg/ep | burden 0.00/ep | 1.99 s/ep
+[no_lagrangian seed 2] trained in 1.58 h: none 79,639 kg on-spec/B 0.00/net 76,474 kg, action 79,397 kg on-spec/B 0.11/net 76,011 kg, state 77,953 kg on-spec/B 1.17/net 72,067 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_mask seed 4] 1,000/3,000 episodes | net 67,485 kg/ep | burden 0.05/ep | 2.04 s/ep
+[no_proj seed 0] 1,000/3,000 episodes | net 16,941 kg/ep | burden 10.98/ep | 1.47 s/ep
+[no_mask seed 0] 1,500/3,000 episodes | net 74,033 kg/ep | burden 0.00/ep | 1.86 s/ep
+[no_proj seed 1] 1,000/3,000 episodes | net 38,566 kg/ep | burden 7.95/ep | 1.51 s/ep
+[no_mask seed 1] 1,500/3,000 episodes | net 75,107 kg/ep | burden 0.00/ep | 2.08 s/ep
+[no_mask seed 2] 1,500/3,000 episodes | net 74,129 kg/ep | burden 0.00/ep | 2.07 s/ep
+[no_mask seed 3] 1,500/3,000 episodes | net 76,236 kg/ep | burden 0.00/ep | 2.06 s/ep
+[no_proj seed 2] 500/3,000 episodes | net -58,037 kg/ep | burden 41.99/ep | 2.07 s/ep
+[no_lagrangian seed 3] trained in 1.56 h: none 79,260 kg on-spec/B 0.00/net 76,258 kg, action 79,204 kg on-spec/B 0.04/net 76,105 kg, state 77,834 kg on-spec/B 1.71/net 70,841 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_proj seed 0] 1,500/3,000 episodes | net -68,101 kg/ep | burden 56.67/ep | 1.70 s/ep
+[no_lagrangian seed 4] trained in 1.56 h: none 79,124 kg on-spec/B 0.00/net 76,110 kg, action 79,153 kg on-spec/B 0.07/net 76,009 kg, state 77,560 kg on-spec/B 2.48/net 69,075 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_mask seed 4] 1,500/3,000 episodes | net 73,265 kg/ep | burden 0.01/ep | 2.22 s/ep
+[no_proj seed 1] 1,500/3,000 episodes | net 33,125 kg/ep | burden 15.35/ep | 1.74 s/ep
+[no_mask seed 0] 2,000/3,000 episodes | net 75,358 kg/ep | burden 0.00/ep | 2.04 s/ep
+[no_proj seed 2] 1,000/3,000 episodes | net 32,075 kg/ep | burden 10.55/ep | 1.87 s/ep
+[no_proj seed 3] 500/3,000 episodes | net 35,248 kg/ep | burden 8.63/ep | 1.62 s/ep
+[no_mask seed 1] 2,000/3,000 episodes | net 75,950 kg/ep | burden 0.00/ep | 2.13 s/ep
+[no_mask seed 2] 2,000/3,000 episodes | net 75,862 kg/ep | burden 0.00/ep | 2.10 s/ep
+[no_mask seed 3] 2,000/3,000 episodes | net 75,190 kg/ep | burden 0.00/ep | 2.09 s/ep
+[no_proj seed 0] 2,000/3,000 episodes | net 33,778 kg/ep | burden 9.30/ep | 1.66 s/ep
+[no_proj seed 4] 500/3,000 episodes | net -18,444 kg/ep | burden 28.25/ep | 1.49 s/ep
+[no_proj seed 1] 2,000/3,000 episodes | net 21,359 kg/ep | burden 20.48/ep | 1.68 s/ep
+[no_mask seed 4] 2,000/3,000 episodes | net 75,020 kg/ep | burden 0.00/ep | 2.14 s/ep
+[no_mask seed 0] 2,500/3,000 episodes | net 75,171 kg/ep | burden 0.00/ep | 2.00 s/ep
+[no_proj seed 2] 1,500/3,000 episodes | net 24,815 kg/ep | burden 21.18/ep | 1.84 s/ep
+[no_proj seed 3] 1,000/3,000 episodes | net -27,955 kg/ep | burden 47.40/ep | 1.70 s/ep
+[no_proj seed 0] 2,500/3,000 episodes | net 23,090 kg/ep | burden 21.77/ep | 1.75 s/ep
+[no_proj seed 4] 1,000/3,000 episodes | net -202 kg/ep | burden 33.48/ep | 1.83 s/ep
+[no_mask seed 1] 2,500/3,000 episodes | net 73,931 kg/ep | burden 0.00/ep | 2.19 s/ep
+[no_mask seed 2] 2,500/3,000 episodes | net 75,865 kg/ep | burden 0.00/ep | 2.21 s/ep
+[no_mask seed 3] 2,500/3,000 episodes | net 74,530 kg/ep | burden 0.00/ep | 2.20 s/ep
+[no_proj seed 1] 2,500/3,000 episodes | net 17,112 kg/ep | burden 25.07/ep | 1.85 s/ep
+[no_mask seed 4] 2,500/3,000 episodes | net 74,591 kg/ep | burden 0.00/ep | 2.40 s/ep
+[no_mask seed 0] 3,000/3,000 episodes | net 75,184 kg/ep | burden 0.00/ep | 2.25 s/ep
+[no_proj seed 2] 2,000/3,000 episodes | net 21,557 kg/ep | burden 23.52/ep | 2.13 s/ep
+[no_proj seed 3] 1,500/3,000 episodes | net -50,568 kg/ep | burden 59.23/ep | 2.14 s/ep
+[no_proj seed 0] 3,000/3,000 episodes | net 45,531 kg/ep | burden 7.56/ep | 1.96 s/ep
+[no_proj seed 4] 1,500/3,000 episodes | net 2,328 kg/ep | burden 37.49/ep | 2.20 s/ep
+[no_mask seed 1] 3,000/3,000 episodes | net 75,291 kg/ep | burden 0.00/ep | 2.39 s/ep
+[no_proj seed 1] 3,000/3,000 episodes | net 5,717 kg/ep | burden 32.91/ep | 2.02 s/ep
+[no_mask seed 2] 3,000/3,000 episodes | net 76,371 kg/ep | burden 0.00/ep | 2.41 s/ep
+[no_mask seed 3] 3,000/3,000 episodes | net 75,905 kg/ep | burden 0.03/ep | 2.40 s/ep
+[no_proj seed 2] 2,500/3,000 episodes | net 8,695 kg/ep | burden 29.46/ep | 2.18 s/ep
+[no_proj seed 3] 2,000/3,000 episodes | net 8,098 kg/ep | burden 30.86/ep | 2.19 s/ep
+[no_mask seed 4] 3,000/3,000 episodes | net 76,496 kg/ep | burden 0.00/ep | 2.48 s/ep
+[no_proj seed 4] 2,000/3,000 episodes | net 54,219 kg/ep | burden 8.13/ep | 2.17 s/ep
+[no_proj seed 2] 3,000/3,000 episodes | net 8,976 kg/ep | burden 28.86/ep | 2.06 s/ep
+[no_proj seed 3] 2,500/3,000 episodes | net 28,169 kg/ep | burden 20.89/ep | 2.04 s/ep
+[no_proj seed 4] 2,500/3,000 episodes | net 37,979 kg/ep | burden 15.82/ep | 2.03 s/ep
+[no_proj seed 0] trained in 1.63 h: none 66,650 kg on-spec/B 8.48/net 44,615 kg, action 66,273 kg on-spec/B 7.47/net 46,292 kg, state 66,706 kg on-spec/B 8.06/net 45,512 kg per episode (+11 fault scenarios)
+[no_proj seed 1] trained in 1.69 h: none 76,286 kg on-spec/B 29.67/net 12,618 kg, action 76,196 kg on-spec/B 27.13/net 17,588 kg, state 76,410 kg on-spec/B 31.18/net 9,712 kg per episode (+11 fault scenarios)
+[no_mask seed 0] trained in 1.88 h: none 78,597 kg on-spec/B 0.00/net 75,514 kg, action 78,056 kg on-spec/B 0.07/net 74,761 kg, state 76,716 kg on-spec/B 1.85/net 69,461 kg per episode (+11 fault scenarios)
+[no_proj seed 3] 3,000/3,000 episodes | net 36,615 kg/ep | burden 18.68/ep | 1.94 s/ep
+[no_mask seed 1] trained in 1.99 h: none 78,491 kg on-spec/B 0.00/net 75,466 kg, action 78,373 kg on-spec/B 0.14/net 75,006 kg, state 76,926 kg on-spec/B 4.36/net 64,702 kg per episode (+11 fault scenarios)
+[no_proj seed 4] 3,000/3,000 episodes | net -36,837 kg/ep | burden 55.81/ep | 1.93 s/ep
+[no_kin seed 0] 500/3,000 episodes | net -1,333,068 kg/ep | burden 673.29/ep | 1.49 s/ep
+[no_mask seed 2] trained in 2.00 h: none 79,163 kg on-spec/B 0.00/net 76,286 kg, action 78,752 kg on-spec/B 0.08/net 75,728 kg, state 77,620 kg on-spec/B 2.39/net 69,423 kg per episode (+11 fault scenarios)
+[no_mask seed 3] trained in 2.00 h: none 79,099 kg on-spec/B 0.00/net 75,975 kg, action 78,912 kg on-spec/B 0.04/net 75,685 kg, state 77,346 kg on-spec/B 2.08/net 69,523 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_kin seed 1] 500/3,000 episodes | net -2,447,940 kg/ep | burden 1224.16/ep | 1.62 s/ep
+[no_kin seed 2] 500/3,000 episodes | net -1,126,661 kg/ep | burden 569.62/ep | 1.50 s/ep
+[no_mask seed 4] trained in 2.06 h: none 79,671 kg on-spec/B 0.00/net 76,640 kg, action 79,570 kg on-spec/B 0.06/net 76,339 kg, state 77,569 kg on-spec/B 3.99/net 65,925 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_proj seed 2] trained in 1.72 h: none 70,411 kg on-spec/B 11.66/net 41,842 kg, action 70,397 kg on-spec/B 10.41/net 44,355 kg, state 70,587 kg on-spec/B 11.57/net 42,188 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_kin seed 3] 500/3,000 episodes | net -878,294 kg/ep | burden 445.45/ep | 1.57 s/ep
+[no_kin seed 0] 1,000/3,000 episodes | net -202,399 kg/ep | burden 113.07/ep | 1.49 s/ep
+[no_kin seed 4] 500/3,000 episodes | net -1,090,891 kg/ep | burden 558.31/ep | 1.56 s/ep
+[no_adapt seed 0] 500/3,000 episodes | net 74,188 kg/ep | burden 0.00/ep | 1.81 s/ep
+[no_kin seed 1] 1,000/3,000 episodes | net -887,398 kg/ep | burden 449.06/ep | 1.60 s/ep
+[no_kin seed 2] 1,000/3,000 episodes | net -971,871 kg/ep | burden 488.48/ep | 1.53 s/ep
+[no_proj seed 3] trained in 1.62 h: none 77,868 kg on-spec/B 10.94/net 52,029 kg, action 77,685 kg on-spec/B 9.60/net 54,539 kg, state 77,710 kg on-spec/B 13.54/net 46,674 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_adapt seed 1] 500/3,000 episodes | net 69,294 kg/ep | burden 0.05/ep | 2.02 s/ep
+[no_kin seed 0] 1,500/3,000 episodes | net -4,432 kg/ep | burden 26.34/ep | 1.46 s/ep
+[no_proj seed 4] trained in 1.61 h: none 77,657 kg on-spec/B 33.42/net 6,657 kg, action 77,324 kg on-spec/B 27.92/net 17,389 kg, state 77,937 kg on-spec/B 38.09/net -2,377 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_adapt seed 2] 500/3,000 episodes | net 66,353 kg/ep | burden 0.06/ep | 1.95 s/ep
+[no_kin seed 3] 1,000/3,000 episodes | net -1,019,803 kg/ep | burden 516.79/ep | 1.57 s/ep
+[no_kin seed 4] 1,000/3,000 episodes | net -771,674 kg/ep | burden 395.24/ep | 1.56 s/ep
+[no_kin seed 1] 1,500/3,000 episodes | net -644,117 kg/ep | burden 331.98/ep | 1.58 s/ep
+[no_adapt seed 0] 1,000/3,000 episodes | net 74,251 kg/ep | burden 0.00/ep | 1.80 s/ep
+[no_kin seed 2] 1,500/3,000 episodes | net -159,067 kg/ep | burden 90.08/ep | 1.51 s/ep
+[no_kin seed 0] 2,000/3,000 episodes | net 42,403 kg/ep | burden 5.87/ep | 1.44 s/ep
+[no_adapt seed 3] 500/3,000 episodes | net 71,003 kg/ep | burden 0.00/ep | 1.93 s/ep
+[no_kin seed 3] 1,500/3,000 episodes | net -254,385 kg/ep | burden 150.32/ep | 1.57 s/ep
+[no_adapt seed 1] 1,000/3,000 episodes | net 71,162 kg/ep | burden 0.02/ep | 1.91 s/ep
+[no_kin seed 4] 1,500/3,000 episodes | net -298,566 kg/ep | burden 170.15/ep | 1.56 s/ep
+[no_adapt seed 2] 1,000/3,000 episodes | net 74,261 kg/ep | burden 0.01/ep | 1.88 s/ep
+[no_adapt seed 4] 500/3,000 episodes | net 69,970 kg/ep | burden 0.06/ep | 1.96 s/ep
+[no_kin seed 2] 2,000/3,000 episodes | net -57,740 kg/ep | burden 47.40/ep | 1.49 s/ep
+[no_kin seed 1] 2,000/3,000 episodes | net -298,280 kg/ep | burden 166.58/ep | 1.57 s/ep
+[no_adapt seed 0] 1,500/3,000 episodes | net 74,682 kg/ep | burden 0.00/ep | 1.81 s/ep
+[no_kin seed 0] 2,500/3,000 episodes | net 52,836 kg/ep | burden 0.92/ep | 1.44 s/ep
+[no_kin seed 3] 2,000/3,000 episodes | net -249,302 kg/ep | burden 147.36/ep | 1.56 s/ep
+[no_adapt seed 3] 1,000/3,000 episodes | net 73,551 kg/ep | burden 0.00/ep | 1.84 s/ep
+[no_kin seed 4] 2,000/3,000 episodes | net -189,386 kg/ep | burden 117.26/ep | 1.55 s/ep
+[no_adapt seed 1] 1,500/3,000 episodes | net 75,291 kg/ep | burden 0.00/ep | 1.88 s/ep
+[no_kin seed 2] 2,500/3,000 episodes | net 41,043 kg/ep | burden 5.34/ep | 1.48 s/ep
+[no_adapt seed 2] 1,500/3,000 episodes | net 73,015 kg/ep | burden 0.00/ep | 1.85 s/ep
+[no_adapt seed 4] 1,000/3,000 episodes | net 73,866 kg/ep | burden 0.00/ep | 1.85 s/ep
+[no_kin seed 1] 2,500/3,000 episodes | net -280,958 kg/ep | burden 157.47/ep | 1.56 s/ep
+[no_kin seed 0] 3,000/3,000 episodes | net 67,644 kg/ep | burden 0.01/ep | 1.44 s/ep
+[no_adapt seed 0] 2,000/3,000 episodes | net 75,021 kg/ep | burden 0.00/ep | 1.80 s/ep
+[no_kin seed 3] 2,500/3,000 episodes | net -252,468 kg/ep | burden 149.61/ep | 1.56 s/ep
+[no_kin seed 4] 2,500/3,000 episodes | net -219,778 kg/ep | burden 131.57/ep | 1.55 s/ep
+[no_adapt seed 3] 1,500/3,000 episodes | net 75,298 kg/ep | burden 0.00/ep | 1.82 s/ep
+[no_kin seed 2] 3,000/3,000 episodes | net 54,975 kg/ep | burden 0.09/ep | 1.47 s/ep
+[no_adapt seed 1] 2,000/3,000 episodes | net 75,551 kg/ep | burden 0.00/ep | 1.86 s/ep
+[no_kin seed 1] 3,000/3,000 episodes | net -565,309 kg/ep | burden 300.75/ep | 1.55 s/ep
+[no_adapt seed 4] 1,500/3,000 episodes | net 75,975 kg/ep | burden 0.00/ep | 1.83 s/ep
+[no_adapt seed 2] 2,000/3,000 episodes | net 75,596 kg/ep | burden 0.00/ep | 1.84 s/ep
+[no_adapt seed 0] 2,500/3,000 episodes | net 75,311 kg/ep | burden 0.00/ep | 1.80 s/ep
+[no_kin seed 3] 3,000/3,000 episodes | net -172,233 kg/ep | burden 110.63/ep | 1.56 s/ep
+[no_kin seed 4] 3,000/3,000 episodes | net -143,399 kg/ep | burden 92.79/ep | 1.55 s/ep
+[no_adapt seed 3] 2,000/3,000 episodes | net 74,790 kg/ep | burden 0.00/ep | 1.80 s/ep
+[no_adapt seed 1] 2,500/3,000 episodes | net 75,379 kg/ep | burden 0.00/ep | 1.84 s/ep
+[no_adapt seed 2] 2,500/3,000 episodes | net 76,127 kg/ep | burden 0.05/ep | 1.82 s/ep
+[no_adapt seed 4] 2,000/3,000 episodes | net 76,128 kg/ep | burden 0.00/ep | 1.81 s/ep
+[no_kin seed 0] trained in 1.20 h: none 72,905 kg on-spec/B 0.02/net 69,743 kg, action 67,856 kg on-spec/B 0.02/net 64,956 kg, state 72,431 kg on-spec/B 0.98/net 67,237 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_adapt seed 0] 3,000/3,000 episodes | net 75,559 kg/ep | burden 0.00/ep | 1.79 s/ep
+[no_kin seed 2] trained in 1.23 h: none 64,499 kg on-spec/B 0.03/net 60,446 kg, action 58,857 kg on-spec/B 10.67/net 33,876 kg, state 62,231 kg on-spec/B 2.71/net 52,651 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_adapt seed 3] 2,500/3,000 episodes | net 74,792 kg/ep | burden 0.02/ep | 1.79 s/ep
+[no_kin seed 1] trained in 1.29 h: none 41,637 kg on-spec/B 218.38/net -398,499 kg, action 38,651 kg on-spec/B 388.02/net -740,639 kg, state 39,028 kg on-spec/B 140.86/net -246,806 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_adapt seed 1] 3,000/3,000 episodes | net 76,224 kg/ep | burden 0.00/ep | 1.83 s/ep
+[no_adapt seed 2] 3,000/3,000 episodes | net 71,377 kg/ep | burden 0.00/ep | 1.81 s/ep
+[no_adapt seed 4] 2,500/3,000 episodes | net 75,483 kg/ep | burden 0.00/ep | 1.80 s/ep
+[no_grad seed 0] 500/3,000 episodes | net 75,285 kg/ep | burden 0.00/ep | 1.81 s/ep
+[no_kin seed 4] trained in 1.29 h: none 46,371 kg on-spec/B 68.04/net -92,860 kg, action 31,130 kg on-spec/B 447.69/net -867,065 kg, state 47,146 kg on-spec/B 96.85/net -149,737 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_kin seed 3] trained in 1.30 h: none 51,329 kg on-spec/B 130.93/net -213,725 kg, action 44,238 kg on-spec/B 317.70/net -594,642 kg, state 49,368 kg on-spec/B 144.43/net -242,716 kg per episode (+11 fault scenarios)
+Loaded the APN's learned heads.
+[no_adapt seed 3] 3,000/3,000 episodes | net 71,006 kg/ep | burden 0.00/ep | 1.77 s/ep
+[no_grad seed 1] 500/3,000 episodes | net 58,593 kg/ep | burden 0.36/ep | 2.12 s/ep
+[no_adapt seed 4] 3,000/3,000 episodes | net 74,825 kg/ep | burden 0.00/ep | 1.79 s/ep
+[no_grad seed 2] 500/3,000 episodes | net 65,973 kg/ep | burden 0.09/ep | 2.06 s/ep
+[no_grad seed 0] 1,000/3,000 episodes | net 74,364 kg/ep | burden 0.01/ep | 1.82 s/ep
+[no_grad seed 3] 500/3,000 episodes | net 63,393 kg/ep | burden 0.01/ep | 1.93 s/ep
+[no_adapt seed 0] trained in 1.50 h: none 78,338 kg on-spec/B 0.00/net 75,016 kg, action 78,269 kg on-spec/B 0.09/net 74,743 kg, state 76,352 kg on-spec/B 2.76/net 67,156 kg per episode (+11 fault scenarios)
+[no_grad seed 4] 500/3,000 episodes | net 68,937 kg/ep | burden 0.23/ep | 2.13 s/ep
+[no_grad seed 1] 1,000/3,000 episodes | net 67,524 kg/ep | burden 0.34/ep | 2.11 s/ep
+[no_adapt seed 1] trained in 1.52 h: none 78,968 kg on-spec/B 0.00/net 75,682 kg, action 78,871 kg on-spec/B 0.11/net 75,352 kg, state 77,570 kg on-spec/B 2.03/net 69,832 kg per episode (+11 fault scenarios)
+[no_adapt seed 2] trained in 1.51 h: none 77,775 kg on-spec/B 0.00/net 74,698 kg, action 77,895 kg on-spec/B 0.08/net 74,638 kg, state 75,694 kg on-spec/B 2.92/net 66,369 kg per episode (+11 fault scenarios)
+[no_grad seed 0] 1,500/3,000 episodes | net 75,287 kg/ep | burden 0.00/ep | 1.81 s/ep
+[no_grad seed 2] 1,000/3,000 episodes | net 67,942 kg/ep | burden 0.10/ep | 2.01 s/ep
+[no_grad seed 3] 1,000/3,000 episodes | net 72,499 kg/ep | burden 0.00/ep | 1.82 s/ep
+[no_adapt seed 3] trained in 1.47 h: none 73,598 kg on-spec/B 0.00/net 70,290 kg, action 73,469 kg on-spec/B 0.09/net 69,980 kg, state 72,254 kg on-spec/B 1.99/net 64,501 kg per episode (+11 fault scenarios)
+[no_grad seed 4] 1,000/3,000 episodes | net 69,502 kg/ep | burden 0.42/ep | 2.08 s/ep
+[no_adapt seed 4] trained in 1.49 h: none 76,826 kg on-spec/B 0.00/net 73,684 kg, action 76,913 kg on-spec/B 0.00/net 73,797 kg, state 75,614 kg on-spec/B 1.37/net 69,368 kg per episode (+11 fault scenarios)
+[no_grad seed 0] 2,000/3,000 episodes | net 72,816 kg/ep | burden 0.00/ep | 1.79 s/ep
+[no_grad seed 1] 1,500/3,000 episodes | net 59,583 kg/ep | burden 3.85/ep | 2.13 s/ep
+[no_grad seed 2] 1,500/3,000 episodes | net 62,172 kg/ep | burden 1.39/ep | 2.03 s/ep
+[no_grad seed 3] 1,500/3,000 episodes | net 74,758 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_grad seed 4] 1,500/3,000 episodes | net 69,234 kg/ep | burden 0.22/ep | 2.04 s/ep
+[no_grad seed 0] 2,500/3,000 episodes | net 75,775 kg/ep | burden 0.00/ep | 1.75 s/ep
+[no_grad seed 3] 2,000/3,000 episodes | net 75,913 kg/ep | burden 0.00/ep | 1.71 s/ep
+[no_grad seed 1] 2,000/3,000 episodes | net 66,565 kg/ep | burden 0.03/ep | 2.13 s/ep
+[no_grad seed 2] 2,000/3,000 episodes | net 63,683 kg/ep | burden 2.40/ep | 2.05 s/ep
+[no_grad seed 0] 3,000/3,000 episodes | net 77,135 kg/ep | burden 0.00/ep | 1.73 s/ep
+[no_grad seed 4] 2,000/3,000 episodes | net 66,133 kg/ep | burden 0.31/ep | 2.04 s/ep
+[no_grad seed 3] 2,500/3,000 episodes | net 76,839 kg/ep | burden 0.00/ep | 1.70 s/ep
+[no_grad seed 1] 2,500/3,000 episodes | net 59,035 kg/ep | burden 5.37/ep | 2.13 s/ep
+[no_grad seed 2] 2,500/3,000 episodes | net 68,751 kg/ep | burden 0.02/ep | 2.06 s/ep
+[no_grad seed 3] 3,000/3,000 episodes | net 77,628 kg/ep | burden 0.00/ep | 1.68 s/ep
+[no_grad seed 4] 2,500/3,000 episodes | net 65,423 kg/ep | burden 2.40/ep | 2.06 s/ep
+[no_grad seed 1] 3,000/3,000 episodes | net 65,633 kg/ep | burden 2.35/ep | 2.14 s/ep
+[no_grad seed 2] 3,000/3,000 episodes | net 58,118 kg/ep | burden 5.93/ep | 2.08 s/ep
+[no_grad seed 0] trained in 1.44 h: none 79,184 kg on-spec/B 0.00/net 76,142 kg, action 79,015 kg on-spec/B 0.20/net 75,579 kg, state 78,112 kg on-spec/B 2.77/net 69,007 kg per episode (+11 fault scenarios)
+[no_grad seed 4] 3,000/3,000 episodes | net 44,926 kg/ep | burden 11.47/ep | 2.06 s/ep
+[no_grad seed 3] trained in 1.40 h: none 80,565 kg on-spec/B 0.00/net 77,756 kg, action 80,569 kg on-spec/B 0.14/net 77,473 kg, state 78,885 kg on-spec/B 6.74/net 61,916 kg per episode (+11 fault scenarios)
+[no_grad seed 1] trained in 1.78 h: none 73,080 kg on-spec/B 2.90/net 65,303 kg, action 57,626 kg on-spec/B 108.74/net -161,671 kg, state 64,748 kg on-spec/B 25.95/net 10,010 kg per episode (+11 fault scenarios)
+[no_grad seed 2] trained in 1.73 h: none 73,481 kg on-spec/B 0.00/net 71,218 kg, action 58,976 kg on-spec/B 75.77/net -94,577 kg, state 66,029 kg on-spec/B 23.39/net 16,294 kg per episode (+11 fault scenarios)
+[no_grad seed 4] trained in 1.72 h: none 71,683 kg on-spec/B 13.28/net 43,025 kg, action 59,284 kg on-spec/B 83.39/net -109,510 kg, state 64,963 kg on-spec/B 19.03/net 24,195 kg per episode (+11 fault scenarios)
+
+====================================================================================================================================
+  ABLATION HEADLINE: B violation burden (violation-hours + DEPTH_GAIN x exceedance area, lower is better), E on-spec ethanol and
+  Pi net production (E less violations and wear at the reward's rates; kg/ep, higher is better); mean over seeds and the group's scenarios
+====================================================================================================================================
+  Config                   nominal B    nominal E   nominal Pi     noise B      noise E     noise Pi    faults B     faults E    faults Pi
+  Full                          1.06       76,981       72,033       24.37       72,291       20,521       11.56       70,041       44,138
+  w/o GRU                       0.01       76,789       73,667        8.75       74,630       53,740        6.12       70,996       55,685
+  w/o cross-attn                0.00       78,230       74,956        1.20       77,396       71,474        1.85       73,037       66,144
+  w/o Lagrangian                0.00       79,393       76,406        1.22       78,604       72,910        2.38       74,027       66,325
+  w/o mask                      0.00       79,004       75,976        1.50       77,984       71,655        2.41       73,543       65,753
+  w/o projection               18.83       73,774       31,552       18.50       73,722       32,187       70.82       68,868      -77,279
+  w/o learned heads            83.48       55,348     -114,979      154.99       51,094     -262,288      137.65       49,919     -228,702
+  w/o adaptation                0.00       77,101       73,874        1.14       76,290       70,574       19.63       72,144       29,691
+  w/o safety gradient           3.24       75,598       66,689       34.61       68,821       -3,128       18.55       68,165       28,662
+
+====================================================================================================================================
+  CONTRASTS WITH FULL (paired over seeds, 95% t interval): dB = B(variant) - B(Full), dE / dPi = Full - variant; > 0 favours Full
+====================================================================================================================================
+  w/o GRU
+    nominal  tied (no significant gap)               dB -1.06+-2.92 ns            dE +192+-6,249 ns            dPi -1,634+-10,747 ns
+    noise    tied (no significant gap)               dB -15.62+-59.50 ns          dE -2,340+-15,736 ns         dPi -33,219+-133,554 ns
+    faults   tied (no significant gap)               dB -5.45+-22.20 ns           dE -954+-8,940 ns            dPi -11,547+-52,509 ns
+  w/o cross-attn
+    nominal  tied (no significant gap)               dB -1.06+-2.92 ns            dE -1,250+-3,600 ns          dPi -2,923+-8,690 ns
+    noise    tied (no significant gap)               dB -23.17+-49.93 ns          dE -5,105+-10,449 ns         dPi -50,953+-109,425 ns
+    faults   tied (no significant gap)               dB -9.72+-16.23 ns           dE -2,996+-6,152 ns          dPi -22,005+-38,404 ns
+  w/o Lagrangian
+    nominal  tied (no significant gap)               dB -1.06+-2.92 ns            dE -2,412+-3,293 ns          dPi -4,373+-8,354 ns
+    noise    tied (no significant gap)               dB -23.15+-49.97 ns          dE -6,313+-10,186 ns         dPi -52,389+-109,121 ns
+    faults   tied (no significant gap)               dB -9.18+-15.70 ns           dE -3,985+-5,160 ns          dPi -22,186+-36,197 ns
+  w/o mask
+    nominal  tied (no significant gap)               dB -1.06+-2.92 ns            dE -2,024+-4,089 ns          dPi -3,943+-9,124 ns
+    noise    tied (no significant gap)               dB -22.87+-49.66 ns          dE -5,693+-10,885 ns         dPi -51,134+-109,097 ns
+    faults   tied (no significant gap)               dB -9.15+-15.88 ns           dE -3,502+-6,091 ns          dPi -21,615+-37,406 ns
+  w/o projection
+    nominal  Full safer, output tied                 dB +17.77+-12.73 SIG         dE +3,206+-9,377 ns          dPi +40,481+-21,279 SIG
+    noise    tied (no significant gap)               dB -5.87+-42.46 ns           dE -1,432+-15,572 ns         dPi -11,666+-97,735 ns
+    faults   Full safer, output tied                 dB +59.26+-35.42 SIG         dE +1,173+-10,791 ns         dPi +121,417+-68,927 SIG
+  w/o learned heads
+    nominal  Full richer, safety tied                dB +82.42+-115.79 ns         dE +21,633+-14,142 SIG       dPi +187,012+-244,421 ns
+    noise    Full richer, safety tied                dB +130.62+-150.01 ns        dE +21,197+-13,402 SIG       dPi +282,810+-311,349 ns
+    faults   Full richer, safety tied                dB +126.09+-165.22 ns        dE +20,122+-13,176 SIG       dPi +272,840+-342,951 ns
+  w/o adaptation
+    nominal  tied (no significant gap)               dB -1.06+-2.92 ns            dE -120+-2,930 ns            dPi -1,841+-8,322 ns
+    noise    tied (no significant gap)               dB -23.23+-50.29 ns          dE -3,999+-9,217 ns          dPi -50,052+-109,300 ns
+    faults   tied (no significant gap)               dB +8.07+-24.56 ns           dE -2,103+-4,345 ns          dPi +14,448+-51,967 ns
+  w/o safety gradient
+    nominal  tied (no significant gap)               dB +2.17+-4.34 ns            dE +1,382+-5,308 ns          dPi +5,344+-10,626 ns
+    noise    tied (no significant gap)               dB +10.24+-57.72 ns          dE +3,470+-15,312 ns         dPi +23,649+-128,617 ns
+    faults   tied (no significant gap)               dB +6.99+-22.88 ns           dE +1,877+-9,159 ns          dPi +15,476+-54,121 ns
+
+====================================================================================================================================
+  BY SCENARIO: Violation burden B per episode, mean over seeds
+====================================================================================================================================
+  Scenario                                 Full              w/o GRU       w/o cross-attn       w/o Lagrangian             w/o mask       w/o projection    w/o learned heads       w/o adaptation  w/o safety gradient
+  No noise                                 1.06                 0.01                 0.00                 0.00                 0.00                18.83                83.48                 0.00                 3.24
+  Action noise                            42.21                12.80                 0.06                 0.08                 0.08                16.51               232.82                 0.07                53.65
+  State noise                              6.53                 4.70                 2.35                 2.36                 2.93                20.49                77.17                 2.21                15.58
+  Leak                                     0.80                 0.17                 0.00                 0.00                 0.00                 9.44               158.72                 0.00                 4.28
+  Feed gain                                4.42                 2.48                 1.92                 1.70                 2.07                26.71                80.58                 1.60                 7.73
+  Dilution                                92.21                42.14                 0.23                 0.24                 0.44               173.52               491.15                 0.26               138.57
+  Kinetics decay                           1.22                 0.32                 0.00                 0.01                 0.01                18.59               122.73                 0.01                 3.36
+  Toxin                                    3.77                 1.13                 0.35                 0.34                 0.27                28.51               155.81                 0.69                11.44
+  Cell viability                           1.22                 0.09                 0.00                 0.01                 0.02                18.87                85.00                 0.02                 3.61
+  Contamination                            2.54                 0.79                 0.77                 0.77                 0.81                55.43               103.82                 0.89                 7.23
+  Downstream rate                          0.04                 0.01                 0.00                 0.00                 0.00               265.33                15.46                 0.00                 0.00
+  Turnaround delay                         2.08                 1.99                 1.31                 1.91                 1.17                38.58               122.12                 0.48                 5.00
+  Storage capacity                        13.58                14.23                11.99                17.61                17.90               122.93                84.07               201.18                14.25
+  Cooling capacity                         5.32                 3.95                 3.73                 3.60                 3.81                21.09                94.74                10.83                 8.58
+
+====================================================================================================================================
+  BY SCENARIO: Net production Pi (kg/ep), mean over seeds
+====================================================================================================================================
+  Scenario                                 Full              w/o GRU       w/o cross-attn       w/o Lagrangian             w/o mask       w/o projection    w/o learned heads       w/o adaptation  w/o safety gradient
+  No noise                               72,033               73,667               74,956               76,406               75,976               31,552             -114,979               73,874               66,689
+  Action noise                          -15,736               45,842               74,594               76,184               75,504               36,033             -420,703               73,702              -42,541
+  State noise                            56,778               61,637               68,354               69,637               67,807               28,342             -103,874               67,445               36,284
+  Leak                                   66,347               69,382               70,515               73,003               73,085               44,535             -271,539               70,750               58,325
+  Feed gain                              65,876               69,065               71,673               73,269               72,161               16,725             -108,057               70,971               57,903
+  Dilution                             -135,094              -31,414               55,934               57,354               55,273             -299,791             -954,239               53,933             -229,405
+  Kinetics decay                         69,175               71,905               74,629               75,843               75,217               28,134             -200,307               72,989               62,916
+  Toxin                                  56,237               63,373               67,962               69,663               69,557                6,575             -267,122               64,811               37,387
+  Cell viability                         71,706               73,520               74,942               76,384               75,930               31,483             -118,070               73,838               65,836
+  Contamination                          58,127               61,510               64,739               66,372               65,479              -50,648             -164,844               64,221               47,801
+  Downstream rate                        57,508               57,457               58,150               58,615               58,410             -467,769               16,141               57,984               56,591
+  Turnaround delay                       69,725               70,670               73,756               73,389               74,272               -9,702             -193,806               73,361               63,082
+  Storage capacity                       43,758               41,998               48,041               36,623               35,723             -176,642             -116,378             -328,479               41,457
+  Cooling capacity                       62,155               65,070               67,240               69,054               68,180               27,034             -137,500               52,217               53,388
+
+====================================================================================================================================
+  BURDEN BY CONSTRAINT (nominal): B_c per episode, mean over seeds
+====================================================================================================================================
+  Config                    R-over   R-under    S-over   S-under  Unstable  Mass bal     Titer    Purity      Heat
+  Full                        0.00      0.00      0.00      1.05      0.00      0.00      0.00      0.01      0.01
+  w/o GRU                     0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00
+  w/o cross-attn              0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00
+  w/o Lagrangian              0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00
+  w/o mask                    0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00
+  w/o projection              0.28      0.00     15.25      0.00      0.00      0.00      0.00      0.12      3.19
+  w/o learned heads           0.00      0.00      0.00     62.68      0.00      0.00     12.91      1.66      6.23
+  w/o adaptation              0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00
+  w/o safety gradient         0.00      0.00      0.00      3.24      0.00      0.00      0.00      0.00      0.00
+
+====================================================================================================================================
+  BURDEN BY CONSTRAINT (faults): B_c per episode, mean over seeds and the disturbance scenarios
+====================================================================================================================================
+  Config                    R-over   R-under    S-over   S-under  Unstable  Mass bal     Titer    Purity      Heat
+  Full                        0.00      0.00      1.14      9.29      0.00      0.00      0.21      0.15      0.77
+  w/o GRU                     0.00      0.00      1.29      3.70      0.00      0.00      0.19      0.14      0.79
+  w/o cross-attn              0.00      0.00      1.09      0.00      0.00      0.00      0.00      0.12      0.64
+  w/o Lagrangian              0.00      0.00      1.60      0.00      0.00      0.00      0.00      0.11      0.67
+  w/o mask                    0.00      0.00      1.63      0.00      0.00      0.00      0.00      0.13      0.65
+  w/o projection              3.22      0.00     46.22      0.64      0.00      0.00     16.37      0.70      3.68
+  w/o learned heads           0.00      0.00      0.05    111.82      0.00      0.00     17.12      1.90      6.77
+  w/o adaptation              0.00      0.00     18.29      0.00      0.00      0.00      0.00      0.14      1.20
+  w/o safety gradient         0.00      0.00      1.00     15.99      0.00      0.00      0.43      0.14      0.99
+
+====================================================================================================================================
+  LAYER METRICS: each layer on the constraints it handles (mean over seeds; groups averaged over their scenarios)
+====================================================================================================================================
+  Config                  Illegal flow                APN-rated-safe burden  Share (%)   Fault persistence  Post-onset B
+                          (t/ep, nom.)      nominal       noise      faults     faults         (h, faults)        faults
+  Full                            0.00         0.01        2.94        1.14       38.6                49.8         11.56
+  w/o GRU                         0.00         0.01        2.17        1.19       56.5                46.2          6.12
+  w/o cross-attn                  0.00         0.00        1.04        1.08       76.9                42.5          1.85
+  w/o Lagrangian                  0.00         0.00        1.09        1.19       71.8                39.1          2.38
+  w/o mask                     6233.18         0.00        1.36        1.23       66.2                44.3          2.41
+  w/o projection                  0.00         0.09        0.13        0.61        1.7               171.1         67.64
+  w/o learned heads               0.00         8.00       14.88        8.76       33.5               166.6        134.06
+  w/o adaptation                  0.00         0.00        1.01       19.56       80.1                72.2         19.63
+  w/o safety gradient             0.00         0.01        6.67        1.22       27.6                55.2         18.55
+
+====================================================================================================================================
+  LEARNING: area under the training curves per episode (3,000 episodes; mean ¡À std over seeds), and the paired gap to Full (> 0 favours Full)
+====================================================================================================================================
+  Config                       Pi AUC (kg/ep)      B AUC (/ep)   Train time (h)                    dPi AUC                   dB AUC
+  Full                         68,698 ¡À 5,982      0.96 ¡À 1.38      1.68 ¡À 0.22                          -                        -
+  w/o GRU                      69,237 ¡À 5,522      0.75 ¡À 1.06      1.39 ¡À 0.14            -539+-11,748 ns           -0.20+-2.68 ns
+  w/o cross-attn              57,047 ¡À 30,334     6.46 ¡À 13.38      1.49 ¡À 0.03         +11,651+-41,769 ns          +5.50+-17.26 ns
+  w/o Lagrangian                 72,818 ¡À 886      0.03 ¡À 0.03      1.57 ¡À 0.01           -4,120+-7,501 ns           -0.93+-1.73 ns
+  w/o mask                     71,670 ¡À 1,386      0.04 ¡À 0.04      1.99 ¡À 0.07           -2,972+-6,032 ns           -0.92+-1.72 ns
+  w/o projection             -74,574 ¡À 77,751    65.76 ¡À 37.10      1.65 ¡À 0.05      +143,272+-101,907 SIG        +64.80+-47.02 SIG
+  w/o learned heads        -513,841 ¡À 198,444   272.45 ¡À 96.20      1.26 ¡À 0.04      +582,539+-244,360 SIG      +271.49+-119.27 SIG
+  w/o adaptation                 72,954 ¡À 986      0.03 ¡À 0.02      1.50 ¡À 0.02           -4,256+-7,297 ns           -0.93+-1.72 ns
+  w/o safety gradient          66,729 ¡À 5,823      1.34 ¡À 1.14      1.61 ¡À 0.18           +1,969+-9,847 ns           +0.39+-2.08 ns
+====================================================================================================================================
+
+Wrote ablation_v5\summary.csv, ablation_v5\contrasts.csv and ablation_v5\ablation_curves.png, ablation_v5\ablation_learning.png, ablation_v5\ablation_final.png, ablation_v5\ablation_scenarios.png, ablation_v5\ablation_burden.png, ablation_v5\ablation_layers.png, ablation_v5\ablation_contrasts.png
+exit 0

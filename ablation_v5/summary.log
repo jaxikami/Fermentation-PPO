@@ -1,0 +1,164 @@
+
+====================================================================================================================================
+  ABLATION HEADLINE: B violation burden (exceedance area: depth past the limit x hours, in limit-hours, lower is better), E on-spec ethanol and
+  Pi net production (E less violations and wear at the reward's rates; kg/ep, higher is better); mean over seeds and the group's scenarios
+====================================================================================================================================
+  Config                   nominal B    nominal E   nominal Pi     noise B      noise E     noise Pi    faults B     faults E    faults Pi
+  Full                         0.209       76,981       73,744       4.365       72,291       60,533       1.930       70,041       63,403
+  w/o GRU                      0.000       76,789       73,679       1.395       74,630       68,443       0.828       70,996       66,262
+  w/o cross-attn               0.000       78,230       74,956       0.072       77,396       73,737       0.068       73,037       69,700
+  w/o Lagrangian               0.000       79,393       76,406       0.080       78,604       75,195       0.089       74,027       70,911
+  w/o mask                     0.000       79,004       75,976       0.091       77,984       74,482       0.089       73,543       70,394
+  w/o projection               0.764       73,774       67,693       0.783       73,722       67,617       5.110       68,868       54,140
+  w/o learned heads           13.743       55,348       24,497      26.987       51,094       -6,274      23.933       49,919       -1,261
+  w/o adaptation               0.000       77,101       73,874       0.067       76,290       72,727       0.786       72,144       67,383
+  w/o safety gradient          0.635       75,598       71,890       5.837       68,821       54,423       3.274       68,165       59,213
+
+====================================================================================================================================
+  CONTRASTS WITH FULL (paired over seeds, 95% t interval): dB = B(variant) - B(Full), dE / dPi = Full - variant; > 0 favours Full
+====================================================================================================================================
+  w/o GRU
+    nominal  tied (no significant gap)               dB -0.209+-0.578 ns          dE +192+-6,249 ns            dPi +66+-6,703 ns
+    noise    tied (no significant gap)               dB -2.969+-11.101 ns         dE -2,340+-15,736 ns         dPi -7,910+-36,839 ns
+    faults   tied (no significant gap)               dB -1.102+-4.403 ns          dE -954+-8,940 ns            dPi -2,859+-17,075 ns
+  w/o cross-attn
+    nominal  tied (no significant gap)               dB -0.209+-0.578 ns          dE -1,250+-3,600 ns          dPi -1,212+-4,551 ns
+    noise    tied (no significant gap)               dB -4.292+-9.427 ns          dE -5,105+-10,449 ns         dPi -13,204+-28,559 ns
+    faults   tied (no significant gap)               dB -1.863+-3.160 ns          dE -2,996+-6,152 ns          dPi -6,298+-12,354 ns
+  w/o Lagrangian
+    nominal  tied (no significant gap)               dB -0.209+-0.578 ns          dE -2,412+-3,293 ns          dPi -2,662+-3,905 ns
+    noise    tied (no significant gap)               dB -4.284+-9.426 ns          dE -6,313+-10,186 ns         dPi -14,663+-28,089 ns
+    faults   tied (no significant gap)               dB -1.842+-3.144 ns          dE -3,985+-5,160 ns          dPi -7,508+-11,079 ns
+  w/o mask
+    nominal  tied (no significant gap)               dB -0.209+-0.578 ns          dE -2,024+-4,089 ns          dPi -2,232+-4,737 ns
+    noise    tied (no significant gap)               dB -4.273+-9.401 ns          dE -5,693+-10,885 ns         dPi -13,950+-28,662 ns
+    faults   tied (no significant gap)               dB -1.841+-3.149 ns          dE -3,502+-6,091 ns          dPi -6,991+-11,982 ns
+  w/o projection
+    nominal  Full safer, output tied                 dB +0.556+-0.295 SIG         dE +3,206+-9,377 ns          dPi +6,051+-9,673 ns
+    noise    tied (no significant gap)               dB -3.582+-8.850 ns          dE -1,432+-15,572 ns         dPi -7,084+-32,049 ns
+    faults   tied (no significant gap)               dB +3.180+-4.121 ns          dE +1,173+-10,791 ns         dPi +9,263+-16,355 ns
+  w/o learned heads
+    nominal  Full richer, safety tied                dB +13.534+-19.147 ns        dE +21,633+-14,142 SIG       dPi +49,247+-51,519 ns
+    noise    Full richer, safety tied                dB +22.623+-25.494 ns        dE +21,197+-13,402 SIG       dPi +66,806+-62,401 SIG
+    faults   Full richer, safety tied                dB +22.003+-28.471 ns        dE +20,122+-13,176 SIG       dPi +64,663+-69,644 ns
+  w/o adaptation
+    nominal  tied (no significant gap)               dB -0.209+-0.578 ns          dE -120+-2,930 ns            dPi -130+-3,782 ns
+    noise    tied (no significant gap)               dB -4.298+-9.442 ns          dE -3,999+-9,217 ns          dPi -12,194+-27,607 ns
+    faults   tied (no significant gap)               dB -1.145+-3.521 ns          dE -2,103+-4,345 ns          dPi -3,980+-10,497 ns
+  w/o safety gradient
+    nominal  tied (no significant gap)               dB +0.426+-0.845 ns          dE +1,382+-5,308 ns          dPi +1,855+-5,374 ns
+    noise    tied (no significant gap)               dB +1.472+-10.500 ns         dE +3,470+-15,312 ns         dPi +6,110+-34,461 ns
+    faults   tied (no significant gap)               dB +1.343+-4.534 ns          dE +1,877+-9,159 ns          dPi +4,190+-17,532 ns
+
+====================================================================================================================================
+  BY SCENARIO: Violation burden B (limit-h/ep), mean over seeds
+====================================================================================================================================
+  Scenario                                 Full              w/o GRU       w/o cross-attn       w/o Lagrangian             w/o mask       w/o projection    w/o learned heads       w/o adaptation  w/o safety gradient
+  No noise                                0.209                0.000                0.000                0.000                0.000                0.764               13.743                0.000                0.635
+  Action noise                            8.344                2.497                0.001                0.001                0.001                0.689               42.469                0.001               10.504
+  State noise                             0.385                0.293                0.144                0.159                0.181                0.876               11.505                0.133                1.169
+  Leak                                    0.153                0.031                0.000                0.000                0.000                0.417               28.372                0.000                0.842
+  Feed gain                               0.353                0.098                0.090                0.080                0.097                1.115               13.182                0.081                0.811
+  Dilution                               17.948                7.959                0.013                0.012                0.021               19.038               90.364                0.014               26.760
+  Kinetics decay                          0.240                0.062                0.000                0.000                0.000                0.769               20.810                0.000                0.657
+  Toxin                                   0.614                0.168                0.018                0.021                0.014                1.193               26.817                0.048                2.185
+  Cell viability                          0.215                0.004                0.000                0.000                0.001                0.768               14.067                0.000                0.662
+  Contamination                           0.366                0.039                0.043                0.042                0.042                3.365               17.731                0.052                1.285
+  Downstream rate                         0.005                0.000                0.000                0.000                0.000               20.851                2.133                0.000                0.000
+  Turnaround delay                        0.338                0.113                0.071                0.107                0.067                1.723               20.885                0.019                0.837
+  Storage capacity                        0.515                0.381                0.277                0.492                0.502                5.992               13.750                7.683                0.895
+  Cooling capacity                        0.487                0.255                0.231                0.219                0.233                0.980               15.156                0.746                1.074
+
+====================================================================================================================================
+  BY SCENARIO: Net production Pi (kg/ep), mean over seeds
+====================================================================================================================================
+  Scenario                                 Full              w/o GRU       w/o cross-attn       w/o Lagrangian             w/o mask       w/o projection    w/o learned heads       w/o adaptation  w/o safety gradient
+  No noise                               73,744               73,679               74,956               76,406               75,976               67,693               24,497               73,874               71,890
+  Action noise                           51,997               66,441               74,710               76,345               75,655               67,669              -39,996               73,848               43,745
+  State noise                            69,069               70,445               72,764               74,046               73,310               67,565               27,449               71,605               65,101
+  Leak                                   67,631               69,652               70,515               73,003               73,085               62,571              -10,841               70,750               65,203
+  Feed gain                              74,008               73,821               75,324               76,503               76,097               67,924               26,738               74,016               71,748
+  Dilution                               13,425               36,942               56,372               57,816               56,115                9,173             -152,672               54,418               -5,787
+  Kinetics decay                         71,133               72,420               74,633               75,868               75,229               63,786                3,533               73,013               68,313
+  Toxin                                  62,540               65,295               68,629               70,290               70,068               61,215               -9,145               66,090               55,893
+  Cell viability                         73,726               73,693               74,946               76,409               75,966               67,693               23,801               73,872               71,738
+  Contamination                          62,477               63,010               66,185               67,833               67,013               53,481                7,329               65,899               59,684
+  Downstream rate                        57,577               57,469               58,150               58,615               58,410               21,188               42,792               57,984               56,591
+  Turnaround delay                       73,202               74,422               76,236               77,003               76,486               64,010                8,670               74,276               71,399
+  Storage capacity                       69,895               69,705               71,470               70,853               70,527               57,238               24,257               58,508               68,160
+  Cooling capacity                       71,816               72,450               74,244               75,825               75,340               67,262               21,670               72,383               68,402
+
+====================================================================================================================================
+  BURDEN BY CONSTRAINT (nominal): B_c per episode, mean over seeds
+====================================================================================================================================
+  Config                    R-over   R-under    S-over   S-under  Unstable  Mass bal     Titer    Purity      Heat
+  Full                       0.000     0.000     0.000     0.208     0.000     0.000     0.000     0.000     0.000
+  w/o GRU                    0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000
+  w/o cross-attn             0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000
+  w/o Lagrangian             0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000
+  w/o mask                   0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000
+  w/o projection             0.001     0.000     0.518     0.000     0.000     0.000     0.000     0.003     0.242
+  w/o learned heads          0.000     0.000     0.000    12.162     0.000     0.000     0.995     0.178     0.407
+  w/o adaptation             0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000     0.000
+  w/o safety gradient        0.000     0.000     0.000     0.635     0.000     0.000     0.000     0.000     0.000
+
+====================================================================================================================================
+  BURDEN BY CONSTRAINT (faults): B_c per episode, mean over seeds and the disturbance scenarios
+====================================================================================================================================
+  Config                    R-over   R-under    S-over   S-under  Unstable  Mass bal     Titer    Purity      Heat
+  Full                       0.000     0.000     0.028     1.843     0.000     0.000     0.009     0.007     0.044
+  w/o GRU                    0.000     0.000     0.035     0.735     0.000     0.000     0.007     0.007     0.044
+  w/o cross-attn             0.000     0.000     0.025     0.000     0.000     0.000     0.000     0.006     0.036
+  w/o Lagrangian             0.000     0.000     0.045     0.000     0.000     0.000     0.000     0.006     0.038
+  w/o mask                   0.000     0.000     0.046     0.000     0.000     0.000     0.000     0.007     0.037
+  w/o projection             0.107     0.000     2.794     0.125     0.000     0.000     1.722     0.070     0.291
+  w/o learned heads          0.000     0.000     0.001    21.881     0.000     0.000     1.333     0.204     0.514
+  w/o adaptation             0.000     0.000     0.698     0.000     0.000     0.000     0.000     0.007     0.080
+  w/o safety gradient        0.000     0.000     0.024     3.170     0.000     0.000     0.016     0.008     0.056
+
+====================================================================================================================================
+  LAYER METRICS: each layer on the constraints it handles (mean over seeds; groups averaged over their scenarios)
+====================================================================================================================================
+  Config                  Illegal flow                APN-rated-safe burden  Share (%)   Fault persistence  Post-onset B
+                          (t/ep, nom.)      nominal       noise      faults     faults         (h, faults)        faults
+  Full                            0.00        0.000       0.167       0.052       34.1                49.8         1.930
+  w/o GRU                         0.00        0.000       0.129       0.056       56.1                46.2         0.828
+  w/o cross-attn                  0.00        0.000       0.058       0.049       76.4                42.5         0.068
+  w/o Lagrangian                  0.00        0.000       0.070       0.056       70.4                39.1         0.089
+  w/o mask                     6233.18        0.000       0.077       0.059       63.6                44.3         0.089
+  w/o projection                  0.00        0.003       0.005       0.029        1.6               171.1         4.889
+  w/o learned heads               0.00        0.601       1.068       0.729       29.7               166.6        23.584
+  w/o adaptation                  0.00        0.000       0.057       0.780       76.2                72.2         0.786
+  w/o safety gradient             0.00        0.001       0.495       0.063       25.4                55.2         3.274
+
+====================================================================================================================================
+  LEARNING: area under the training curves per episode (3,000 episodes; mean ¡À std over seeds), and the paired gap to Full (> 0 favours Full)
+====================================================================================================================================
+  Config                       Pi AUC (kg/ep)      B AUC (/ep)   Train time (h)                    dPi AUC                   dB AUC
+  Full                         70,265 ¡À 3,905    0.175 ¡À 0.261      1.68 ¡À 0.22                          -                        -
+  w/o GRU                      70,464 ¡À 3,898    0.141 ¡À 0.202      1.39 ¡À 0.14             -199+-7,592 ns         -0.034+-0.510 ns
+  w/o cross-attn               67,428 ¡À 8,872    1.269 ¡À 2.642      1.49 ¡À 0.03          +2,837+-14,193 ns         +1.094+-3.399 ns
+  w/o Lagrangian                 72,877 ¡À 858    0.001 ¡À 0.001      1.57 ¡À 0.01           -2,612+-4,907 ns         -0.174+-0.324 ns
+  w/o mask                     71,753 ¡À 1,366    0.001 ¡À 0.001      1.99 ¡À 0.07           -1,488+-3,634 ns         -0.174+-0.324 ns
+  w/o projection              41,706 ¡À 16,895    7.622 ¡À 6.547      1.65 ¡À 0.05        +28,559+-25,210 SIG         +7.447+-8.306 ns
+  w/o learned heads          -62,008 ¡À 38,255  46.536 ¡À 16.142      1.26 ¡À 0.04       +132,273+-45,846 SIG      +46.361+-19.988 SIG
+  w/o adaptation                 73,017 ¡À 957    0.001 ¡À 0.001      1.50 ¡À 0.02           -2,752+-4,655 ns         -0.174+-0.324 ns
+  w/o safety gradient          68,936 ¡À 3,975    0.240 ¡À 0.207      1.61 ¡À 0.18           +1,329+-6,568 ns         +0.065+-0.392 ns
+
+====================================================================================================================================
+  LEARNING BY LAYER: exploration cost (limit-h over the first 300 episodes; projection), and over the last 100 episodes the share of
+  steps the APN left unchanged (safety gradient) and of stage-locked dims the policy still commands (mask); paired gap to Full, > 0 favours Full
+====================================================================================================================================
+  Config                      Early B (limit-h)    APN no-op (%)    Illegal (%)                 dEarly B          dNo-op (pp)        dIllegal (pp)
+  Full                             6.47 ¡À 10.44             41.5            0.0                        -                    -                    -
+  w/o GRU                       152.95 ¡À 333.85             45.4            0.0         +146.5+-401.7 ns        -3.9+-58.7 ns         +0.0+-0.0 ns
+  w/o cross-attn                    5.81 ¡À 6.77             65.1            0.0            -0.7+-16.9 ns       -23.6+-50.2 ns         +0.0+-0.0 ns
+  w/o Lagrangian                    2.13 ¡À 3.48             55.4            0.0            -4.3+-13.8 ns       -13.9+-43.3 ns         +0.0+-0.0 ns
+  w/o mask                          3.13 ¡À 3.79             51.6           82.6            -3.3+-14.6 ns       -10.1+-39.0 ns      +82.6+-13.8 SIG
+  w/o projection          17,672.27 ¡À 18,173.29                -            0.0   +17,665.8+-22,566.1 ns                  n/a         +0.0+-0.0 ns
+  w/o learned heads       28,059.04 ¡À 16,922.35             36.5            0.0  +28,052.6+-21,011.0 SIG        +5.0+-28.2 ns         +0.0+-0.0 ns
+  w/o adaptation                    1.89 ¡À 2.21             59.1            0.0            -4.6+-13.5 ns       -17.7+-56.0 ns         +0.0+-0.0 ns
+  w/o safety gradient             20.28 ¡À 39.08             22.9            0.0           +13.8+-54.0 ns       +18.6+-56.8 ns         +0.0+-0.0 ns
+====================================================================================================================================
+
+Wrote ablation_v5\summary.csv, ablation_v5\contrasts.csv and ablation_v5\ablation_curves.png, ablation_v5\ablation_learning.png, ablation_v5\ablation_layer_learning.png, ablation_v5\ablation_final.png, ablation_v5\ablation_scenarios.png, ablation_v5\ablation_burden.png, ablation_v5\ablation_layers.png, ablation_v5\ablation_contrasts.png
